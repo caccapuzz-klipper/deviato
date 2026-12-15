@@ -6,7 +6,7 @@ import WidgetKit
 #endif
 
 @main
-@objc final class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate, UNUserNotificationCenterDelegate {
+@objc final class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private static let appGroupId = "group.it.caccapuzz.deviato"
   private static let widgetPayloadKey = "deviato_favorite_stop_v1"
   private static let channelName = "it.caccapuzz.deviato/widget"
@@ -181,7 +181,7 @@ import WidgetKit
     }
   }
 
-  func userNotificationCenter(
+  override func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
@@ -189,7 +189,7 @@ import WidgetKit
     completionHandler([.banner, .list])
   }
 
-  func userNotificationCenter(
+  override func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
