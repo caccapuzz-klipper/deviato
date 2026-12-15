@@ -320,7 +320,7 @@ void main() {
     // loro; sotto, la scheda: si apre sul riepilogo, e le fermate stanno
     // nella pagina accanto.
     expect(find.text('Tutta la linea'), findsOneWidget);
-    expect(find.text('Segui i mezzi'), findsOneWidget);
+    expect(find.text('Mezzi live'), findsOneWidget);
     expect(find.text('Dove sono'), findsOneWidget);
     expect(find.text('Riepilogo'), findsOneWidget);
     expect(find.text('Fermate'), findsOneWidget);

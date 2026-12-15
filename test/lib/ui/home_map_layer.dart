@@ -56,33 +56,15 @@ class HomeMapLayer extends StatelessWidget {
       listenable: Listenable.merge([repo, repo.vehiclesHub]),
       builder: (context, _) {
         final polylines = <Polyline>[];
-        final markers = <Marker>[];
-
-        if (effectiveOptions.isNotEmpty) {
-          _buildMultiAlternativeLayers(
-            context,
-            effectiveOptions,
-            safeIdx,
-            cartina,
-            polylines,
-            markers,
-          );
-        } else {
-          _buildWatchlistLayers(cartina, polylines);
-        }
-
-        _buildVehicleMarkers(
-          markers,
-          isDark,
-          effectiveOptions.isNotEmpty ? effectiveOptions[safeIdx] : null,
-        );
+        final baseMarkers = <Marker>[];
+        final topMarkers = <Marker>[];
 
         if (userLocation != null) {
-          markers.add(
+          baseMarkers.add(
             Marker(
               point: LatLng(userLocation!.lat, userLocation!.lon),
-              width: 22,
-              height: 22,
+              width: 20,
+              height: 20,
               child: Container(
                 decoration: BoxDecoration(
                   shape: BoxShape.circle,
@@ -100,6 +82,28 @@ class HomeMapLayer extends StatelessWidget {
             ),
           );
         }
+
+        if (effectiveOptions.isNotEmpty) {
+          _buildMultiAlternativeLayers(
+            context,
+            effectiveOptions,
+            safeIdx,
+            cartina,
+            polylines,
+            baseMarkers,
+            topMarkers,
+          );
+        } else {
+          _buildWatchlistLayers(cartina, polylines);
+        }
+
+        _buildVehicleMarkers(
+          baseMarkers,
+          isDark,
+          effectiveOptions.isNotEmpty ? effectiveOptions[safeIdx] : null,
+        );
+
+        final markers = [...baseMarkers, ...topMarkers];
 
         return Stack(
           children: [
@@ -195,8 +199,16 @@ class HomeMapLayer extends StatelessWidget {
     int selectedIdx,
     Cartina cartina,
     List<Polyline> polylines,
-    List<Marker> markers,
+    List<Marker> baseMarkers,
+    List<Marker> topMarkers,
   ) {
+    if (originPoint != null) {
+      baseMarkers.add(_endpointPin(originPoint!, TransitColors.brandPrimary(context)));
+    }
+    if (destinationPoint != null) {
+      baseMarkers.add(_endpointPin(destinationPoint!, TransitColors.statusDanger));
+    }
+
     // 1. Disegna prima le alternative NON selezionate in blu tenue + callout cliccabile.
     for (var idx = 0; idx < options.length && idx < 4; idx++) {
       if (idx == selectedIdx) continue;
@@ -214,7 +226,7 @@ class HomeMapLayer extends StatelessWidget {
       }
       final anchor = _calloutPoint(opt);
       if (anchor != null) {
-        markers.add(
+        topMarkers.add(
           _routeCalloutMarker(
             context,
             opt,
@@ -245,7 +257,7 @@ class HomeMapLayer extends StatelessWidget {
             ? cartina.deviazione
             : (leg.isMetroStatic
                 ? const Color(0xFFD32F2F)
-                : _lineColor(leg.line?.color, TransitColors.brandGreen));
+                : _lineColor(leg.line?.color, TransitColors.brandPrimary(context)));
         polylines.add(
           Polyline(
             points: pts,
@@ -257,10 +269,10 @@ class HomeMapLayer extends StatelessWidget {
           final label = leg.alternativeLines.length > 1
               ? leg.alternativeLines.map((l) => l.shortName).join(' / ')
               : (leg.line?.shortName ?? '');
-          markers.add(_stopPin(leg.fromStop!.position, label, c));
+          topMarkers.add(_stopPin(leg.fromStop!.position, label, c));
         }
         if (leg.toStop != null) {
-          markers.add(
+          baseMarkers.add(
             _stopPin(
               leg.toStop!.position,
               '',
@@ -274,7 +286,7 @@ class HomeMapLayer extends StatelessWidget {
 
     final selAnchor = _calloutPoint(selected);
     if (selAnchor != null) {
-      markers.add(
+      topMarkers.add(
         _routeCalloutMarker(
           context,
           selected,
@@ -283,13 +295,6 @@ class HomeMapLayer extends StatelessWidget {
           point: selAnchor,
         ),
       );
-    }
-
-    if (originPoint != null) {
-      markers.add(_endpointPin(originPoint!, TransitColors.brandGreen));
-    }
-    if (destinationPoint != null) {
-      markers.add(_endpointPin(destinationPoint!, TransitColors.statusDanger));
     }
   }
 
@@ -321,8 +326,11 @@ class HomeMapLayer extends StatelessWidget {
     return Marker(
       point: point,
       width: 116,
-      height: subtitle != null ? 42 : 30,
-      child: GestureDetector(
+      height: subtitle != null ? 54 : 42,
+      alignment: Alignment.topCenter,
+      child: Transform.translate(
+        offset: const Offset(0, -10),
+        child: GestureDetector(
         onTap: onSelectOption == null
             ? null
             : () {
@@ -379,6 +387,7 @@ class HomeMapLayer extends StatelessWidget {
               ],
             ),
           ),
+        ),
         ),
       ),
     );
@@ -451,8 +460,9 @@ class HomeMapLayer extends StatelessWidget {
   }) =>
       Marker(
         point: LatLng(pos.lat, pos.lon),
-        width: label.isEmpty ? (stopName != null ? 110 : 14) : 64,
-        height: label.isEmpty ? (stopName != null ? 32 : 14) : 24,
+        width: label.isEmpty ? (stopName != null ? 110 : 14) : 72,
+        height: label.isEmpty ? (stopName != null ? 32 : 14) : 34,
+        alignment: label.isEmpty ? Alignment.center : Alignment.topCenter,
         child: label.isEmpty
             ? Column(
                 mainAxisSize: MainAxisSize.min,

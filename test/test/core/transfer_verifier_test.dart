@@ -250,4 +250,63 @@ void main() {
     expect(check.departureLabel, '12:18');
     expect(check.status, TransferStatus.comfortable);
   });
+
+  test('scarta coincidenza impossibile (es. 72 alle 16:57 -> 10 alle 16:59)',
+      () async {
+    final now = DateTime(2026, 12, 15, 16, 52);
+    const l72 = TransitLine(routeId: '72U', shortName: '72', routeType: 3);
+    // Linea 72 passa tra 5 min (16:57) con tratta da 4.2 km -> ~17 min di viaggio -> arrivo ~17:14.
+    const leg1 = TripLeg(
+      type: TripLegType.transit,
+      duration: Duration(minutes: 22), // 5 wait + 17 ride
+      waitDuration: Duration(minutes: 5),
+      distanceMeters: 4200,
+      geometry: [GeoPoint(45.08, 7.65), GeoPoint(45.07, 7.67)],
+      fromStop: s1,
+      toStop: sX,
+      line: l72,
+    );
+    const leg2 = TripLeg(
+      type: TripLegType.transit,
+      duration: Duration(minutes: 10),
+      distanceMeters: 2000,
+      geometry: [GeoPoint(45.07, 7.67), GeoPoint(45.06, 7.66)],
+      fromStop: sX,
+      toStop: s2,
+      line: l10,
+    );
+    final opt = TripOption(
+      id: '72-10-impossible-check',
+      legs: const [leg1, leg2],
+      totalDuration: const Duration(minutes: 32),
+      totalWalkMeters: 0,
+      transfers: 1,
+      hasAnyDeviation: false,
+      hasSkippedStop: false,
+      scoreMinutes: 37,
+      departureTime: now,
+    );
+
+    final client = MockClient((req) async => http.Response(
+          jsonEncode([
+            {
+              'Linea': '10',
+              'Direzione': 'CAIO MARIO',
+              // 16:59 è impossibile se parti alle 16:57 su una tratta da 17 min! Deve prendere 17:18.
+              'PassaggiRT': ['16:59', '17:18'],
+            }
+          ]),
+          200,
+        ));
+
+    final verified = await const TransferConnectionVerifier().verifyOption(
+      opt,
+      tripUpdates: TripUpdatesGttSource(http: GttHttp(client: client)),
+      now: now,
+    );
+
+    final check = verified.transitLegs[1].transferCheck!;
+    expect(check.departureLabel, '17:18');
+    expect(check.estimatedArrivalAtTransfer, DateTime(2026, 12, 15, 17, 14));
+  });
 }

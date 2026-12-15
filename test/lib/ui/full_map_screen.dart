@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
@@ -52,6 +53,30 @@ class _FullMapScreenState extends State<FullMapScreen> {
 
   /// Quanto e' alta la scheda in basso, misurata: la mappa le fa posto.
   var _scheda = 200.0;
+  bool _loadingLine = false;
+  bool _loadFailed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.repo.statusOf(widget.line.routeId) == null) {
+      unawaited(_ensureLoaded());
+    }
+  }
+
+  Future<void> _ensureLoaded() async {
+    if (_loadingLine) return;
+    setState(() {
+      _loadingLine = true;
+      _loadFailed = false;
+    });
+    final res = await widget.repo.loadLine(widget.line);
+    if (!mounted) return;
+    setState(() {
+      _loadingLine = false;
+      _loadFailed = res == null;
+    });
+  }
 
   /// L'altezza della barra in alto, sotto la barra di stato.
   static const _barra = 56.0;
@@ -103,7 +128,44 @@ class _FullMapScreenState extends State<FullMapScreen> {
   Widget _contenuto(BuildContext context) {
     final repo = widget.repo;
     final status = repo.statusOf(widget.line.routeId);
-    if (status == null) return const Scaffold(body: SizedBox.shrink());
+    if (status == null) {
+      return Scaffold(
+        backgroundColor: AppleColors.systemGroupedBackground(context),
+        appBar: AppBar(
+          title: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              LineBadge(line: widget.line, height: 26),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(
+                  'Linea ${widget.line.shortName}',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+        body: Center(
+          child: _loadFailed && !_loadingLine
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.cloud_off_rounded, size: 40),
+                    const SizedBox(height: 10),
+                    const Text('Impossibile caricare la mappa della linea.'),
+                    const SizedBox(height: 10),
+                    FilledButton.icon(
+                      onPressed: _ensureLoaded,
+                      icon: const Icon(Icons.refresh_rounded),
+                      label: const Text('Riprova'),
+                    ),
+                  ],
+                )
+              : const CircularProgressIndicator(),
+        ),
+      );
+    }
 
     final direzioni = _direzioni(status);
     final osservando = repo.isWatching(widget.line.routeId);

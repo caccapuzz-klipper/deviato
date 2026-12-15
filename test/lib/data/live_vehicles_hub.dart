@@ -44,13 +44,17 @@ class LiveVehiclesHub extends ChangeNotifier {
   bool get isStarted => _isStarted;
   bool get isPaused => _isPaused;
 
-  /// Tutte le osservazioni correnti per la linea [routeId].
+  /// Tutte le osservazioni correnti per la linea [routeId] (con fallback su chiave normalizzata).
   List<VehicleObservation> vehiclesForRoute(String routeId) =>
-      _byRoute[routeId] ?? const [];
+      _byRoute[routeId] ??
+      _byRoute[VehiclesSource.normalizeRouteKey(routeId)] ??
+      const [];
 
   /// Tracce istantanee compatibili con i widget mappa per [routeId].
   List<VehicleTrack> tracksForRoute(String routeId) =>
-      _tracksByRoute[routeId] ?? const [];
+      _tracksByRoute[routeId] ??
+      _tracksByRoute[VehiclesSource.normalizeRouteKey(routeId)] ??
+      const [];
 
   /// Avvia il polling periodico se non già avviato.
   void start() {
@@ -129,9 +133,14 @@ class LiveVehiclesHub extends ChangeNotifier {
       final groupedTracks = <String, List<VehicleTrack>>{};
 
       for (final obs in snapshot.matching) {
+        final track = VehicleTrack(obs.vehicleId)..points.add(obs);
         (grouped[obs.routeId] ??= []).add(obs);
-        (groupedTracks[obs.routeId] ??= [])
-            .add(VehicleTrack(obs.vehicleId)..points.add(obs));
+        (groupedTracks[obs.routeId] ??= []).add(track);
+        final norm = VehiclesSource.normalizeRouteKey(obs.routeId);
+        if (norm != obs.routeId) {
+          (grouped[norm] ??= []).add(obs);
+          (groupedTracks[norm] ??= []).add(track);
+        }
       }
 
       _allVehicles = List.unmodifiable(snapshot.matching);

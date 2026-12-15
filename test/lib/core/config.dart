@@ -77,7 +77,7 @@ class GttConfig {
   /// locale: `--dart-define=DATI_URL=http://localhost:8765/v1/`.
   static const datiUrl = String.fromEnvironment(
     'DATI_URL',
-    defaultValue: 'https://tcdesign-dev.github.io/deviato/v1/',
+    defaultValue: 'https://caccapuzz-klipper.github.io/deviato/v1/',
   );
 
   /// Il modello che legge gli avvisi. Scelto per misura sui 34 avvisi

@@ -621,7 +621,7 @@ class RaptorRouter {
       penaltyMin += query.avoidDeviations ? 12.0 : 3.5;
     }
     if (query.preferLessWalking) {
-      penaltyMin += totalWalkMeters / 120.0;
+      penaltyMin += totalWalkMeters / 40.0;
     }
     // Penalità attesa iniziale rispetto all'ora della query.
     final waitFromQueryMin =
@@ -771,9 +771,11 @@ class RaptorRouter {
     double maxWalkMeters,
   ) {
     final out = <({int stopIdx, double distMeters, int walkSec})>[];
+    final metroMax = math.max(maxWalkMeters, 1200.0);
     for (final s in timetable.stops) {
       final d = s.position.meters.distanceTo(targetPt);
-      if (d <= maxWalkMeters) {
+      final effectiveMax = s.isMetro ? metroMax : maxWalkMeters;
+      if (d <= effectiveMax) {
         final walkSec = (d / WalkingRouter.walkingSpeedMetersPerSec)
             .round()
             .clamp(15, 3600);

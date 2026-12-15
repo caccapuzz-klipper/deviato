@@ -7,7 +7,6 @@ import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/config.dart';
-import '../core/deviation_service.dart';
 import '../core/geo/projection.dart';
 import '../core/models/saved_journey.dart';
 import '../core/models/saved_stop.dart';
@@ -15,12 +14,14 @@ import '../core/models/transit.dart';
 import '../core/pipeline/arrivi_fermata.dart';
 import '../core/pipeline/line_search.dart';
 import '../core/pipeline/stop_answer.dart';
+import '../core/pipeline/trip_planner.dart';
 import '../core/pipeline/vehicle_watch.dart';
 import '../core/sources/scioperi_mit.dart';
 import '../core/text/display_names.dart';
 import '../data/app_repository.dart';
 import '../data/settings.dart';
 import '../data/user_location.dart';
+import 'active_guidance_bar.dart';
 import 'apple_theme.dart';
 import 'destination_search_sheet.dart';
 import 'favorite_stop_widget.dart';
@@ -32,7 +33,6 @@ import 'line_picker.dart';
 import 'line_screen.dart';
 import 'logo.dart';
 import 'saved_journey_screen.dart';
-import 'saved_line_map_preview.dart';
 import 'stop_screen.dart';
 import 'theme.dart';
 import 'transit_theme.dart';
@@ -59,11 +59,10 @@ class _HomeScreenState extends State<HomeScreen> {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   final _mapController = MapController();
   final _sheetController = DraggableScrollableController();
-  int _sezione = 0; // 0: Di maggior interesse, 1: Linee salvate (con fermate), 2: Tutte le linee (mappe)
+  int _sezione = 0; // 0: Preferiti (fermate + linee + percorsi), 1: Tutte le linee
   final _filtroLinee = TextEditingController();
 
-  TripPlanOutcome? _activePlan;
-  bool _guidanceActive = false;
+  TripPlanOutcome? _previewPlan;
   GeoPoint? _userLocation;
 
   @override
@@ -106,10 +105,19 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!widget.repo.vehiclesHub.isStarted) {
       widget.repo.vehiclesHub.start();
     }
-    setState(() {
-      _activePlan = outcome;
-      _guidanceActive = outcome.startGuidance;
-    });
+    if (outcome.startGuidance) {
+      _previewPlan = null;
+      widget.repo.guidance.start(
+        option: outcome.option,
+        allOptions: outcome.allOptions,
+        selectedIndex: outcome.selectedIndex,
+        origin: outcome.origin,
+        destination: outcome.destination,
+        destinationTitle: outcome.destinationTitle,
+      );
+    } else {
+      setState(() => _previewPlan = outcome);
+    }
     _fitMapToOutcome(outcome);
   }
 
@@ -134,7 +142,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: widget.repo,
+      listenable: Listenable.merge([widget.repo, widget.repo.guidance]),
       builder: (context, _) {
         if (widget.repo.lines.isNotEmpty && !widget.repo.vehiclesHub.isStarted) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -143,6 +151,19 @@ class _HomeScreenState extends State<HomeScreen> {
             }
           });
         }
+        final guidance = widget.repo.guidance;
+        final previewOpts = guidance.isActive
+            ? guidance.allOptions
+            : (_previewPlan?.allOptions ?? const <TripOption>[]);
+        final previewIdx = guidance.isActive
+            ? guidance.selectedIndex
+            : (_previewPlan?.selectedIndex ?? 0);
+        final previewOrigin =
+            guidance.isActive ? guidance.origin : _previewPlan?.origin;
+        final previewDest =
+            guidance.isActive ? guidance.destination : _previewPlan?.destination;
+        final guidanceExpanded = guidance.isActive && guidance.isExpanded;
+
         return Scaffold(
           key: _scaffoldKey,
           drawer: _buildDrawer(context),
@@ -153,17 +174,18 @@ class _HomeScreenState extends State<HomeScreen> {
                   repo: widget.repo,
                   mapController: _mapController,
                   userLocation: _userLocation,
-                  previewOptions: _activePlan?.allOptions ?? const [],
-                  selectedOptionIndex: _activePlan?.selectedIndex ?? 0,
+                  previewOptions: previewOpts,
+                  selectedOptionIndex: previewIdx,
                   onSelectOption: (idx) {
-                    final plan = _activePlan;
+                    if (guidance.isActive) return;
+                    final plan = _previewPlan;
                     if (plan == null) return;
                     final updated = plan.selectIndex(idx);
-                    setState(() => _activePlan = updated);
+                    setState(() => _previewPlan = updated);
                     _fitMapToOutcome(updated);
                   },
-                  originPoint: _activePlan?.origin,
-                  destinationPoint: _activePlan?.destination,
+                  originPoint: previewOrigin,
+                  destinationPoint: previewDest,
                 ),
               ),
               Positioned(
@@ -172,39 +194,33 @@ class _HomeScreenState extends State<HomeScreen> {
                 right: 0,
                 child: _buildFloatingTopBar(context),
               ),
-              if (_activePlan != null && _guidanceActive)
+              if (!guidanceExpanded) _buildBottomSheet(context),
+              if (guidance.isActive)
                 Positioned(
                   left: 0,
                   right: 0,
                   bottom: 0,
                   child: SafeArea(
                     top: false,
-                    child: LiveGuidanceOverlay(
+                    child: ActiveGuidanceHost(
                       repo: widget.repo,
-                      outcome: _activePlan!,
                       onLocationUpdate: (p) {
                         if (mounted) setState(() => _userLocation = p);
                       },
                       onReroute: () {
-                        final plan = _activePlan;
-                        if (plan == null) return;
+                        final dest = guidance.destination;
+                        if (dest == null) return;
                         _planToDestination(
                           DestinationSelection(
-                            title: plan.destinationTitle,
-                            subtitle: plan.destinationTitle,
-                            position: plan.destination,
+                            title: guidance.destinationTitle,
+                            subtitle: guidance.destinationTitle,
+                            position: dest,
                           ),
                         );
                       },
-                      onStop: () => setState(() {
-                        _guidanceActive = false;
-                        _activePlan = null;
-                      }),
                     ),
                   ),
-                )
-              else
-                _buildBottomSheet(context),
+                ),
             ],
           ),
         );
@@ -251,15 +267,8 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             const SizedBox(width: 6),
             TransitFloatingButton(
-              icon: Icons.search,
-              tooltip: 'Cerca linea o fermata',
-              size: 38,
-              onPressed: () => showLinePicker(context, widget.repo),
-            ),
-            const SizedBox(width: 6),
-            TransitFloatingButton(
               icon: Icons.sensors,
-              tooltip: 'Radar bus live',
+              tooltip: 'Mezzi live',
               size: 38,
               onPressed: () => _mostraRadarMezzi(context),
             ),
@@ -373,7 +382,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           ListTile(
             leading: const Icon(Icons.alt_route, color: TransitColors.royalePurple),
-            title: const Text('Pagine di salvataggio (Percorsi)', style: TextStyle(fontWeight: FontWeight.bold)),
+            title: const Text('Percorsi salvati', style: TextStyle(fontWeight: FontWeight.bold)),
             subtitle: Text('$percorsiCount ${percorsiCount == 1 ? "percorso con cambi" : "percorsi con cambi"}'),
             trailing: Container(
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
@@ -431,30 +440,9 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           const Divider(),
           ListTile(
-            leading: const Icon(Icons.directions_bus_rounded, color: TransitColors.brandGreen),
-            title: const Text('Linee salvate & Fermate', style: TextStyle(fontWeight: FontWeight.bold)),
-            subtitle: const Text('Esplora fermate e orari con 1 clic'),
-            trailing: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
-              decoration: BoxDecoration(
-                color: TransitColors.brandGreen.withValues(alpha: 0.16),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: Text(
-                '$lineeCount',
-                style: const TextStyle(fontWeight: FontWeight.bold, color: TransitColors.brandGreen, fontSize: 12),
-              ),
-            ),
-            selected: _sezione == 1,
-            onTap: () {
-              Navigator.pop(context);
-              setState(() => _sezione = 1);
-            },
-          ),
-          ListTile(
-            leading: const Icon(Icons.star_rounded, color: TransitColors.statusWarning),
-            title: const Text('Fermate di interesse (Rapidi)', style: TextStyle(fontWeight: FontWeight.bold)),
-            subtitle: Text('$fermateCount ${fermateCount == 1 ? "fermata salvata" : "fermate salvate"}'),
+            leading: const Icon(Icons.star_rounded, color: TransitColors.brandYellow),
+            title: const Text('Preferiti', style: TextStyle(fontWeight: FontWeight.bold)),
+            subtitle: Text('$lineeCount linee · $fermateCount fermate'),
             selected: _sezione == 0,
             onTap: () {
               Navigator.pop(context);
@@ -463,18 +451,18 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           ListTile(
             leading: const Icon(Icons.map_outlined),
-            title: const Text('Tutte le linee (Mappe)', style: TextStyle(fontWeight: FontWeight.bold)),
-            subtitle: const Text('Catalogo completo e percorsi grafici'),
-            selected: _sezione == 2,
+            title: const Text('Tutte le linee', style: TextStyle(fontWeight: FontWeight.bold)),
+            subtitle: const Text('Catalogo completo e percorsi'),
+            selected: _sezione == 1,
             onTap: () {
               Navigator.pop(context);
-              setState(() => _sezione = 2);
+              setState(() => _sezione = 1);
             },
           ),
           const Divider(),
           ListTile(
             leading: const Icon(Icons.sensors, color: TransitColors.greenVibrant),
-            title: const Text('Radar Bus Live (GPS)'),
+            title: const Text('Mezzi live (GPS)'),
             subtitle: const Text('Visualizza i mezzi in movimento'),
             onTap: () {
               Navigator.pop(context);
@@ -592,32 +580,34 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
 
           TransitAnimatedExpand(
-            expanded: _activePlan != null,
-            child: _activePlan == null
+            expanded: _previewPlan != null && !widget.repo.guidance.isActive,
+            child: _previewPlan == null || widget.repo.guidance.isActive
                 ? const SizedBox.shrink()
                 : Container(
                     margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                     padding:
                         const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                     decoration: BoxDecoration(
-                      color: TransitColors.brandGreen.withValues(alpha: 0.14),
+                      color: TransitColors.brandPrimary(context)
+                          .withValues(alpha: 0.14),
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
-                        color: TransitColors.brandGreen.withValues(alpha: 0.5),
+                        color: TransitColors.brandPrimary(context)
+                            .withValues(alpha: 0.5),
                       ),
                     ),
                     child: Row(
                       children: [
-                        const Icon(
+                        Icon(
                           Icons.alt_route_rounded,
                           size: 18,
-                          color: TransitColors.brandGreen,
+                          color: TransitColors.brandPrimary(context),
                         ),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Text(
-                            'Percorso verso ${_activePlan!.destinationTitle} '
-                            '(${_activePlan!.option.totalDuration.inMinutes.clamp(1, 999)} min)',
+                            'Percorso verso ${_previewPlan!.destinationTitle} '
+                            '(${_previewPlan!.option.totalDuration.inMinutes.clamp(1, 999)} min)',
                             style: const TextStyle(
                               fontWeight: FontWeight.w700,
                               fontSize: 13,
@@ -626,15 +616,25 @@ class _HomeScreenState extends State<HomeScreen> {
                         ),
                         TextButton(
                           onPressed: () {
+                            final p = _previewPlan;
+                            if (p == null) return;
                             TransitHaptics.medium();
-                            setState(() => _guidanceActive = true);
+                            setState(() => _previewPlan = null);
+                            widget.repo.guidance.start(
+                              option: p.option,
+                              allOptions: p.allOptions,
+                              selectedIndex: p.selectedIndex,
+                              origin: p.origin,
+                              destination: p.destination,
+                              destinationTitle: p.destinationTitle,
+                            );
                           },
                           child: const Text('Guida'),
                         ),
                         IconButton(
                           icon: const Icon(Icons.close, size: 18),
                           tooltip: 'Chiudi anteprima percorso',
-                          onPressed: () => setState(() => _activePlan = null),
+                          onPressed: () => setState(() => _previewPlan = null),
                         ),
                       ],
                     ),
@@ -647,7 +647,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (repo.scioperoInArrivo case final sciopero?)
             _ScioperoBanner(sciopero: sciopero, repo: repo),
 
-          // Selettore sezioni in stile Transit (AnimatablePillStackView)
+          // Selettore unificato: Preferiti | Tutte le linee
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: SingleChildScrollView(
@@ -657,24 +657,17 @@ class _HomeScreenState extends State<HomeScreen> {
                 children: [
                   TransitFilterPill(
                     icon: Icons.star_rounded,
-                    label: 'Di interesse',
+                    label: 'Preferiti',
+                    count: lines.length + fermate.length,
                     selected: _sezione == 0,
                     onTap: () => setState(() => _sezione = 0),
                   ),
                   const SizedBox(width: 8),
                   TransitFilterPill(
-                    icon: Icons.directions_bus_rounded,
-                    label: 'Linee salvate',
-                    count: lines.length,
-                    selected: _sezione == 1,
-                    onTap: () => setState(() => _sezione = 1),
-                  ),
-                  const SizedBox(width: 8),
-                  TransitFilterPill(
                     icon: Icons.map_rounded,
                     label: 'Tutte le linee',
-                    selected: _sezione == 2,
-                    onTap: () => setState(() => _sezione = 2),
+                    selected: _sezione == 1,
+                    onTap: () => setState(() => _sezione = 1),
                   ),
                 ],
               ),
@@ -683,8 +676,6 @@ class _HomeScreenState extends State<HomeScreen> {
 
           if (_sezione == 0)
             _sezioneMaggiorInteresse(context, fermate, lines, byId)
-          else if (_sezione == 1)
-            _sezioneLineeSalvate(context, lines)
           else
             _sezioneTutteLeLinee(context),
         ],
@@ -701,7 +692,7 @@ class _HomeScreenState extends State<HomeScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        // Widget Fermata Preferita in primo piano stile Apple
+        // Widget Fermata Preferita (mostrato in alto solo se già configurato)
         FavoriteStopWidgetCard(repo: widget.repo),
 
         if (fermate.isEmpty && lines.isEmpty)
@@ -748,16 +739,21 @@ class _HomeScreenState extends State<HomeScreen> {
               _schedaFermataInteresse(context, fermate[i], l, i),
         ],
 
-        // Linee di maggior interesse
+        // Linee salvate unificate con fermate espandibili
         if (lines.isNotEmpty) ...[
           _LinesHeader(
             lastCheck: _ultimoControllo(lines),
             refreshing: widget.repo.isRefreshingAll,
             failed: widget.repo.offline,
             onRefreshAll: widget.repo.refreshAll,
+            onAddLine: () => showLinePicker(context, widget.repo),
           ),
           for (final line in lines)
-            _schedaLineaInteresse(context, line),
+            _CardLineaSalvataConFermate(
+              line: line,
+              repo: widget.repo,
+              onApriMappa: () => _apri(context, line),
+            ),
         ],
 
         // Pagine di salvataggio percorsi con cambi
@@ -780,7 +776,7 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               const Expanded(
                 child: Text(
-                  'Pagine di salvataggio (Fino a 3 cambi)',
+                  'Percorsi salvati',
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
                 ),
               ),
@@ -824,9 +820,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    'Salva diverse pagine (es. Casa ➔ Lavoro) con fino a 3 cambi: '
-                    'seleziona fermate preferenziali, linee da visionare, tempo a piedi e '
-                    'tocca un orario per vedere la coincidenza in highlight.',
+                    'Salva i tuoi tragitti abituali (es. Casa → Lavoro) per vedere subito orari e coincidenze.',
                     style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
                   ),
                   const SizedBox(height: 10),
@@ -1227,6 +1221,25 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const Spacer(),
                 IconButton(
+                  icon: const Icon(CupertinoIcons.square_on_square, size: 18),
+                  tooltip: 'Mostra nel Widget Home',
+                  onPressed: () async {
+                    await FavoriteWidgetStop.save(
+                      id: stop.id,
+                      name: DisplayNames.stop(stop),
+                      code: stop.code,
+                    );
+                    if (!context.mounted) return;
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          '${DisplayNames.stop(stop)} impostata nel Widget Home',
+                        ),
+                      ),
+                    );
+                  },
+                ),
+                IconButton(
                   icon: const Icon(Icons.map_outlined, size: 18),
                   tooltip: 'Vedi linea su mappa',
                   onPressed: () => _apri(context, line, stopId: s.stopId),
@@ -1236,326 +1249,6 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
       ),
-    );
-  }
-
-  Widget _schedaLineaInteresse(BuildContext context, TransitLine line) {
-    final status = widget.repo.statusOf(line.routeId);
-    final parti = DisplayNames.routeParts(line.longName ?? '');
-    final isDeviata = status != null && status.activeReports.isNotEmpty;
-    final isRegolare = status != null && status.activeReports.isEmpty;
-    final skippedStops = status?.allSkippedStops ?? const [];
-
-    final isWatching = widget.repo.isWatching(line.routeId);
-    final watchTracks = isWatching ? widget.repo.liveTracks : const <VehicleTrack>[];
-
-    return Dismissible(
-      key: ValueKey('linea-fav-${line.routeId}'),
-      direction: DismissDirection.endToStart,
-      background: const _SwipeBackground(label: 'Rimuovi'),
-      onDismissed: (_) async {
-        final messenger = ScaffoldMessenger.of(context);
-        final lettore = MediaQuery.accessibleNavigationOf(context);
-        final tolta = await widget.repo.removeLine(line);
-        messenger
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            _annullabile(
-              'Linea ${line.shortName} rimossa',
-              () => widget.repo.restoreLine(tolta),
-              lettore: lettore,
-            ),
-          );
-      },
-      child: AppGroupedCard(
-        margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-        padding: const EdgeInsets.all(14),
-        onTap: () => _apri(context, line),
-        color: isDeviata
-            ? (Theme.of(context).brightness == Brightness.dark
-                ? const Color(0x1FFF453A)
-                : const Color(0x0FFF3B30))
-            : AppleColors.secondarySystemGroupedBackground(context),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                LineBadge(line: line, height: 36),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        parti.route,
-                        style: AppleTypography.headline(context).copyWith(fontSize: 15),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (parti.qualifier != null)
-                        Text(
-                          parti.qualifier!,
-                          style: AppleTypography.caption1(context),
-                        ),
-                    ],
-                  ),
-                ),
-                Icon(
-                  CupertinoIcons.chevron_right,
-                  size: 14,
-                  color: AppleColors.secondaryLabel(context),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
-
-            // Stato fermate / deviazione
-            if (isDeviata)
-              Row(
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: const BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: AppleColors.systemRed,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      skippedStops.isEmpty
-                          ? 'Avviso in corso'
-                          : (skippedStops.length == 1
-                              ? '1 fermata non servita'
-                              : '${skippedStops.length} fermate non servite'),
-                      style: const TextStyle(
-                        color: AppleColors.systemRed,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
-                  if (skippedStops.isNotEmpty)
-                    StatusPill.alert(
-                      '${skippedStops.length} non ${skippedStops.length == 1 ? "servita" : "servite"}',
-                    ),
-                ],
-              )
-            else if (isRegolare)
-              Row(
-                children: [
-                  Container(
-                    width: 7,
-                    height: 7,
-                    decoration: const BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: AppleColors.systemGreen,
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  const Expanded(
-                    child: Text(
-                      'Percorso regolare',
-                      style: TextStyle(
-                        color: AppleColors.systemGreen,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
-                  const StatusPill.success('Regolare'),
-                ],
-              ),
-
-            if (status != null &&
-                status.activeReports.isNotEmpty &&
-                (status.activeReports.first.notice.headline ?? status.activeReports.first.notice.text).isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(top: 4, left: 13),
-                child: Text(
-                  status.activeReports.first.notice.headline ?? status.activeReports.first.notice.text,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: AppleColors.secondaryLabel(context),
-                    fontSize: 12,
-                  ),
-                ),
-              ),
-
-            if (isWatching) ...[
-              Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  decoration: BoxDecoration(
-                    color: Theme.of(context).brightness == Brightness.dark
-                        ? const Color(0x331C1C1E)
-                        : const Color(0x14000000),
-                    borderRadius: BorderRadius.circular(AppleSizes.radiusSm),
-                  ),
-                  child: Row(
-                    children: [
-                      Container(
-                        width: 7,
-                        height: 7,
-                        decoration: const BoxDecoration(
-                          shape: BoxShape.circle,
-                          color: AppleColors.systemGreen,
-                        ),
-                      ),
-                      const SizedBox(width: 6),
-                      Text(
-                        watchTracks.isEmpty
-                            ? 'Ricerca bus…'
-                            : '${watchTracks.length} bus in tempo reale',
-                        style: AppleTypography.footnote(context),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(height: 8),
-              SavedLineMapPreview(
-                line: line,
-                status: status,
-                vehicles: watchTracks,
-                loadingVehicles: watchTracks.isEmpty,
-                onOpenMap: () => _apri(context, line),
-              ),
-            ],
-
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                FilledButton.tonalIcon(
-                  onPressed: () => _mostraOrariFermateLinea(context, line, status),
-                  icon: const Icon(Icons.departure_board, size: 16),
-                  label: const Text('Orari fermate'),
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppleSizes.radiusSm),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton.tonalIcon(
-                  onPressed: () {
-                    if (!isWatching) {
-                      widget.repo.startWatch(line);
-                    }
-                    _apri(context, line);
-                  },
-                  icon: Icon(
-                    isWatching ? Icons.sensors_off : Icons.sensors,
-                    size: 16,
-                  ),
-                  label: Text(isWatching ? 'Stop live' : 'Traccia live'),
-                  style: FilledButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppleSizes.radiusSm),
-                    ),
-                  ),
-                ),
-                const Spacer(),
-                IconButton(
-                  icon: const Icon(Icons.map_outlined, size: 18),
-                  tooltip: 'Mappa',
-                  onPressed: () => _apri(context, line),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _sezioneLineeSalvate(BuildContext context, List<TransitLine> lines) {
-    final scheme = Theme.of(context).colorScheme;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Card(
-          margin: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-          elevation: 0,
-          color: scheme.surfaceContainerHighest,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            child: Row(
-              children: [
-                Icon(Icons.directions_bus, color: scheme.primary, size: 26),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Linee salvate e fermate',
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15),
-                      ),
-                      Text(
-                        'Tocca qualsiasi fermata della linea per visualizzarne gli orari in tempo reale e se è deviata.',
-                        style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
-                      ),
-                    ],
-                  ),
-                ),
-                FilledButton.tonalIcon(
-                  onPressed: () => showLinePicker(context, widget.repo),
-                  icon: const Icon(Icons.add, size: 16),
-                  label: const Text('Aggiungi'),
-                ),
-              ],
-            ),
-          ),
-        ),
-
-        if (lines.isEmpty)
-          Card(
-            margin: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                children: [
-                  Icon(Icons.directions_bus_outlined, size: 48, color: scheme.primary),
-                  const SizedBox(height: 12),
-                  const Text(
-                    'Nessuna linea salvata',
-                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                    textAlign: TextAlign.center,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    'Aggiungi le linee che prendi più spesso per visualizzarne '
-                    'tutte le fermate in sequenza e cliccarci sopra facilmente per vedere i passaggi in tempo reale.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: scheme.onSurfaceVariant),
-                  ),
-                  const SizedBox(height: 16),
-                  FilledButton.icon(
-                    onPressed: () => showLinePicker(context, widget.repo),
-                    icon: const Icon(Icons.add),
-                    label: const Text('Aggiungi linea da seguire'),
-                  ),
-                ],
-              ),
-            ),
-          )
-        else
-          for (final line in lines)
-            _CardLineaSalvataConFermate(
-              line: line,
-              repo: widget.repo,
-              onApriMappa: () => _apri(context, line),
-            ),
-      ],
     );
   }
 
@@ -1631,50 +1324,61 @@ class _HomeScreenState extends State<HomeScreen> {
                       child: LineBadge(line: l, height: 32),
                     ),
                   ),
-                  title: Text(parti.route, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  subtitle: Row(
-                    children: [
-                      if (isDeviata)
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                          decoration: BoxDecoration(
-                            color: scheme.errorContainer,
-                            borderRadius: BorderRadius.circular(4),
-                          ),
-                          child: Text(
-                            '⚠️ DEVIATA',
-                            style: TextStyle(
-                              color: scheme.onErrorContainer,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 11,
-                            ),
-                          ),
-                        )
-                      else if (isRegolare)
-                        Text(
-                          '🟢 Percorso regolare',
-                          style: TextStyle(color: colori.ok, fontSize: 12),
-                        )
-                      else
-                        Text(
-                          'Tocca per mappa percorso',
-                          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
-                        ),
-                    ],
+                  title: Text(
+                    parti.route,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
                   ),
-                  trailing: IconButton(
-                    icon: Icon(
-                      inFav ? Icons.star : Icons.star_border,
-                      color: inFav ? Colors.amber[700] : scheme.onSurfaceVariant,
-                    ),
-                    tooltip: inFav ? 'Rimuovi dai preferiti' : 'Aggiungi ai preferiti',
-                    onPressed: () {
-                      if (inFav) {
-                        repo.removeLine(l);
-                      } else {
-                        repo.addLine(l);
-                      }
-                    },
+                  subtitle: isDeviata
+                      ? Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                              decoration: BoxDecoration(
+                                color: scheme.errorContainer,
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                'DEVIATA',
+                                style: TextStyle(
+                                  color: scheme.onErrorContainer,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 10,
+                                ),
+                              ),
+                            ),
+                          ],
+                        )
+                      : (isRegolare
+                          ? Text(
+                              'Regolare',
+                              style: TextStyle(
+                                color: colori.ok,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            )
+                          : null),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      IconButton(
+                        icon: Icon(
+                          inFav ? Icons.star : Icons.star_border,
+                          color: inFav ? Colors.amber[700] : scheme.onSurfaceVariant,
+                        ),
+                        tooltip: inFav ? 'Rimuovi dai preferiti' : 'Aggiungi ai preferiti',
+                        onPressed: () {
+                          if (inFav) {
+                            repo.removeLine(l);
+                          } else {
+                            repo.addLine(l);
+                          }
+                        },
+                      ),
+                      const Icon(Icons.chevron_right, size: 18),
+                    ],
                   ),
                   onTap: () => _apri(context, l),
                 );
@@ -1683,54 +1387,6 @@ class _HomeScreenState extends State<HomeScreen> {
             const Divider(height: 1, indent: 72),
           ],
       ],
-    );
-  }
-
-  Future<void> _mostraOrariFermateLinea(
-    BuildContext context,
-    TransitLine line,
-    LineStatus? status,
-  ) async {
-    LineStatus? effettivo = status ?? widget.repo.statusOf(line.routeId);
-    if (effettivo == null) {
-      showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (_) => const Center(
-          child: Card(
-            child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  CircularProgressIndicator(),
-                  SizedBox(width: 16),
-                  Text('Caricamento fermate…'),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-      effettivo = await widget.repo.loadLine(line);
-      if (!context.mounted) return;
-      Navigator.pop(context);
-    }
-    if (effettivo == null || !context.mounted) return;
-
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      showDragHandle: true,
-      builder: (_) => FractionallySizedBox(
-        heightFactor: 0.85,
-        child: _OrariFermateLineaSheet(
-          line: line,
-          status: effettivo!,
-          repo: widget.repo,
-        ),
-      ),
     );
   }
 
@@ -1837,16 +1493,29 @@ class _CardLineaSalvataConFermate extends StatefulWidget {
 
 class _CardLineaSalvataConFermateState
     extends State<_CardLineaSalvataConFermate> {
-  bool _expanded = true;
+  bool _expanded = false;
   int _dirIndex = 0;
   bool _loading = false;
+  bool _loadError = false;
   final _filtroFermate = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     _caricaFermateSeNecessario();
-    widget.repo.vehiclesHub.start();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.repo.vehiclesHub.start();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant _CardLineaSalvataConFermate oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.line.routeId != widget.line.routeId) {
+      _loading = false;
+      _loadError = false;
+      _caricaFermateSeNecessario();
+    }
   }
 
   @override
@@ -1858,9 +1527,24 @@ class _CardLineaSalvataConFermateState
   Future<void> _caricaFermateSeNecessario() async {
     final status = widget.repo.statusOf(widget.line.routeId);
     if (status == null || status.allShapes.isEmpty) {
-      if (mounted) setState(() => _loading = true);
-      await widget.repo.loadLine(widget.line);
-      if (mounted) setState(() => _loading = false);
+      if (mounted) {
+        setState(() {
+          _loading = true;
+          _loadError = false;
+        });
+      }
+      try {
+        final loaded = await widget.repo
+            .loadLine(widget.line)
+            .timeout(const Duration(seconds: 10), onTimeout: () => null);
+        if (mounted && loaded == null) {
+          _loadError = true;
+        }
+      } on Object {
+        _loadError = true;
+      } finally {
+        if (mounted) setState(() => _loading = false);
+      }
     }
   }
 
@@ -1898,124 +1582,139 @@ class _CardLineaSalvataConFermateState
     final isWatching = widget.repo.isWatching(widget.line.routeId);
     final watchTracks = isWatching ? widget.repo.liveTracks : const <VehicleTrack>[];
 
-    return Card(
-      margin: const EdgeInsets.fromLTRB(12, 4, 12, 10),
-      elevation: 0,
-      color: isDeviata
-          ? scheme.errorContainer.withValues(alpha: 0.35)
-          : scheme.surfaceContainerLow,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: isDeviata
-            ? BorderSide(color: scheme.error, width: 1.5)
-            : BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.5)),
-      ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // Intestazione linea
-            Row(
-              children: [
-                LineBadge(line: widget.line, height: 32),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+    return Dismissible(
+      key: ValueKey('linea-fav-${widget.line.routeId}'),
+      direction: DismissDirection.endToStart,
+      background: const _SwipeBackground(label: 'Rimuovi'),
+      onDismissed: (_) async {
+        final messenger = ScaffoldMessenger.of(context);
+        final lettore = MediaQuery.accessibleNavigationOf(context);
+        final tolta = await widget.repo.removeLine(widget.line);
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            _HomeScreenState._annullabile(
+              'Linea ${widget.line.shortName} rimossa',
+              () => widget.repo.restoreLine(tolta),
+              lettore: lettore,
+            ),
+          );
+      },
+      child: Card(
+        margin: const EdgeInsets.fromLTRB(12, 4, 12, 10),
+        elevation: 0,
+        color: isDeviata
+            ? scheme.errorContainer.withValues(alpha: 0.35)
+            : scheme.surfaceContainerLow,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: isDeviata
+              ? BorderSide(color: scheme.error, width: 1.5)
+              : BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.5)),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Intestazione linea (toccabile per aprire LineScreen)
+              InkWell(
+                borderRadius: BorderRadius.circular(10),
+                onTap: widget.onApriMappa,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 2),
+                  child: Row(
                     children: [
-                      Text(
-                        parti.route,
-                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (parti.qualifier != null)
-                        Text(
-                          parti.qualifier!,
-                          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
+                      LineBadge(line: widget.line, height: 32),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              parti.route,
+                              style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            if (parti.qualifier != null)
+                              Text(
+                                parti.qualifier!,
+                                style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
+                              ),
+                          ],
                         ),
+                      ),
+                      IconButton(
+                        icon: Icon(_expanded ? Icons.expand_less : Icons.expand_more),
+                        tooltip: _expanded ? 'Comprimi fermate' : 'Espandi fermate',
+                        onPressed: () => setState(() => _expanded = !_expanded),
+                      ),
                     ],
                   ),
                 ),
-                IconButton(
-                  icon: Icon(_expanded ? Icons.expand_less : Icons.expand_more),
-                  tooltip: _expanded ? 'Comprimi fermate' : 'Espandi fermate',
-                  onPressed: () => setState(() => _expanded = !_expanded),
-                ),
-              ],
-            ),
-            const SizedBox(height: 8),
+              ),
+              const SizedBox(height: 8),
 
-            // Stato deviazione linea
-            if (isDeviata)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: scheme.errorContainer,
+              // Stato deviazione linea
+              if (isDeviata)
+                InkWell(
                   borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.warning_amber_rounded, size: 16, color: scheme.onErrorContainer),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Text(
-                        'ATTENZIONE: LINEA DEVIATA${skippedStops.isNotEmpty ? " (salta ${skippedStops.length} fermate)" : ""}',
+                  onTap: widget.onApriMappa,
+                  child: Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: scheme.errorContainer,
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(Icons.warning_amber_rounded, size: 16, color: scheme.onErrorContainer),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            skippedStops.isEmpty
+                                ? 'Avviso in corso'
+                                : (skippedStops.length == 1
+                                    ? '1 fermata non servita'
+                                    : '${skippedStops.length} fermate non servite'),
+                            style: TextStyle(
+                              color: scheme.onErrorContainer,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else if (isRegolare)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: colori.ok.withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.check_circle_outline, size: 16, color: colori.ok),
+                      const SizedBox(width: 6),
+                      Text(
+                        'Percorso regolare',
                         style: TextStyle(
-                          color: scheme.onErrorContainer,
+                          color: colori.ok,
                           fontWeight: FontWeight.bold,
                           fontSize: 12,
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
-              )
-            else if (isRegolare)
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: colori.ok.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.check_circle_outline, size: 16, color: colori.ok),
-                    const SizedBox(width: 6),
-                    Text(
-                      'REGOLARE · Nessuna deviazione attiva',
-                      style: TextStyle(
-                        color: colori.ok,
-                        fontWeight: FontWeight.bold,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
 
-            // Preview della mappa con posizioni dei bus in tempo reale
-            const SizedBox(height: 10),
-            ListenableBuilder(
-              listenable: widget.repo.vehiclesHub,
-              builder: (context, _) {
-                final hub = widget.repo.vehiclesHub;
-                final hubTracks = hub.tracksForRoute(widget.line.routeId);
-                return SavedLineMapPreview(
-                  line: widget.line,
-                  status: status,
-                  vehicles: isWatching ? watchTracks : hubTracks,
-                  loadingVehicles: hub.isLoading && hubTracks.isEmpty,
-                  onOpenMap: widget.onApriMappa,
-                  onRefreshVehicles: () => hub.refreshNow(),
-                );
-              },
-            ),
-
-            // Pulsanti veloci Mappa e Live
+            // Pulsanti veloci Mappa e Mezzi live (senza mini-mappa Map-ception)
             const SizedBox(height: 10),
             Row(
               children: [
@@ -2038,7 +1737,7 @@ class _CardLineaSalvataConFermateState
                     size: 16,
                     color: isWatching ? const Color(0xFF00E676) : null,
                   ),
-                  label: Text(isWatching ? 'Live (${watchTracks.length})' : 'Radar live'),
+                  label: Text(isWatching ? 'Mezzi live (${watchTracks.length})' : 'Mezzi live'),
                   style: FilledButton.styleFrom(visualDensity: VisualDensity.compact),
                 ),
                 const Spacer(),
@@ -2070,30 +1769,46 @@ class _CardLineaSalvataConFermateState
               else if (shapes.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Text(
-                    'Nessun percorso registrato per questa linea.',
-                    style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _loadError
+                              ? 'Errore di caricamento fermate.'
+                              : 'Nessun percorso registrato per questa linea.',
+                          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 13),
+                        ),
+                      ),
+                      if (_loadError)
+                        TextButton(
+                          onPressed: _caricaFermateSeNecessario,
+                          child: const Text('Riprova'),
+                        ),
+                    ],
                   ),
                 )
               else ...[
-                // Selettore direzione
+                // Selettore direzione orizzontale (niente troncamenti v...)
                 if (shapes.length > 1)
                   Padding(
                     padding: const EdgeInsets.only(bottom: 10),
-                    child: SegmentedButton<int>(
-                      segments: [
-                        for (var i = 0; i < shapes.length; i++)
-                          ButtonSegment<int>(
-                            value: i,
-                            label: Text(
-                              'verso ${DisplayNames.direction(shapes[i].headsign, longName: widget.line.longName)}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          for (var i = 0; i < shapes.length; i++) ...[
+                            if (i > 0) const SizedBox(width: 8),
+                            ChoiceChip(
+                              label: Text(
+                                'verso ${DisplayNames.direction(shapes[i].headsign, longName: widget.line.longName)}',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                              selected: _dirIndex == i,
+                              onSelected: (_) => setState(() => _dirIndex = i),
                             ),
-                          ),
-                      ],
-                      selected: {_dirIndex},
-                      onSelectionChanged: (val) => setState(() => _dirIndex = val.first),
+                          ],
+                        ],
+                      ),
                     ),
                   ),
 
@@ -2228,149 +1943,7 @@ class _CardLineaSalvataConFermateState
           ],
         ),
       ),
-    );
-  }
-}
-
-class _OrariFermateLineaSheet extends StatefulWidget {
-  const _OrariFermateLineaSheet({
-    required this.line,
-    required this.status,
-    required this.repo,
-  });
-
-  final TransitLine line;
-  final LineStatus status;
-  final AppRepository repo;
-
-  @override
-  State<_OrariFermateLineaSheet> createState() => _OrariFermateLineaSheetState();
-}
-
-class _OrariFermateLineaSheetState extends State<_OrariFermateLineaSheet> {
-  int _dirIndex = 0;
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final scheme = theme.colorScheme;
-    final shapes = widget.status.allShapes.isNotEmpty
-        ? widget.status.allShapes
-        : [
-            widget.status.shape,
-            if (widget.status.shapeReturn != null) widget.status.shapeReturn!,
-          ];
-    final shapeCorrente =
-        shapes.isNotEmpty ? shapes[_dirIndex.clamp(0, shapes.length - 1)] : null;
-    final fermate = shapeCorrente?.stops ?? const <TransitStop>[];
-    final skippedIds = {
-      for (final s in widget.status.allSkippedStops) s.stop.id,
-    };
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-          child: Row(
-            children: [
-              LineBadge(line: widget.line, height: 28),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Orari e fermate · Linea ${widget.line.shortName}',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    Text(
-                      'Tocca una fermata per gli orari in tempo reale',
-                      style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 12),
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-        ),
-        if (shapes.length > 1)
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-            child: SegmentedButton<int>(
-              segments: [
-                for (var i = 0; i < shapes.length; i++)
-                  ButtonSegment<int>(
-                    value: i,
-                    label: Text(
-                      'verso ${DisplayNames.direction(shapes[i].headsign, longName: widget.line.longName)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-              ],
-              selected: {_dirIndex},
-              onSelectionChanged: (val) => setState(() => _dirIndex = val.first),
-            ),
-          ),
-        const Divider(height: 1),
-        Expanded(
-          child: fermate.isEmpty
-              ? const Center(child: Text('Nessuna fermata registrata'))
-              : ListView.separated(
-                  itemCount: fermate.length,
-                  separatorBuilder: (_, _) => const Divider(height: 1, indent: 56),
-                  itemBuilder: (context, i) {
-                    final f = fermate[i];
-                    final isSkipped = skippedIds.contains(f.id);
-
-                    return ListTile(
-                      leading: Icon(
-                        isSkipped
-                            ? Icons.do_not_disturb_on_outlined
-                            : Icons.signpost_outlined,
-                        color: isSkipped ? scheme.error : scheme.primary,
-                      ),
-                      title: Text(
-                        DisplayNames.stop(f),
-                        style: TextStyle(
-                          fontWeight: FontWeight.w600,
-                          color: isSkipped ? scheme.error : null,
-                          decoration: isSkipped ? TextDecoration.lineThrough : null,
-                        ),
-                      ),
-                      subtitle: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (f.code != null)
-                            Text('Palina ${f.code}'),
-                          if (isSkipped)
-                            Text(
-                              '⚠️ Fermata saltata per deviazione attiva',
-                              style: TextStyle(
-                                color: scheme.error,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 12,
-                              ),
-                            ),
-                        ],
-                      ),
-                      trailing: const Icon(Icons.departure_board_outlined),
-                      onTap: () {
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute<void>(
-                            builder: (_) => StopScreen(stop: f, repo: widget.repo),
-                          ),
-                        );
-                      },
-                    );
-                  },
-                ),
-        ),
-      ],
+    ),
     );
   }
 }
@@ -2397,14 +1970,18 @@ class _LinesHeader extends StatelessWidget {
     required this.refreshing,
     required this.failed,
     required this.onRefreshAll,
+    this.onAddLine,
   });
 
   final DateTime? lastCheck;
+
+  /// Se sta scaricando in background.
   final bool refreshing;
 
   /// L'ultimo tentativo di scaricare non e' riuscito.
   final bool failed;
   final VoidCallback onRefreshAll;
+  final VoidCallback? onAddLine;
 
   @override
   Widget build(BuildContext context) {
@@ -2448,6 +2025,12 @@ class _LinesHeader extends StatelessWidget {
               onPressed: onRefreshAll,
               icon: const Icon(Icons.refresh, size: 18),
               label: const Text('Riprova'),
+            ),
+          if (onAddLine != null)
+            TextButton.icon(
+              onPressed: onAddLine,
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('Aggiungi'),
             ),
         ],
       ),
@@ -3319,7 +2902,7 @@ class _RadarMezziSheet extends StatelessWidget {
                                 ),
                                 Text(
                                   watchingTracks.isEmpty
-                                      ? 'Ricerca bus nel feed GTT…'
+                                      ? 'Ricerca mezzi nel feed GTT…'
                                       : '${watchingTracks.length} ${watchingTracks.length == 1 ? "mezzo" : "mezzi"} sulla mappa',
                                   style: TextStyle(
                                     color: Colors.white.withValues(alpha: 0.8),
@@ -3449,7 +3032,7 @@ class _RadarMezziSheet extends StatelessWidget {
                                 : null,
                           ),
                           label: Text(
-                            isThisWatching ? 'In corso' : 'Traccia live',
+                            isThisWatching ? 'Mezzi live (attivo)' : 'Mezzi live',
                           ),
                           style: FilledButton.styleFrom(
                             visualDensity: VisualDensity.compact,

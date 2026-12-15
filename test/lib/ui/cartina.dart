@@ -17,29 +17,26 @@ class Cartina {
   const Cartina._({required this.scura});
 
   factory Cartina.of(BuildContext context) => Cartina._(
-        scura: carto && Theme.of(context).brightness == Brightness.dark,
+        scura: Theme.of(context).brightness == Brightness.dark,
       );
 
   static const _chiave = String.fromEnvironment('CARTO_KEY');
 
-  /// C'e' la chiave di CARTO.
-  static bool get carto => _chiave.isNotEmpty;
+  /// Usa CARTO Positron / Dark Matter come stile predefinito (vettoriale rasterizzato ad alto contrasto).
+  static const bool carto = true;
 
-  /// La cartina e' scura. Solo con CARTO: quella di OpenStreetMap e'
-  /// chiara anche col tema scuro, e i segni devono leggersi su quella.
+  /// La cartina e' scura in Dark Mode.
   final bool scura;
 
-  String get url => carto
-      ? 'https://{s}.basemaps.cartocdn.com/'
-          '${scura ? 'dark_all' : 'light_all'}/{z}/{x}/{y}{r}.png?key=$_chiave'
-      : 'https://tile.openstreetmap.org/{z}/{x}/{y}.png';
+  String get url {
+    final style = scura ? 'dark_all' : 'light_all';
+    final base = 'https://{s}.basemaps.cartocdn.com/$style/{z}/{x}/{y}{r}.png';
+    return _chiave.isNotEmpty ? '$base?key=$_chiave' : base;
+  }
 
-  List<String> get sottodomini =>
-      carto ? const ['a', 'b', 'c', 'd'] : const <String>[];
+  List<String> get sottodomini => const ['a', 'b', 'c', 'd'];
 
-  String get attribuzione => carto
-      ? '© contributori di OpenStreetMap · © CARTO'
-      : '© contributori di OpenStreetMap';
+  String get attribuzione => '© OpenStreetMap · © CARTO';
 
   // I segni. Sulla cartina chiara quelli di sempre; su quella scura toni
   // piu' chiari, o le due direzioni sparirebbero nel grigio delle strade.

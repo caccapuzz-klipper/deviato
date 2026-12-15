@@ -18,6 +18,7 @@ import '../core/sources/scioperi_mit.dart';
 import '../core/sources/trip_updates_gtt.dart';
 import '../core/sources/vehicles_source.dart';
 import 'fonte_dati.dart';
+import 'guidance_controller.dart';
 import 'live_vehicles_hub.dart';
 import 'settings.dart';
 
@@ -50,6 +51,7 @@ class AppRepository extends ChangeNotifier {
   late final LiveVehiclesHub vehiclesHub = LiveVehiclesHub(
     source: VehiclesSource(http: http),
   );
+  late final ActiveGuidanceController guidance = ActiveGuidanceController();
   late final TripUpdatesGttSource tripUpdates = TripUpdatesGttSource(http: http);
   late final RealtimeOverlayService realtimeOverlay =
       RealtimeOverlayService(http: http);
@@ -79,6 +81,7 @@ class AppRepository extends ChangeNotifier {
 
   @override
   void dispose() {
+    guidance.dispose();
     vehiclesHub.dispose();
     if (_ownsHttp) {
       http.close();

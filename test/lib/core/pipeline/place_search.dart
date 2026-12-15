@@ -60,16 +60,24 @@ class PlaceSearchService {
     }
 
     final remotePlaces = await _searchPhoton(trimmed, bias: bias);
+    final effectiveRemote = remotePlaces.isNotEmpty
+        ? remotePlaces
+        : await _searchNominatim(trimmed);
 
     final out = <SearchPlace>[];
     final seenIds = <String>{};
 
-    for (final s in localStops) {
+    // Bilancia fermate locali esatte e luoghi/indirizzi senza saturare la lista.
+    for (final s in localStops.take(4)) {
       if (seenIds.add(s.id)) out.add(s);
     }
-    for (final p in remotePlaces) {
+    for (final p in effectiveRemote.take(6)) {
       if (out.length >= maxResults) break;
       if (seenIds.add(p.id)) out.add(p);
+    }
+    for (final s in localStops.skip(4)) {
+      if (out.length >= maxResults) break;
+      if (seenIds.add(s.id)) out.add(s);
     }
     return out.take(maxResults).toList(growable: false);
   }
@@ -180,6 +188,98 @@ class PlaceSearchService {
       out.add(
         SearchPlace(
           id: 'osm:$osmId',
+          title: title,
+          subtitle: subtitleParts.join(' · '),
+          position: point,
+          kind: isAddress ? PlaceKind.address : PlaceKind.poi,
+        ),
+      );
+    }
+
+    _photonCache[normKey] = out;
+    return out;
+  }
+
+  Future<List<SearchPlace>> _searchNominatim(String query) async {
+    final normKey = 'nom:${query.toLowerCase()}';
+    final cached = _photonCache[normKey];
+    if (cached != null) return cached;
+
+    final uri = Uri.https('nominatim.openstreetmap.org', '/search', {
+      'format': 'jsonv2',
+      'addressdetails': '1',
+      'limit': '6',
+      'bounded': '1',
+      'viewbox':
+          '${GttConfig.bboxMinLon},${GttConfig.bboxMaxLat},${GttConfig.bboxMaxLon},${GttConfig.bboxMinLat}',
+      'q': query,
+    });
+
+    final String body;
+    try {
+      body = await _http.getTextPolite(
+        uri.toString(),
+        timeout: const Duration(seconds: 7),
+      );
+    } on Object {
+      return const [];
+    }
+
+    final List<dynamic> list;
+    try {
+      final decoded = jsonDecode(body);
+      if (decoded is! List) return const [];
+      list = decoded;
+    } on Object {
+      return const [];
+    }
+
+    final out = <SearchPlace>[];
+    for (final raw in list) {
+      if (raw is! Map<String, dynamic>) continue;
+      final lat = double.tryParse(raw['lat']?.toString() ?? '');
+      final lon = double.tryParse(raw['lon']?.toString() ?? '');
+      if (lat == null || lon == null) continue;
+      final point = GeoPoint(lat, lon);
+      if (!point.isPlausible) continue;
+
+      final addr = (raw['address'] as Map<String, dynamic>?) ?? const {};
+      final name = (raw['name'] as String?)?.trim();
+      final road = (addr['road'] as String?)?.trim();
+      final house = (addr['house_number'] as String?)?.trim();
+      final city = (addr['city'] as String?)?.trim() ??
+          (addr['town'] as String?)?.trim() ??
+          (addr['village'] as String?)?.trim() ??
+          'Torino';
+
+      final String title;
+      if (name != null && name.isNotEmpty) {
+        title = name;
+      } else if (road != null && road.isNotEmpty) {
+        title = house != null && house.isNotEmpty ? '$road $house' : road;
+      } else {
+        final disp = (raw['display_name'] as String?)?.split(',').first.trim();
+        if (disp == null || disp.isEmpty) continue;
+        title = disp;
+      }
+
+      final subtitleParts = <String>[
+        if (road != null &&
+            road.isNotEmpty &&
+            road.toLowerCase() != title.toLowerCase())
+          house != null && house.isNotEmpty ? '$road $house' : road,
+        city,
+      ];
+
+      final osmType = (raw['type'] as String?) ?? '';
+      final isAddress =
+          osmType == 'house' || osmType == 'residential' || road != null && name == null;
+      final placeId = raw['place_id']?.toString() ??
+          '${lat.toStringAsFixed(5)},${lon.toStringAsFixed(5)}';
+
+      out.add(
+        SearchPlace(
+          id: 'nom:$placeId',
           title: title,
           subtitle: subtitleParts.join(' · '),
           position: point,

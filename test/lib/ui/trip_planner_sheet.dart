@@ -94,6 +94,7 @@ class _TripPlannerSheetState extends State<_TripPlannerSheet> {
 
   late GeoPoint _origin = widget.initialOrigin ?? _torinoCenter;
   late bool _usedFallbackOrigin = widget.initialOrigin == null;
+  String? _customOriginTitle;
   bool _loading = true;
   String? _error;
   List<TripOption> _options = const [];
@@ -178,7 +179,7 @@ class _TripPlannerSheetState extends State<_TripPlannerSheet> {
       _error = null;
     });
 
-    if (widget.initialOrigin == null) {
+    if (widget.initialOrigin == null && _customOriginTitle == null) {
       final loc = UserLocation();
       final denial = await loc.ensurePermission();
       if (denial == null) {
@@ -264,6 +265,23 @@ class _TripPlannerSheetState extends State<_TripPlannerSheet> {
     );
   }
 
+  Future<void> _pickCustomOrigin() async {
+    final chosen = await showDestinationSearchSheet(
+      context,
+      widget.repo,
+      userLocation: _origin,
+      title: 'Da dove parti?',
+      hintText: 'Cerca partenza (indirizzo, luogo o fermata)',
+    );
+    if (chosen == null || !mounted) return;
+    setState(() {
+      _origin = chosen.position;
+      _customOriginTitle = chosen.title;
+      _usedFallbackOrigin = false;
+    });
+    unawaited(_compute());
+  }
+
   String _timeLabel() {
     if (_timeMode == QueryTimeMode.departNow || _customTime == null) {
       return 'Parti adesso';
@@ -296,11 +314,35 @@ class _TripPlannerSheetState extends State<_TripPlannerSheet> {
                       overflow: TextOverflow.ellipsis,
                     ),
                     const SizedBox(height: 2),
-                    Text(
-                      _usedFallbackOrigin
-                          ? 'Da: Centro Torino (attiva GPS per la tua posizione)'
-                          : 'Da: La tua posizione attuale',
-                      style: TransitTypography.metadata(context),
+                    InkWell(
+                      onTap: _pickCustomOrigin,
+                      borderRadius: BorderRadius.circular(6),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Flexible(
+                              child: Text(
+                                _customOriginTitle != null
+                                    ? 'Da: $_customOriginTitle'
+                                    : (_usedFallbackOrigin
+                                        ? 'Da: Centro Torino (tocca per cambiare)'
+                                        : 'Da: La tua posizione (tocca per cambiare)'),
+                                style: TransitTypography.metadata(context),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(
+                              Icons.edit_rounded,
+                              size: 13,
+                              color: TransitColors.brandPrimary(context),
+                            ),
+                          ],
+                        ),
+                      ),
                     ),
                   ],
                 ),
@@ -464,7 +506,7 @@ class _TripOptionCardState extends State<_TripOptionCard> {
         borderRadius: BorderRadius.circular(TransitSizes.radiusCard),
         border: Border.all(
           color: widget.selected
-              ? TransitColors.brandGreen
+              ? TransitColors.brandPrimary(context)
               : TransitColors.separator(context),
           width: widget.selected ? 2 : TransitSizes.hairline,
         ),
@@ -679,8 +721,8 @@ class _TripOptionCardState extends State<_TripOptionCard> {
                         Expanded(
                           child: FilledButton.icon(
                             style: FilledButton.styleFrom(
-                              backgroundColor: TransitColors.brandGreen,
-                              foregroundColor: TransitColors.white,
+                              backgroundColor: TransitColors.brandPrimary(context),
+                              foregroundColor: TransitColors.onBrandPrimary(context),
                             ),
                             onPressed: widget.onStartGuidance,
                             icon: const Icon(Icons.navigation_rounded, size: 17),
@@ -864,6 +906,8 @@ class _LegRow extends StatelessWidget {
     );
   }
 }
+
+typedef TransferStatusBadge = _TransferStatusPill;
 
 class _TransferStatusPill extends StatelessWidget {
   const _TransferStatusPill({required this.check});

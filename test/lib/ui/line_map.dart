@@ -325,7 +325,7 @@ class _LineMapState extends State<LineMap> {
                     : const _Pulsazione(),
                 // Seguendo, solo l'azione: che i mezzi si seguono lo dice
                 // l'indicatore, quanti sono lo dice la mappa.
-                testo: widget.watching ? 'Interrompi' : 'Segui i mezzi',
+                testo: widget.watching ? 'Interrompi' : 'Mezzi live',
                 descrizione: !widget.watching
                     ? null
                     : n == 0

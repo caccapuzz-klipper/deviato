@@ -54,7 +54,7 @@ class TransferConnectionVerifier {
     required TripUpdatesGttSource tripUpdates,
     Map<String, ArriviFermata?>? cache,
     DateTime? now,
-    int minTransferMinutes = 1,
+    int minTransferMinutes = 2,
   }) async {
     if (option.transfers == 0 || option.transitLegs.length < 2) {
       return option;
@@ -77,8 +77,31 @@ class TransferConnectionVerifier {
 
       if (transitIndex == 0) {
         transitIndex++;
-        updatedLegs.add(leg);
-        cursorTime = leg.scheduledArrival ?? cursorTime.add(leg.duration);
+        final legWait = leg.waitDuration ?? Duration.zero;
+        final dep = leg.scheduledDeparture ??
+            (cursorTime.add(legWait));
+        final effectiveDep = dep.isBefore(cursorTime) ? cursorTime : dep;
+        final Duration rideDur;
+        if (leg.scheduledDeparture != null &&
+            leg.scheduledArrival != null &&
+            leg.scheduledArrival!.isAfter(leg.scheduledDeparture!)) {
+          rideDur = leg.scheduledArrival!.difference(leg.scheduledDeparture!);
+        } else if (leg.duration > legWait) {
+          rideDur = leg.duration - legWait;
+        } else {
+          // Velocità urbana prudenziale (~15 km/h = 4.2 m/s), minimo 3 min.
+          rideDur = Duration(
+            seconds: math.max(180, (leg.distanceMeters / 4.2).round()),
+          );
+        }
+        final arr = effectiveDep.add(rideDur);
+        updatedLegs.add(
+          leg.copyWith(
+            scheduledDeparture: effectiveDep,
+            scheduledArrival: arr,
+          ),
+        );
+        cursorTime = arr;
         continue;
       }
 
@@ -237,7 +260,7 @@ class TransferConnectionVerifier {
     required int currentLegIndex,
     required TripUpdatesGttSource tripUpdates,
     DateTime? now,
-    int minTransferMinutes = 1,
+    int minTransferMinutes = 2,
   }) async {
     final refNow = now ?? DateTime.now();
     final legs = option.legs;

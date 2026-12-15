@@ -4,9 +4,11 @@ import 'package:flutter/material.dart';
 
 import 'core/geo/projection.dart';
 import 'core/models/transit.dart';
+import 'core/text/display_names.dart';
 import 'data/app_repository.dart';
 import 'data/home_widget_bridge.dart';
 import 'data/settings.dart';
+import 'ui/favorite_stop_widget.dart';
 import 'ui/home_screen.dart';
 import 'ui/stop_screen.dart';
 import 'ui/theme.dart';
@@ -52,10 +54,38 @@ class _GttAppState extends State<GttApp> {
       },
     );
     HomeWidgetBridge.listenDeepLinks(_handleDeepLink);
+    widget.repo.guidance.onOpenRequested = () {
+      _navigatorKey.currentState?.popUntil((r) => r.isFirst);
+      widget.repo.guidance.expand();
+    };
   }
 
   void _handleDeepLink(Uri uri) {
     if (uri.scheme != 'deviato') return;
+    if (uri.host == 'guidance') {
+      _navigatorKey.currentState?.popUntil((r) => r.isFirst);
+      widget.repo.guidance.expand();
+      return;
+    }
+    if (uri.host == 'home') {
+      _navigatorKey.currentState?.popUntil((r) => r.isFirst);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final navCtx = _navigatorKey.currentContext;
+        if (navCtx == null || !mounted) return;
+        showFavoriteStopPicker(
+          navCtx,
+          widget.repo,
+          onSelected: (stop) async {
+            await FavoriteWidgetStop.save(
+              id: stop.id,
+              name: DisplayNames.stop(stop),
+              code: stop.code,
+            );
+          },
+        );
+      });
+      return;
+    }
     if (uri.host == 'stop') {
       final code = uri.queryParameters['code'];
       final id = uri.queryParameters['id'] ?? code ?? '';

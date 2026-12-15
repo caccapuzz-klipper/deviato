@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui';
 
 import 'package:flutter/cupertino.dart';
@@ -60,14 +61,36 @@ class _LineScreenState extends State<LineScreen> {
   /// cima la dice gia'; gli avvisi restano a un tocco.
   static const _avvisiApertiMax = 3;
 
+  bool _loadingLine = false;
+  bool _loadFailed = false;
+  int _selectedDirectionIdx = 0;
+
   @override
   void initState() {
     super.initState();
     // Dopo il frame: cambiarlo durante la costruzione farebbe partire un
     // notifyListeners mentre l'albero si sta ancora montando.
-    WidgetsBinding.instance.addPostFrameCallback(
-      (_) => widget.repo.setVisibleLine(widget.line.routeId),
-    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      widget.repo.setVisibleLine(widget.line.routeId);
+      if (widget.repo.statusOf(widget.line.routeId) == null) {
+        unawaited(_ensureLoaded());
+      }
+    });
+  }
+
+  Future<void> _ensureLoaded() async {
+    if (_loadingLine) return;
+    setState(() {
+      _loadingLine = true;
+      _loadFailed = false;
+    });
+    final res = await widget.repo.loadLine(widget.line);
+    if (!mounted) return;
+    setState(() {
+      _loadingLine = false;
+      _loadFailed = res == null;
+    });
   }
 
   @override
@@ -224,9 +247,57 @@ class _LineScreenState extends State<LineScreen> {
 
   Widget _content(BuildContext context) {
     final status = widget.repo.statusOf(widget.line.routeId);
-    // La schermata si apre solo su una linea gia' controllata, ma toglierla
-    // dalla watchlist mentre e' aperta la lascerebbe senza dati.
-    if (status == null) return const Scaffold(body: SizedBox.shrink());
+    if (status == null) {
+      return Scaffold(
+        backgroundColor: AppleColors.systemGroupedBackground(context),
+        appBar: AppBar(
+          title: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              LineBadge(line: widget.line, height: 28),
+              const SizedBox(width: 10),
+              Flexible(
+                child: Text(
+                  'Linea ${widget.line.shortName}',
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: _loadFailed && !_loadingLine
+                ? Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.cloud_off_rounded, size: 42),
+                      const SizedBox(height: 12),
+                      const Text(
+                        'Impossibile caricare i dati della linea.',
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 12),
+                      FilledButton.icon(
+                        onPressed: _ensureLoaded,
+                        icon: const Icon(Icons.refresh_rounded),
+                        label: const Text('Riprova'),
+                      ),
+                    ],
+                  )
+                : const Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(),
+                      SizedBox(height: 12),
+                      Text('Caricamento percorso e fermate…'),
+                    ],
+                  ),
+          ),
+        ),
+      );
+    }
     final checking = widget.repo.isRefreshingAll;
     final osservando = widget.repo.isWatching(widget.line.routeId);
     final esito = widget.repo.watchResultOf(widget.line.routeId);
@@ -381,6 +452,23 @@ class _LineScreenState extends State<LineScreen> {
               const _Intestazione('Terminati'),
               for (final g in finiti) _ReportCard(reports: g, status: status),
             ],
+
+            _FermateDellaLineaSection(
+              line: widget.line,
+              status: status,
+              selectedDirection: _selectedDirectionIdx,
+              onSelectDirection: (i) =>
+                  setState(() => _selectedDirectionIdx = i),
+              isSaved: (stop, shape) =>
+                  widget.repo.isSaved(_salvata(stop, shape)),
+              onToggleSave: (stop, shape) => _salva(stop, shape),
+              onOpenArrivals: (stop) => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => StopScreen(stop: stop, repo: widget.repo),
+                ),
+              ),
+            ),
           ],
         ),
       ),
@@ -411,12 +499,12 @@ class _PulsanteMezzi extends StatelessWidget {
     final String testo;
     if (osservando) {
       testo = mezzi == 0
-          ? 'Ricerca dei mezzi…'
-          : '$mezzi ${mezzi == 1 ? "mezzo" : "mezzi"} sulla mappa';
+          ? 'Mezzi live · ricerca…'
+          : 'Mezzi live ($mezzi)';
     } else if (esito) {
-      testo = 'Esito dei mezzi';
+      testo = 'Mezzi live · risultato';
     } else {
-      testo = 'Segui i mezzi';
+      testo = 'Mezzi live';
     }
 
     final isDark = Theme.of(context).brightness == Brightness.dark;
@@ -1105,6 +1193,157 @@ class _OriginalTextState extends State<_OriginalText> {
             Text('Fino al ${_data(fine)}/${fine.year}', style: piccolo)
           else
             Text('Fine non indicata', style: piccolo),
+        ],
+      ),
+    );
+  }
+}
+
+class _FermateDellaLineaSection extends StatelessWidget {
+  const _FermateDellaLineaSection({
+    required this.line,
+    required this.status,
+    required this.selectedDirection,
+    required this.onSelectDirection,
+    required this.isSaved,
+    required this.onToggleSave,
+    required this.onOpenArrivals,
+  });
+
+  final TransitLine line;
+  final LineStatus status;
+  final int selectedDirection;
+  final ValueChanged<int> onSelectDirection;
+  final bool Function(TransitStop stop, RouteShape shape) isSaved;
+  final Future<void> Function(TransitStop stop, RouteShape shape) onToggleSave;
+  final void Function(TransitStop stop) onOpenArrivals;
+
+  @override
+  Widget build(BuildContext context) {
+    final shapes = status.mainShapes.isNotEmpty
+        ? status.mainShapes
+        : status.allShapes;
+    if (shapes.isEmpty) return const SizedBox.shrink();
+
+    final safeIdx = selectedDirection.clamp(0, shapes.length - 1);
+    final shape = shapes[safeIdx];
+    final stops = shape.stops;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            'FERMATE DELLA LINEA (${stops.length})',
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.6,
+              color: AppleColors.secondaryLabel(context),
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (shapes.length > 1)
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (var i = 0; i < shapes.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 8),
+                    ChoiceChip(
+                      label: Text(
+                        'verso ${DisplayNames.direction(shapes[i].headsign, longName: line.longName)}',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      selected: i == safeIdx,
+                      onSelected: (_) => onSelectDirection(i),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          const SizedBox(height: 8),
+          if (stops.isEmpty)
+            Text(
+              'Nessuna fermata disponibile per questa direzione.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: AppleColors.secondaryLabel(context),
+              ),
+            )
+          else
+            Card(
+              elevation: 0,
+              color: AppleColors.secondarySystemGroupedBackground(context),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: BorderSide(
+                  color: AppleColors.separator(context),
+                  width: 0.5,
+                ),
+              ),
+              child: Column(
+                children: [
+                  for (var i = 0; i < stops.length; i++) ...[
+                    if (i > 0) const Divider(height: 1, indent: 46),
+                    ListTile(
+                      dense: true,
+                      leading: Container(
+                        width: 10,
+                        height: 10,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: i == 0 || i == stops.length - 1
+                              ? scheme.primary
+                              : Colors.transparent,
+                          border: Border.all(
+                            color: scheme.primary,
+                            width: 2,
+                          ),
+                        ),
+                      ),
+                      title: Text(
+                        DisplayNames.stop(stops[i]),
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14,
+                        ),
+                      ),
+                      subtitle: stops[i].code != null
+                          ? Text(
+                              'Palina ${stops[i].code}',
+                              style: const TextStyle(fontSize: 11),
+                            )
+                          : null,
+                      trailing: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            icon: Icon(
+                              isSaved(stops[i], shape)
+                                  ? Icons.star_rounded
+                                  : Icons.star_border_rounded,
+                              color: isSaved(stops[i], shape)
+                                  ? Colors.amber
+                                  : AppleColors.secondaryLabel(context),
+                              size: 20,
+                            ),
+                            tooltip: isSaved(stops[i], shape)
+                                ? 'Rimuovi fermata salvata'
+                                : 'Salva fermata',
+                            onPressed: () => onToggleSave(stops[i], shape),
+                          ),
+                          const Icon(Icons.chevron_right, size: 18),
+                        ],
+                      ),
+                      onTap: () => onOpenArrivals(stops[i]),
+                    ),
+                  ],
+                ],
+              ),
+            ),
         ],
       ),
     );

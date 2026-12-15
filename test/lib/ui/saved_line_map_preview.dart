@@ -229,7 +229,7 @@ class SavedLineMapPreview extends StatelessWidget {
                       ),
                       const SizedBox(width: 4),
                       Text(
-                        'Nessun bus',
+                        'Nessun mezzo live',
                         style: AppleTypography.caption2(context),
                       ),
                     ],

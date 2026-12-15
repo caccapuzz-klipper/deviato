@@ -48,7 +48,7 @@ void main() {
     expect(opened, isTrue);
   });
 
-  testWidgets('quando non ci sono bus mostra Nessun bus', (tester) async {
+  testWidgets('quando non ci sono mezzi mostra Nessun mezzo live', (tester) async {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
@@ -63,6 +63,6 @@ void main() {
     );
     await tester.pump();
 
-    expect(find.text('Nessun bus'), findsOneWidget);
+    expect(find.text('Nessun mezzo live'), findsOneWidget);
   });
 }

@@ -136,7 +136,7 @@ class LiveWatchCard extends StatelessWidget {
               ),
               onPressed: onStart,
               icon: const Icon(CupertinoIcons.eye, size: 18),
-              label: const Text('Segui i mezzi'),
+              label: const Text('Mezzi live'),
             ),
             // Una linea alla volta: due osservazioni in parallelo
             // raddoppierebbero le richieste al feed di GTT, e nessuno

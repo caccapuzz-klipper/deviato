@@ -90,4 +90,30 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(calls, greaterThan(beforePause));
   });
+
+  test('normalizza suffissi di bacino GTT (3 vs 3U, 72 vs 72U, M1 intatto)',
+      () async {
+    expect(VehiclesSource.normalizeRouteKey('3U'), '3');
+    expect(VehiclesSource.normalizeRouteKey('72U'), '72');
+    expect(VehiclesSource.normalizeRouteKey('M1'), 'M1');
+    expect(VehiclesSource.normalizeRouteKey('10N'), '10N');
+
+    final mockClient = MockClient(
+      (req) async => http.Response.bytes(
+        _buildFeed([('V1', '3'), ('V2', '72U')]),
+        200,
+      ),
+    );
+    final hub = LiveVehiclesHub(
+      source: VehiclesSource(http: GttHttp(client: mockClient)),
+      pollInterval: const Duration(seconds: 60),
+    );
+    addTearDown(hub.dispose);
+
+    await hub.refreshNow();
+
+    expect(hub.vehiclesForRoute('3U').single.vehicleId, 'V1');
+    expect(hub.vehiclesForRoute('72').single.vehicleId, 'V2');
+    expect(hub.tracksForRoute('3').single.vehicleId, 'V1');
+  });
 }

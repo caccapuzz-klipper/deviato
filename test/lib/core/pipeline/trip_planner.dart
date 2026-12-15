@@ -261,7 +261,8 @@ class TripPlanner {
           transfers: 0,
           hasAnyDeviation: false,
           hasSkippedStop: false,
-          scoreMinutes: walkOnly.duration.inSeconds / 60.0,
+          scoreMinutes: walkOnly.duration.inSeconds / 60.0 +
+              (preferLessWalking ? walkOnly.distanceMeters / 40.0 : 0.0),
         ),
       );
     }
@@ -307,6 +308,8 @@ class TripPlanner {
           final opt = _buildOption(
             origin: origin,
             destination: destination,
+            preferLessWalking: preferLessWalking,
+            avoidDeviations: avoidDeviations,
             legsSpec: [
               (
                 line: line,
@@ -363,6 +366,8 @@ class TripPlanner {
         final opt = _buildOption(
           origin: origin,
           destination: destination,
+          preferLessWalking: preferLessWalking,
+          avoidDeviations: avoidDeviations,
           legsSpec: [
             (
               line: lineA,
@@ -390,31 +395,38 @@ class TripPlanner {
       }
     }
 
-    // Deduplica per firma percorso prima di arricchire con rete/realtime.
+    // Deduplica per sequenza di linee prima di arricchire con rete/realtime.
     final deduped = _deduplicate(candidates);
     deduped.sort((a, b) => a.scoreMinutes.compareTo(b.scoreMinutes));
     final top = deduped.take(6).toList();
 
-    // Arricchisce le top opzioni con tempi reali (palina) e percorso pedonale Valhalla.
-    if (tripUpdates != null || walkingRouter != null) {
+    // Arricchisce le top opzioni con tempi reali, polilinee reali (shapes.txt) e camminata Valhalla.
+    if (tripUpdates != null || walkingRouter != null || loadShape != null) {
       final arriviCache = <String, ArriviFermata?>{};
-      for (var i = 0; i < top.length && i < 4; i++) {
+      final shapeCache = <(String, int), RouteShape?>{};
+      for (var i = 0; i < top.length && i < 5; i++) {
         top[i] = await _enrichOption(
           top[i],
+          statuses: statuses,
           tripUpdates: tripUpdates,
           walkingRouter: walkingRouter,
+          loadShape: loadShape,
+          shapeCache: shapeCache,
           arriviCache: arriviCache,
           now: refNow,
+          preferLessWalking: preferLessWalking,
+          avoidDeviations: avoidDeviations,
         );
       }
       top.sort((a, b) => a.scoreMinutes.compareTo(b.scoreMinutes));
     }
 
-    return _verifyTransfers(
+    final verified = await _verifyTransfers(
       top.take(5).toList(growable: false),
       tripUpdates: tripUpdates,
       now: refNow,
     );
+    return verified;
   }
 
   Future<List<TripOption>> _verifyTransfers(
@@ -452,11 +464,16 @@ class TripPlanner {
     double maxMeters,
     int limit,
   ) {
+    final metroMax = math.max(maxMeters, 1200.0);
     final matches = <_NearbyStop>[];
     for (final f in fermate) {
       if (f.passaggi.isEmpty) continue;
+      final isMetro = f.passaggi.any((p) {
+        final up = p.routeId.toUpperCase();
+        return up == 'M1' || up.startsWith('M1');
+      });
       final d = f.stop.position.meters.distanceTo(targetPt);
-      if (d <= maxMeters) {
+      if (d <= (isMetro ? metroMax : maxMeters)) {
         matches.add(_NearbyStop(f, d));
       }
     }
@@ -590,6 +607,8 @@ class TripPlanner {
   TripOption? _buildOption({
     required GeoPoint origin,
     required GeoPoint destination,
+    bool preferLessWalking = false,
+    bool avoidDeviations = false,
     required List<
         ({
           TransitLine line,
@@ -636,7 +655,7 @@ class TripPlanner {
       );
       if (devInfo.hasDeviation) {
         hasAnyDeviation = true;
-        penaltyMinutes += 4.0;
+        penaltyMinutes += avoidDeviations ? 14.0 : 4.0;
       }
       if (devInfo.hasSkippedStop) {
         hasSkippedStop = true;
@@ -692,6 +711,10 @@ class TripPlanner {
       );
       totalSeconds += finalWalk.duration.inSeconds;
       totalWalkMeters += finalWalk.distanceMeters;
+    }
+
+    if (preferLessWalking) {
+      penaltyMinutes += totalWalkMeters / 40.0;
     }
 
     final sig = legsSpec
@@ -783,10 +806,14 @@ class TripPlanner {
       final key = opt.isPureWalk
           ? 'walk-only'
           : opt.transitLegs
-              .map((l) => '${l.line?.routeId}:${l.directionId}')
+              .map((l) =>
+                  (l.line?.shortName ?? l.line?.routeId ?? '').toUpperCase())
               .join('->');
       final existing = bestByKey[key];
-      if (existing == null || opt.scoreMinutes < existing.scoreMinutes) {
+      if (existing == null ||
+          opt.scoreMinutes < existing.scoreMinutes - 0.5 ||
+          ((opt.scoreMinutes - existing.scoreMinutes).abs() <= 0.5 &&
+              opt.totalWalkMeters < existing.totalWalkMeters)) {
         bestByKey[key] = opt;
       }
     }
@@ -795,15 +822,22 @@ class TripPlanner {
 
   Future<TripOption> _enrichOption(
     TripOption option, {
+    required Map<String, LineStatus> statuses,
     TripUpdatesGttSource? tripUpdates,
     WalkingRouter? walkingRouter,
+    Future<RouteShape?> Function(String routeId, int directionId)? loadShape,
+    required Map<(String, int), RouteShape?> shapeCache,
     required Map<String, ArriviFermata?> arriviCache,
     required DateTime now,
+    bool preferLessWalking = false,
+    bool avoidDeviations = false,
   }) async {
     final updatedLegs = <TripLeg>[];
     var totalSeconds = 0;
     var totalWalkMeters = 0.0;
     var penaltyMinutes = option.transfers * 5.0;
+    var transitIdx = 0;
+    var walkBeforeTransitSeconds = 0;
 
     for (final leg in option.legs) {
       if (leg.type == TripLegType.walk) {
@@ -822,14 +856,56 @@ class TripPlanner {
         updatedLegs.add(walkLeg);
         totalSeconds += walkLeg.duration.inSeconds;
         totalWalkMeters += walkLeg.distanceMeters;
+        if (transitIdx == 0) {
+          walkBeforeTransitSeconds += walkLeg.duration.inSeconds;
+        }
       } else {
+        final isFirstTransit = transitIdx == 0;
+        transitIdx++;
         var transitLeg = leg;
-        if (leg.hasDeviation) penaltyMinutes += 4.0;
+        if (leg.hasDeviation) {
+          penaltyMinutes += avoidDeviations ? 14.0 : 4.0;
+        }
         if (leg.isSkippedStopWarning) penaltyMinutes += 20.0;
 
         final stop = leg.fromStop;
+        final toStop = leg.toStop;
         final line = leg.line;
-        if (tripUpdates != null &&
+
+        // Carica la geometria reale della linea da shapes.txt se mancante/dritto.
+        if (transitLeg.geometry.length <= 2 &&
+            line != null &&
+            stop != null &&
+            toStop != null) {
+          final poly = await _resolveTransitGeometry(
+            line: line,
+            preferredDir: leg.directionId ?? 0,
+            from: stop,
+            to: toStop,
+            statuses: statuses,
+            loadShape: loadShape,
+            shapeCache: shapeCache,
+          );
+          if (poly.length > 2) {
+            final polyMeters = math.max(
+              100.0,
+              Geometry.length(poly.map((p) => p.meters).toList()),
+            );
+            final oldWait =
+                transitLeg.waitDuration ?? const Duration(minutes: _defaultWaitMinutes);
+            final rideSec =
+                (polyMeters / _busSpeedMetersPerSec).round().clamp(180, 5400);
+            transitLeg = transitLeg.copyWith(
+              geometry: poly,
+              distanceMeters: polyMeters,
+              duration: oldWait + Duration(seconds: rideSec),
+            );
+          }
+        }
+
+        if (isFirstTransit &&
+            !transitLeg.isMetroStatic &&
+            tripUpdates != null &&
             stop != null &&
             line != null &&
             stop.code != null &&
@@ -858,24 +934,53 @@ class TripPlanner {
                       a.linea.toUpperCase() == line.routeId.toUpperCase(),
                 )
                 .firstOrNull;
-            final next = match?.prossimoPassaggio;
+            final minWalkMin = (walkBeforeTransitSeconds / 60.0).floor();
+            final validPassaggi =
+                (match?.passaggi ?? const <PassaggioArrivo>[])
+                    .where((p) {
+                      final m = p.minutiMancanti(now);
+                      return m != null && m >= minWalkMin && m <= 60;
+                    })
+                    .toList();
+            final next = validPassaggi.isNotEmpty
+                ? validPassaggi.first
+                : match?.prossimoPassaggio;
             final mins = next?.minutiMancanti(now);
             if (next != null && mins != null && mins >= 0 && mins <= 60) {
+              final depTime = now.add(Duration(minutes: mins));
+              final oldWait =
+                  transitLeg.waitDuration ?? const Duration(minutes: _defaultWaitMinutes);
+              final rawRide = transitLeg.duration - oldWait;
+              final rideOnly = rawRide.inSeconds >= 180
+                  ? rawRide
+                  : Duration(
+                      seconds: math.max(
+                        180,
+                        (transitLeg.distanceMeters / _busSpeedMetersPerSec).round(),
+                      ),
+                    );
               final newWait = Duration(minutes: mins);
-              final oldWait = leg.waitDuration ?? const Duration(minutes: _defaultWaitMinutes);
-              final rideOnly = leg.duration - oldWait;
-              transitLeg = leg.copyWith(
+              transitLeg = transitLeg.copyWith(
                 waitDuration: newWait,
                 duration: newWait + rideOnly,
                 isRealtime: next.isRealtime,
                 departureTimeLabel: next.etichettaTempo(now),
+                scheduledDeparture: depTime,
+                scheduledArrival: depTime.add(rideOnly),
               );
+            } else {
+              // Nessun passaggio imminente su questa linea alla fermata: penalizza forte.
+              penaltyMinutes += 35.0;
             }
           }
         }
         updatedLegs.add(transitLeg);
         totalSeconds += transitLeg.duration.inSeconds;
       }
+    }
+
+    if (preferLessWalking) {
+      penaltyMinutes += totalWalkMeters / 40.0;
     }
 
     final totalDuration = Duration(seconds: totalSeconds);
@@ -888,6 +993,9 @@ class TripPlanner {
       hasAnyDeviation: option.hasAnyDeviation,
       hasSkippedStop: option.hasSkippedStop,
       scoreMinutes: totalDuration.inSeconds / 60.0 + penaltyMinutes,
+      departureTime: option.departureTime ?? now,
+      arrivalTime: now.add(totalDuration),
+      primaryFrequencyMinutes: option.primaryFrequencyMinutes,
     );
   }
 
@@ -935,7 +1043,7 @@ class TripPlanner {
 
     for (var i = 0; i < options.length; i++) {
       final opt = options[i];
-      if (i >= 4) {
+      if (i >= 5) {
         out.add(opt);
         continue;
       }
@@ -959,35 +1067,26 @@ class TripPlanner {
         } else {
           var t = leg;
           final line = leg.line;
-          final dir = leg.directionId;
+          final dir = leg.directionId ?? 0;
           final from = leg.fromStop;
           final to = leg.toStop;
-          if (line != null && dir != null && from != null && to != null) {
-            final key = (line.routeId, dir);
-            RouteShape? shape;
-            if (shapeCache.containsKey(key)) {
-              shape = shapeCache[key];
-            } else {
-              shape = _shapeFor(statuses[line.routeId], dir);
-              if (shape == null && loadShape != null) {
-                try {
-                  shape = await loadShape(line.routeId, dir);
-                } on Object {
-                  shape = null;
-                }
-              }
-              shapeCache[key] = shape;
-            }
-            if (shape != null) {
-              final poly = _transitGeometry(shape, from, to);
-              if (poly.length >= 2) {
-                t = leg.copyWith(
-                  geometry: poly,
-                  distanceMeters: Geometry.length(
-                    poly.map((p) => p.meters).toList(),
-                  ),
-                );
-              }
+          if (line != null && from != null && to != null) {
+            final poly = await _resolveTransitGeometry(
+              line: line,
+              preferredDir: dir,
+              from: from,
+              to: to,
+              statuses: statuses,
+              loadShape: loadShape,
+              shapeCache: shapeCache,
+            );
+            if (poly.length > 2) {
+              t = leg.copyWith(
+                geometry: poly,
+                distanceMeters: Geometry.length(
+                  poly.map((p) => p.meters).toList(),
+                ),
+              );
             }
           }
           updatedLegs.add(t);
@@ -1011,5 +1110,48 @@ class TripPlanner {
       );
     }
     return out;
+  }
+
+  /// Risolve la polilinea reale del mezzo lungo `shapes.txt`, provando anche
+  /// la direzione opposta se `preferredDir` non copre `from -> to` in ordine.
+  Future<List<GeoPoint>> _resolveTransitGeometry({
+    required TransitLine line,
+    required int preferredDir,
+    required TransitStop from,
+    required TransitStop to,
+    required Map<String, LineStatus> statuses,
+    required Future<RouteShape?> Function(String routeId, int directionId)?
+        loadShape,
+    required Map<(String, int), RouteShape?> shapeCache,
+  }) async {
+    Future<RouteShape?> getShape(int dir) async {
+      final key = (line.routeId, dir);
+      if (shapeCache.containsKey(key)) return shapeCache[key];
+      var s = _shapeFor(statuses[line.routeId], dir);
+      if (s == null && loadShape != null) {
+        try {
+          s = await loadShape(line.routeId, dir);
+        } on Object {
+          s = null;
+        }
+      }
+      shapeCache[key] = s;
+      return s;
+    }
+
+    final primary = await getShape(preferredDir);
+    if (primary != null) {
+      final poly = _transitGeometry(primary, from, to);
+      if (poly.length > 2) return poly;
+    }
+
+    final altDir = preferredDir == 0 ? 1 : 0;
+    final alt = await getShape(altDir);
+    if (alt != null) {
+      final poly = _transitGeometry(alt, from, to);
+      if (poly.length > 2) return poly;
+    }
+
+    return [from.position, to.position];
   }
 }

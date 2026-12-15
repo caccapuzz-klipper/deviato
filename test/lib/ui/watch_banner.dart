@@ -3,7 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../core/models/transit.dart';
+import '../core/pipeline/trip_planner.dart';
+import '../core/text/display_names.dart';
 import '../data/app_repository.dart';
+import '../data/guidance_controller.dart';
 import 'line_screen.dart';
 import 'transit_theme.dart';
 
@@ -70,28 +73,43 @@ class _WatchBannerState extends State<WatchBanner> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: widget.repo,
+      listenable: Listenable.merge([widget.repo, widget.repo.guidance]),
       builder: (context, _) {
         final repo = widget.repo;
         final line = repo.watchingLine;
-        // Sulla schermata della linea osservata la striscia e' di troppo:
-        // la scheda sotto dice le stesse cose e ha il suo pulsante.
-        if (line == null || repo.visibleLineRouteId == line.routeId) {
+        final guidance = repo.guidance;
+        final showWatch =
+            line != null && repo.visibleLineRouteId != line.routeId;
+        final showGuidanceRibbon = guidance.isActive && !guidance.isExpanded;
+
+        if (!showWatch && !showGuidanceRibbon) {
           return widget.child;
         }
 
         return Column(
           children: [
-            _Striscia(
-              line: line,
-              mezzi: repo.liveTracks.length,
-              tempo: _tempo(repo),
-              onTap: _apri,
-              onStop: repo.stopWatch,
-            ),
+            if (showWatch)
+              _Striscia(
+                line: line,
+                mezzi: repo.liveTracks.length,
+                tempo: _tempo(repo),
+                onTap: _apri,
+                onStop: repo.stopWatch,
+              ),
+            if (showGuidanceRibbon)
+              MediaQuery.removePadding(
+                context: context,
+                removeTop: showWatch,
+                child: _GuidanceRibbon(
+                  guidance: guidance,
+                  onOpen: () {
+                    Navigator.of(context).popUntil((r) => r.isFirst);
+                    guidance.expand();
+                  },
+                ),
+              ),
             // La striscia ha gia' consumato la barra di stato: senza
-            // toglierla, ogni AppBar sotto la conta una seconda volta e
-            // lascia un vuoto di una sessantina di punti.
+            // toglierla, ogni AppBar sotto la conta una seconda volta.
             Expanded(
               child: MediaQuery.removePadding(
                 context: context,
@@ -110,6 +128,96 @@ class _WatchBannerState extends State<WatchBanner> {
   static String _tempo(AppRepository repo) {
     final d = repo.watchElapsed ?? Duration.zero;
     return d.inMinutes < 1 ? 'da meno di 1 min' : 'da ${d.inMinutes} min';
+  }
+}
+
+class _GuidanceRibbon extends StatelessWidget {
+  const _GuidanceRibbon({
+    required this.guidance,
+    required this.onOpen,
+  });
+
+  final ActiveGuidanceController guidance;
+  final VoidCallback onOpen;
+
+  @override
+  Widget build(BuildContext context) {
+    final leg = guidance.currentLeg;
+    if (leg == null) return const SizedBox.shrink();
+    final stepNum = guidance.currentLegIndex + 1;
+    final total = guidance.legs.length;
+    final label = leg.type == TripLegType.walk
+        ? 'A piedi → ${leg.toStop != null ? DisplayNames.stop(leg.toStop!) : guidance.destinationTitle}'
+        : 'Linea ${leg.line?.shortName ?? ""} → ${leg.toStop != null ? DisplayNames.stop(leg.toStop!) : guidance.destinationTitle}';
+    final brand = TransitColors.brandPrimary(context);
+    final onBrand = TransitColors.onBrandPrimary(context);
+
+    return SafeArea(
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+        child: Material(
+          color: Colors.transparent,
+          child: InkWell(
+            borderRadius: BorderRadius.circular(TransitSizes.radiusPill),
+            onTap: onOpen,
+            child: Container(
+              padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
+              decoration: BoxDecoration(
+                color: brand,
+                borderRadius: BorderRadius.circular(TransitSizes.radiusPill),
+                boxShadow: const [
+                  BoxShadow(
+                    color: Color(0x33000000),
+                    blurRadius: 8,
+                    offset: Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.navigation_rounded, size: 16, color: onBrand),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      '$stepNum/$total · $label',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: onBrand,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 12,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.chevron_left_rounded,
+                        size: 20, color: onBrand),
+                    tooltip: 'Tappa precedente',
+                    visualDensity: VisualDensity.compact,
+                    onPressed:
+                        guidance.canGoPrevious ? guidance.previousLeg : null,
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.chevron_right_rounded,
+                        size: 20, color: onBrand),
+                    tooltip: 'Tappa successiva',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: guidance.canGoNext ? guidance.nextLeg : null,
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, size: 18, color: onBrand),
+                    tooltip: 'Termina guida',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: guidance.stop,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 

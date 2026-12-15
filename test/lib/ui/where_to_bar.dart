@@ -44,17 +44,19 @@ class WhereToBar extends StatelessWidget {
               ),
               child: Row(
                 children: [
-                  const Icon(
+                  Icon(
                     Icons.search_rounded,
-                    color: TransitColors.brandGreen,
+                    color: TransitColors.brandPrimary(context),
                     size: 22,
                   ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
-                      'Dove vai?',
+                      'Cerca un indirizzo, luogo o fermata',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 16,
+                        fontSize: 15,
                         fontWeight: FontWeight.w600,
                         color: TransitColors.secondaryLabel(context),
                       ),
@@ -64,25 +66,26 @@ class WhereToBar extends StatelessWidget {
                     padding:
                         const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(
-                      color: TransitColors.brandGreen.withValues(alpha: 0.14),
+                      color: TransitColors.brandPrimary(context)
+                          .withValues(alpha: 0.16),
                       borderRadius:
                           BorderRadius.circular(TransitSizes.radiusPill),
                     ),
-                    child: const Row(
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(
                           Icons.directions_rounded,
                           size: 14,
-                          color: TransitColors.brandGreen,
+                          color: TransitColors.brandPrimary(context),
                         ),
-                        SizedBox(width: 4),
+                        const SizedBox(width: 4),
                         Text(
                           'Percorsi',
                           style: TextStyle(
                             fontSize: 11,
                             fontWeight: FontWeight.w700,
-                            color: TransitColors.brandGreen,
+                            color: TransitColors.brandPrimary(context),
                           ),
                         ),
                       ],
@@ -151,7 +154,7 @@ class _QuickPlaceChip extends StatelessWidget {
               Icon(
                 _iconFor(place.iconName),
                 size: 15,
-                color: TransitColors.brandGreen,
+                color: TransitColors.brandPrimary(context),
               ),
               const SizedBox(width: 6),
               Text(

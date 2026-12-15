@@ -21,12 +21,14 @@ class DestinationSelection {
   final GeoPoint position;
 }
 
-/// Foglio modale "Dove vuoi andare?" con ricerca debounced (Photon + IndiceFermate),
+/// Foglio modale "Dove vuoi andare?" con ricerca debounced (Photon/Nominatim + IndiceFermate),
 /// luoghi salvati (Casa, Lavoro, preferiti) e cronologia recente.
 Future<DestinationSelection?> showDestinationSearchSheet(
   BuildContext context,
   AppRepository repo, {
   GeoPoint? userLocation,
+  String title = 'Dove vuoi andare?',
+  String hintText = 'Cerca un indirizzo, luogo o fermata',
 }) {
   return showModalBottomSheet<DestinationSelection>(
     context: context,
@@ -37,6 +39,8 @@ Future<DestinationSelection?> showDestinationSearchSheet(
       child: _DestinationSearchSheet(
         repo: repo,
         userLocation: userLocation,
+        title: title,
+        hintText: hintText,
       ),
     ),
   );
@@ -46,10 +50,14 @@ class _DestinationSearchSheet extends StatefulWidget {
   const _DestinationSearchSheet({
     required this.repo,
     this.userLocation,
+    this.title = 'Dove vuoi andare?',
+    this.hintText = 'Cerca un indirizzo, luogo o fermata',
   });
 
   final AppRepository repo;
   final GeoPoint? userLocation;
+  final String title;
+  final String hintText;
 
   @override
   State<_DestinationSearchSheet> createState() =>
@@ -201,7 +209,7 @@ class _DestinationSearchSheetState extends State<_DestinationSearchSheet> {
                       textInputAction: TextInputAction.search,
                       onChanged: _onQueryChanged,
                       decoration: InputDecoration(
-                        hintText: 'Dove vuoi andare? (via, piazza, fermata)',
+                        hintText: widget.hintText,
                         prefixIcon: const Icon(Icons.search_rounded),
                         suffixIcon: query.isEmpty
                             ? null
@@ -311,56 +319,71 @@ class _DestinationSearchSheetState extends State<_DestinationSearchSheet> {
                             ),
                           ),
                         )
-                      : ListView.separated(
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          itemCount: _results.length,
-                          separatorBuilder: (_, _) =>
-                              const Divider(height: 1, indent: 64),
-                          itemBuilder: (context, index) {
-                            final place = _results[index];
-                            return ListTile(
-                              leading: CircleAvatar(
-                                backgroundColor: place.kind == PlaceKind.stop
-                                    ? TransitColors.brandGreen
-                                        .withValues(alpha: 0.14)
-                                    : TransitColors.secondarySurface(context),
-                                child: Icon(
-                                  place.kind == PlaceKind.stop
-                                      ? Icons.directions_bus_rounded
-                                      : Icons.place_rounded,
-                                  color: place.kind == PlaceKind.stop
-                                      ? TransitColors.brandGreen
-                                      : TransitColors.label(context),
-                                  size: 18,
-                                ),
-                              ),
-                              title: Text(
-                                place.title,
-                                style: const TextStyle(fontWeight: FontWeight.w600),
-                              ),
-                              subtitle: Text(
-                                place.subtitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                              trailing: IconButton(
-                                icon: const Icon(Icons.star_border_rounded),
-                                tooltip: 'Salva luogo rapido',
-                                onPressed: () => _promptSavePlace(place),
-                              ),
-                              onTap: () => _selectPlace(
-                                id: place.id,
-                                title: place.title,
-                                subtitle: place.subtitle,
-                                position: place.position,
-                              ),
-                            );
-                          },
-                        ),
+                      : _buildGroupedResults(context),
             ),
           ],
         );
       },
+    );
+  }
+
+  Widget _buildGroupedResults(BuildContext context) {
+    final places = _results
+        .where((r) => r.kind != PlaceKind.stop)
+        .toList(growable: false);
+    final stops = _results
+        .where((r) => r.kind == PlaceKind.stop)
+        .toList(growable: false);
+
+    return ListView(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      children: [
+        if (places.isNotEmpty) ...[
+          _sectionHeader(context, 'Luoghi e indirizzi'),
+          for (final place in places) _resultTile(context, place),
+        ],
+        if (stops.isNotEmpty) ...[
+          _sectionHeader(context, 'Fermate GTT'),
+          for (final place in stops) _resultTile(context, place),
+        ],
+      ],
+    );
+  }
+
+  Widget _resultTile(BuildContext context, SearchPlace place) {
+    final brand = TransitColors.brandPrimary(context);
+    final isStop = place.kind == PlaceKind.stop;
+    return ListTile(
+      leading: CircleAvatar(
+        backgroundColor: isStop
+            ? brand.withValues(alpha: 0.16)
+            : TransitColors.secondarySurface(context),
+        child: Icon(
+          isStop ? Icons.directions_bus_rounded : Icons.place_rounded,
+          color: isStop ? brand : TransitColors.label(context),
+          size: 18,
+        ),
+      ),
+      title: Text(
+        place.title,
+        style: const TextStyle(fontWeight: FontWeight.w600),
+      ),
+      subtitle: Text(
+        place.subtitle,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      ),
+      trailing: IconButton(
+        icon: const Icon(Icons.star_border_rounded),
+        tooltip: 'Salva luogo rapido',
+        onPressed: () => _promptSavePlace(place),
+      ),
+      onTap: () => _selectPlace(
+        id: place.id,
+        title: place.title,
+        subtitle: place.subtitle,
+        position: place.position,
+      ),
     );
   }
 

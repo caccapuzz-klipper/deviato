@@ -71,15 +71,15 @@ jobs:
 
       - uses: subosito/flutter-action@v2
         with:
-          flutter-version: "3.44.0"
+          channel: "stable"
           cache: true
 
       - name: Dipendenze
-        working-directory: app
+        working-directory: test
         run: flutter pub get
 
       - name: Calcolo
-        working-directory: app
+        working-directory: test
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           LLM_MODELLO: ${{ vars.LLM_MODELLO }}

@@ -63,6 +63,21 @@ class VehiclesSource {
 
   final GttHttp _http;
 
+  /// Normalizza un identificativo di linea GTT (`"3U"` → `"3"`, `"72U"` → `"72"`,
+  /// lasciando intatti codici come `"M1"`, `"10N"`, `"72B"`).
+  static String normalizeRouteKey(String raw) {
+    final trimmed = raw.trim().toUpperCase();
+    if (trimmed.length >= 2 &&
+        RegExp(r'^\d+[USE]$').hasMatch(trimmed)) {
+      return trimmed.substring(0, trimmed.length - 1);
+    }
+    return trimmed;
+  }
+
+  static bool routeMatches(String candidate, String target) =>
+      candidate.trim().toUpperCase() == target.trim().toUpperCase() ||
+      normalizeRouteKey(candidate) == normalizeRouteKey(target);
+
   Future<VehicleSnapshot> fetch({String? routeId}) async {
     final bytes = await _http.getBytes(GttConfig.vehiclesUrl);
     return parseSnapshot(bytes, routeId: routeId);
@@ -86,7 +101,7 @@ class VehiclesSource {
 
       totalInFeed++;
       final route = v.trip.routeId;
-      if (routeId != null && route != routeId) continue;
+      if (routeId != null && !routeMatches(route, routeId)) continue;
 
       matching.add(VehicleObservation(
         vehicleId: v.vehicle.id.isNotEmpty ? v.vehicle.id : entity.id,

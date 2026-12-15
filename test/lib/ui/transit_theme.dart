@@ -6,11 +6,20 @@ import 'package:flutter/services.dart';
 class TransitColors {
   const TransitColors._();
 
-  // Brand Primario
-  static const brandGreen = Color(0xFF02B875);        // Transit Green (pulsante GO, tracciamento attivo)
+  // Brand Primario DeviaTo (giallo-nero Torino) + Verde solo per stati positivi / Live
+  static const brandYellow = Color(0xFFF5B400);       // Giallo/Ambra primario (Light CTA & selezioni)
+  static const brandYellowDark = Color(0xFFFFD60A);   // Giallo/Ambra acceso (Dark CTA & selezioni)
+  static const brandGreen = Color(0xFF02B875);        // Verde per stato regolare e tracking live
   static const greenVibrant = Color(0xFF00C853);      // Live GPS pulse, onde radio satellitari
   static const darkBase = Color(0xFF010101);          // Nero profondo OLED (Dark Mode nativa, pin)
   static const white = Color(0xFFFEFEFE);             // Bianco puro riflettente per testi e bordi
+
+  static Color brandPrimary(BuildContext context) =>
+      Theme.of(context).brightness == Brightness.dark
+          ? brandYellowDark
+          : brandYellow;
+
+  static Color onBrandPrimary(BuildContext context) => darkBase;
 
   // Superfici
   static const surfaceDark1 = Color(0xFF1C1C1E);      // Schede primaria Dark Mode
@@ -390,11 +399,11 @@ class TransitFilterPill extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     final bgColor = selected
-        ? TransitColors.brandGreen
+        ? TransitColors.brandPrimary(context)
         : (isDark ? const Color(0x26FFFFFF) : const Color(0x12000000));
 
     final textColor = selected
-        ? TransitColors.white
+        ? TransitColors.onBrandPrimary(context)
         : TransitColors.label(context);
 
     return TransitBouncingButton(
@@ -727,9 +736,11 @@ class TransitFloatingButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final bg = active
-        ? TransitColors.brandGreen
+        ? TransitColors.brandPrimary(context)
         : (isDark ? const Color(0xEB1C1C1E) : const Color(0xF5FFFFFF));
-    final fg = active ? TransitColors.white : TransitColors.label(context);
+    final fg = active
+        ? TransitColors.onBrandPrimary(context)
+        : TransitColors.label(context);
 
     final btn = Material(
       color: bg,
