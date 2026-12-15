@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 import WidgetKit
 #if canImport(AppIntents)
 import AppIntents
@@ -11,12 +10,14 @@ private enum DeviatoShared {
   static let transitGreen = Color(red: 2.0 / 255.0, green: 184.0 / 255.0, blue: 117.0 / 255.0)
 }
 
-struct WidgetArrivalItem: Codable, Hashable {
+struct WidgetArrivalItem: Codable, Hashable, Identifiable {
   let line: String
   let direction: String
   let eta: String
   let orario: String?
   let isRealtime: Bool
+
+  var id: String { "\(line)|\(direction)|\(orario ?? eta)" }
 }
 
 struct WidgetStopPayload: Codable {
@@ -34,10 +35,9 @@ struct DeviatoWidgetEntry: TimelineEntry {
 }
 
 #if canImport(AppIntents)
-@available(iOS 17.0, *)
 struct RefreshStopIntent: AppIntent {
-  static var title: LocalizedStringResource = "Aggiorna fermata"
-  static var description = IntentDescription("Aggiorna gli arrivi GTT in tempo reale.")
+  static let title: LocalizedStringResource = "Aggiorna fermata"
+  static let description = IntentDescription("Aggiorna gli arrivi GTT in tempo reale.")
 
   func perform() async throws -> some IntentResult {
     WidgetCenter.shared.reloadAllTimelines()
@@ -84,7 +84,7 @@ struct DeviatoTimelineProvider: TimelineProvider {
         name: stop.name,
         code: stop.code,
         lines: stop.lines,
-        updatedAt: ISO8601DateFormatter().string(from: Date()),
+        updatedAt: Date.now.ISO8601Format(),
         arrivals: liveItems ?? stop.arrivals
       )
       if liveItems != nil {
@@ -118,10 +118,16 @@ struct DeviatoTimelineProvider: TimelineProvider {
   }
 
   private func fetchLiveArrivals(palina: String, completion: @escaping ([WidgetArrivalItem]?) -> Void) {
-    let encoded = palina.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? palina
-    let urlString =
-      "https://www.gtt.to.it/cms/index.php?option=com_gtt&task=palina.getTransitiOld&palina=\(encoded)&bacino=U&realtime=true&get_param=value"
-    guard let url = URL(string: urlString) else {
+    var comps = URLComponents(string: "https://www.gtt.to.it/cms/index.php")
+    comps?.queryItems = [
+      URLQueryItem(name: "option", value: "com_gtt"),
+      URLQueryItem(name: "task", value: "palina.getTransitiOld"),
+      URLQueryItem(name: "palina", value: palina),
+      URLQueryItem(name: "bacino", value: "U"),
+      URLQueryItem(name: "realtime", value: "true"),
+      URLQueryItem(name: "get_param", value: "value"),
+    ]
+    guard let url = comps?.url else {
       completion(nil)
       return
     }
@@ -129,8 +135,10 @@ struct DeviatoTimelineProvider: TimelineProvider {
     var request = URLRequest(url: url, timeoutInterval: 8)
     request.setValue("DeviaTo/2.0 (+https://github.com/TCdesign-dev/deviato)", forHTTPHeaderField: "User-Agent")
 
-    URLSession.shared.dataTask(with: request) { data, _, _ in
+    URLSession.shared.dataTask(with: request) { data, response, _ in
       guard
+        let http = response as? HTTPURLResponse,
+        (200..<300).contains(http.statusCode),
         let data = data,
         let rawList = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
       else {
@@ -153,6 +161,7 @@ struct DeviatoTimelineProvider: TimelineProvider {
         let chosen = rt ?? pr
         guard let orario = chosen, !orario.isEmpty else { continue }
 
+        let isMetro = line.uppercased() == "M1" || line.uppercased() == "METRO"
         let eta = formatEta(orario: orario, now: now)
         items.append(
           WidgetArrivalItem(
@@ -160,7 +169,7 @@ struct DeviatoTimelineProvider: TimelineProvider {
             direction: dir,
             eta: eta,
             orario: orario,
-            isRealtime: rt != nil
+            isRealtime: !isMetro && rt != nil
           )
         )
         if items.count >= 4 { break }
@@ -203,7 +212,7 @@ struct DeviatoWidgetView: View {
       }
     }
     .widgetURL(deepLinkURL)
-    .modifier(DeviatoWidgetBackground())
+    .containerBackground(.fill.tertiary, for: .widget)
   }
 
   private var deepLinkURL: URL? {
@@ -260,15 +269,14 @@ struct DeviatoWidgetView: View {
             .background(Color.secondary.opacity(0.18), in: Capsule())
         }
         #if canImport(AppIntents)
-        if #available(iOS 17.0, *) {
-          Button(intent: RefreshStopIntent()) {
-            Image(systemName: "arrow.clockwise")
-              .font(.caption.bold())
-              .symbolRenderingMode(.hierarchical)
-              .foregroundStyle(DeviatoShared.transitGreen)
-          }
-          .buttonStyle(.plain)
+        Button(intent: RefreshStopIntent()) {
+          Image(systemName: "arrow.clockwise")
+            .font(.caption.bold())
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(DeviatoShared.transitGreen)
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Aggiorna arrivi")
         #endif
       }
 
@@ -280,7 +288,7 @@ struct DeviatoWidgetView: View {
         Spacer()
       } else {
         let limit = family == .systemSmall ? 2 : 3
-        ForEach(Array(stop.arrivals.prefix(limit).enumerated()), id: \.offset) { _, item in
+        ForEach(stop.arrivals.prefix(limit)) { item in
           HStack(spacing: 8) {
             Text(item.line)
               .font(.caption.bold())
@@ -305,6 +313,7 @@ struct DeviatoWidgetView: View {
               EtaNumericText(eta: item.eta, reduceMotion: reduceMotion)
             }
           }
+          .accessibilityElement(children: .combine)
         }
         Spacer(minLength: 0)
       }
@@ -318,20 +327,16 @@ private struct LiveSignalIcon: View {
   let reduceMotion: Bool
 
   var body: some View {
-    let icon = Image(systemName: "dot.radiowaves.left.and.right")
+    Image(systemName: "dot.radiowaves.left.and.right")
       .font(.caption2)
       .symbolRenderingMode(.hierarchical)
       .foregroundStyle(DeviatoShared.transitGreen)
-    if #available(iOS 17.0, *) {
-      icon
-        .symbolEffect(
-          .variableColor.iterative.dimInactiveLayers,
-          isActive: isActive && !reduceMotion
-        )
-        .symbolEffectsRemoved(reduceMotion)
-    } else {
-      icon
-    }
+      .symbolEffect(
+        .variableColor.iterative.dimInactiveLayers,
+        isActive: isActive && !reduceMotion
+      )
+      .symbolEffectsRemoved(reduceMotion)
+      .accessibilityHidden(true)
   }
 }
 
@@ -340,25 +345,10 @@ private struct EtaNumericText: View {
   let reduceMotion: Bool
 
   var body: some View {
-    let text = Text(eta)
+    Text(eta)
       .font(.caption.monospacedDigit().bold())
-    if #available(iOS 17.0, *) {
-      text
-        .contentTransition(.numericText(countsDown: true))
-        .animation(reduceMotion ? .none : .snappy, value: eta)
-    } else {
-      text
-    }
-  }
-}
-
-private struct DeviatoWidgetBackground: ViewModifier {
-  func body(content: Content) -> some View {
-    if #available(iOS 17.0, *) {
-      content.containerBackground(.fill.tertiary, for: .widget)
-    } else {
-      content.background(Color(.systemBackground))
-    }
+      .contentTransition(.numericText(countsDown: true))
+      .animation(reduceMotion ? .none : .snappy, value: eta)
   }
 }
 

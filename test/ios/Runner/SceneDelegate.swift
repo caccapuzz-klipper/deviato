@@ -1,7 +1,7 @@
 import Flutter
 import UIKit
 
-class SceneDelegate: FlutterSceneDelegate {
+final class SceneDelegate: FlutterSceneDelegate {
   override func scene(
     _ scene: UIScene,
     willConnectTo session: UISceneSession,

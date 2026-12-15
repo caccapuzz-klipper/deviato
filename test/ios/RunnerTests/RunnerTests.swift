@@ -1,12 +1,20 @@
 import Flutter
 import UIKit
 import XCTest
+@testable import Runner
 
-class RunnerTests: XCTestCase {
+final class RunnerTests: XCTestCase {
 
-  func testExample() {
-    // If you add code to the Runner application, consider adding tests here.
-    // See https://developer.apple.com/documentation/xctest for more information about using XCTest.
+  func testHandleIncomingUrlAcceptsDeviatoScheme() throws {
+    let delegate = AppDelegate()
+    let url = try XCTUnwrap(URL(string: "deviato://stop?id=40&name=Porta%20Nuova"))
+    XCTAssertTrue(delegate.handleIncomingUrl(url))
+  }
+
+  func testHandleIncomingUrlRejectsOtherSchemes() throws {
+    let delegate = AppDelegate()
+    let url = try XCTUnwrap(URL(string: "https://example.com"))
+    XCTAssertFalse(delegate.handleIncomingUrl(url))
   }
 
 }

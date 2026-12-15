@@ -5,10 +5,10 @@ import WidgetKit
 #endif
 
 @main
-@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
-  static let appGroupId = "group.it.caccapuzz.deviato"
-  static let widgetPayloadKey = "deviato_favorite_stop_v1"
-  static let channelName = "it.caccapuzz.deviato/widget"
+@objc final class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  private static let appGroupId = "group.it.caccapuzz.deviato"
+  private static let widgetPayloadKey = "deviato_favorite_stop_v1"
+  private static let channelName = "it.caccapuzz.deviato/widget"
 
   private var widgetChannel: FlutterMethodChannel?
   private var pendingDeepLink: String?
@@ -38,8 +38,11 @@ import WidgetKit
   func handleIncomingUrl(_ url: URL) -> Bool {
     guard url.scheme == "deviato" else { return false }
     let raw = url.absoluteString
-    pendingDeepLink = raw
-    widgetChannel?.invokeMethod("onDeepLink", arguments: raw)
+    if let channel = widgetChannel {
+      channel.invokeMethod("onDeepLink", arguments: raw)
+    } else {
+      pendingDeepLink = raw
+    }
     return true
   }
 
@@ -54,22 +57,28 @@ import WidgetKit
       channel.setMethodCallHandler { [weak self] call, result in
         switch call.method {
         case "syncFavoriteStop":
-          if let args = call.arguments as? [String: Any],
-             let json = args["json"] as? String {
-            let defaults = UserDefaults(suiteName: AppDelegate.appGroupId)
-            defaults?.set(json, forKey: AppDelegate.widgetPayloadKey)
-            defaults?.synchronize()
-            #if canImport(WidgetKit)
-            if #available(iOS 14.0, *) {
-              WidgetCenter.shared.reloadAllTimelines()
-            }
-            #endif
+          guard let args = call.arguments as? [String: Any],
+                let json = args["json"] as? String else {
+            result(
+              FlutterError(
+                code: "INVALID_ARGS",
+                message: "Missing json payload",
+                details: nil
+              )
+            )
+            return
           }
+          let defaults = UserDefaults(suiteName: AppDelegate.appGroupId)
+          defaults?.set(json, forKey: AppDelegate.widgetPayloadKey)
+          #if canImport(WidgetKit)
+          if #available(iOS 14.0, *) {
+            WidgetCenter.shared.reloadAllTimelines()
+          }
+          #endif
           result(nil)
         case "clearFavoriteStop":
           let defaults = UserDefaults(suiteName: AppDelegate.appGroupId)
           defaults?.removeObject(forKey: AppDelegate.widgetPayloadKey)
-          defaults?.synchronize()
           #if canImport(WidgetKit)
           if #available(iOS 14.0, *) {
             WidgetCenter.shared.reloadAllTimelines()
