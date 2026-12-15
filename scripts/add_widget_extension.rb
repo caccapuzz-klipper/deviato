@@ -83,5 +83,13 @@ unless embed_phase.files_references.include?(product_ref)
   build_file.settings = { 'ATTRIBUTES' => ['RemoveHeadersOnCopy'] }
 end
 
+# Evita il ciclo di build Xcode 15+ spostando "Embed Foundation Extensions" prima di "Thin Binary".
+thin_idx = runner_target.build_phases.index { |p| p.respond_to?(:name) && p.name == 'Thin Binary' }
+embed_idx = runner_target.build_phases.index(embed_phase)
+if thin_idx && embed_idx && embed_idx > thin_idx
+  runner_target.build_phases.delete_at(embed_idx)
+  runner_target.build_phases.insert(thin_idx, embed_phase)
+end
+
 project.save
 puts 'DeviatoWidget extension configurata con successo in Runner.xcodeproj'
