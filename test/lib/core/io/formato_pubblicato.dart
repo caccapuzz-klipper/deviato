@@ -6,6 +6,8 @@ import '../models/transit.dart';
 import '../pipeline/extractor.dart';
 import '../pipeline/stop_impact.dart';
 import '../pipeline/stop_search.dart';
+import '../routing/timetable_data.dart';
+import '../text/display_names.dart';
 
 /// Il formato dei file che il job su GitHub pubblica e che l'app legge.
 ///
@@ -484,6 +486,50 @@ class FormatoPubblicato {
       ],
     );
   }
+
+  /// Sintesi compatta delle deviazioni attive su tutta la rete per il router RAPTOR.
+  static Map<String, Object?> deviazioniAttive(
+    Map<String, LineStatus> stati, {
+    required String? feed,
+    required DateTime generato,
+  }) {
+    final byRoute = <String, RouteDeviationSummary>{};
+    for (final e in stati.entries) {
+      final active = e.value.activeReports;
+      if (active.isEmpty) continue;
+      final suspended = <String>{};
+      final skipped = <String>{};
+      for (final rep in active) {
+        for (final imp in rep.skippedStops) {
+          if (imp.status == StopStatus.declaredSuspended) {
+            suspended.add(imp.stop.id);
+          } else if (imp.status == StopStatus.skipped) {
+            skipped.add(imp.stop.id);
+          }
+        }
+      }
+      final firstNotice = active.first.notice;
+      final reason = DisplayNames.reason(firstNotice.reason) ??
+          firstNotice.headline;
+      byRoute[e.key] = RouteDeviationSummary(
+        routeId: e.key,
+        hasActiveDeviation: true,
+        suspendedStopIds: suspended,
+        skippedStopIds: skipped,
+        shortReason: reason,
+      );
+    }
+    return NetworkDeviationsSummary(
+      feedVersion: feed,
+      generatedAt: generato,
+      byRoute: byRoute,
+    ).toJson();
+  }
+
+  static NetworkDeviationsSummary leggiDeviazioniAttive(
+    Map<String, dynamic> j,
+  ) =>
+      NetworkDeviationsSummary.fromJson(j);
 
   /// Il nome del file di una linea. Gli id di GTT sono alfanumerici
   /// («10NU», «5BU»), ma un carattere strano non deve poter uscire dalla

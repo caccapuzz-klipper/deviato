@@ -1,5 +1,4 @@
 import 'dart:math' as math;
-import 'dart:ui' as ui;
 
 import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
@@ -101,54 +100,56 @@ class SavedLineMapPreview extends StatelessWidget {
         ),
         child: Stack(
           children: [
-            // Mappa
-            FlutterMap(
-              options: MapOptions(
-                initialCameraFit: CameraFit.bounds(
-                  bounds: bounds,
-                  padding: const EdgeInsets.all(14),
+            // Mappa isolata in RepaintBoundary per evitare ridisegni inutili in lista
+            RepaintBoundary(
+              child: FlutterMap(
+                options: MapOptions(
+                  initialCameraFit: CameraFit.bounds(
+                    bounds: bounds,
+                    padding: const EdgeInsets.all(14),
+                  ),
+                  interactionOptions: const InteractionOptions(
+                    flags: InteractiveFlag.pinchZoom | InteractiveFlag.doubleTapZoom,
+                  ),
+                  onTap: (_, _) => onOpenMap(),
                 ),
-                interactionOptions: const InteractionOptions(
-                  flags: InteractiveFlag.pinchZoom | InteractiveFlag.doubleTapZoom,
-                ),
-                onTap: (_, _) => onOpenMap(),
-              ),
-              children: [
-                TileLayer(
-                  urlTemplate: cartina.url,
-                  subdomains: cartina.sottodomini,
-                  retinaMode: Cartina.carto && RetinaMode.isHighDensity(context),
-                  userAgentPackageName: 'dev.tcdesign.deviato',
-                ),
-                // Tracciati del percorso
-                PolylineLayer(
-                  polylines: [
-                    for (var i = 0; i < shapes.length; i++)
-                      Polyline(
-                        points: [
-                          for (final p in shapes[i].points) LatLng(p.lat, p.lon),
-                        ],
-                        strokeWidth: 3.5,
-                        color: cartina.direzione(i),
-                      ),
-                    for (final dev in deviations)
-                      Polyline(
-                        points: dev,
-                        strokeWidth: 4.5,
-                        color: cartina.deviazione,
-                      ),
-                  ],
-                ),
-                // Marker dei bus live
-                if (vehicles.isNotEmpty)
-                  MarkerLayer(
-                    markers: [
-                      for (final t in vehicles)
-                        if (t.points.isNotEmpty)
-                          _buildVehicleMarker(context, t),
+                children: [
+                  TileLayer(
+                    urlTemplate: cartina.url,
+                    subdomains: cartina.sottodomini,
+                    retinaMode: Cartina.carto && RetinaMode.isHighDensity(context),
+                    userAgentPackageName: 'dev.tcdesign.deviato',
+                  ),
+                  // Tracciati del percorso
+                  PolylineLayer(
+                    polylines: [
+                      for (var i = 0; i < shapes.length; i++)
+                        Polyline(
+                          points: [
+                            for (final p in shapes[i].points) LatLng(p.lat, p.lon),
+                          ],
+                          strokeWidth: 3.5,
+                          color: cartina.direzione(i),
+                        ),
+                      for (final dev in deviations)
+                        Polyline(
+                          points: dev,
+                          strokeWidth: 4.5,
+                          color: cartina.deviazione,
+                        ),
                     ],
                   ),
-              ],
+                  // Marker dei bus live
+                  if (vehicles.isNotEmpty)
+                    MarkerLayer(
+                      markers: [
+                        for (final t in vehicles)
+                          if (t.points.isNotEmpty)
+                            _buildVehicleMarker(context, t),
+                      ],
+                    ),
+                ],
+              ),
             ),
 
             // Tap detector overlay trasparente per aprire la mappa a schermo intero
@@ -181,64 +182,58 @@ class SavedLineMapPreview extends StatelessWidget {
               ),
             ),
 
-            // Top-right: Badge bus live
+            // Top-right: Badge bus live (senza BackdropFilter per scrolling a 120Hz)
             Positioned(
               top: 6,
               right: 6,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(AppleSizes.radiusPill),
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: isDark
-                          ? const Color(0xCC1C1C1E)
-                          : const Color(0xE6FFFFFF),
-                      borderRadius: BorderRadius.circular(AppleSizes.radiusPill),
-                      border: Border.all(
-                        color: isDark
-                            ? const Color(0x33545458)
-                            : const Color(0x26000000),
-                        width: AppleSizes.hairline,
-                      ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (loadingVehicles) ...[
-                          const CupertinoActivityIndicator(radius: 5),
-                          const SizedBox(width: 4),
-                          Text(
-                            'GPS…',
-                            style: AppleTypography.caption2(context),
-                          ),
-                        ] else if (vehicles.isNotEmpty) ...[
-                          const TransitLiveWaveIcon(size: 13),
-                          const SizedBox(width: 5),
-                          Text(
-                            '${vehicles.length} ${vehicles.length == 1 ? "bus live" : "bus live"}',
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.bold,
-                              color: TransitColors.greenVibrant,
-                            ),
-                          ),
-                        ] else ...[
-                          Icon(
-                            CupertinoIcons.location_slash,
-                            size: 10,
-                            color: AppleColors.secondaryLabel(context),
-                          ),
-                          const SizedBox(width: 4),
-                          Text(
-                            'Nessun bus',
-                            style: AppleTypography.caption2(context),
-                          ),
-                        ],
-                      ],
-                    ),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? const Color(0xEB1C1C1E)
+                      : const Color(0xF2FFFFFF),
+                  borderRadius: BorderRadius.circular(AppleSizes.radiusPill),
+                  border: Border.all(
+                    color: isDark
+                        ? const Color(0x33545458)
+                        : const Color(0x26000000),
+                    width: AppleSizes.hairline,
                   ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (loadingVehicles) ...[
+                      const CupertinoActivityIndicator(radius: 5),
+                      const SizedBox(width: 4),
+                      Text(
+                        'GPS…',
+                        style: AppleTypography.caption2(context),
+                      ),
+                    ] else if (vehicles.isNotEmpty) ...[
+                      const TransitLiveWaveIcon(size: 13),
+                      const SizedBox(width: 5),
+                      Text(
+                        '${vehicles.length} ${vehicles.length == 1 ? "bus live" : "bus live"}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: TransitColors.greenVibrant,
+                        ),
+                      ),
+                    ] else ...[
+                      Icon(
+                        CupertinoIcons.location_slash,
+                        size: 10,
+                        color: AppleColors.secondaryLabel(context),
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'Nessun bus',
+                        style: AppleTypography.caption2(context),
+                      ),
+                    ],
+                  ],
                 ),
               ),
             ),
@@ -247,44 +242,38 @@ class SavedLineMapPreview extends StatelessWidget {
             Positioned(
               bottom: 6,
               right: 6,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(AppleSizes.radiusPill),
-                child: BackdropFilter(
-                  filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                    decoration: BoxDecoration(
-                      color: isDark
-                          ? const Color(0xCC1C1C1E)
-                          : const Color(0xE6FFFFFF),
-                      borderRadius: BorderRadius.circular(AppleSizes.radiusPill),
-                      border: Border.all(
-                        color: isDark
-                            ? const Color(0x33545458)
-                            : const Color(0x26000000),
-                        width: AppleSizes.hairline,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? const Color(0xEB1C1C1E)
+                      : const Color(0xF2FFFFFF),
+                  borderRadius: BorderRadius.circular(AppleSizes.radiusPill),
+                  border: Border.all(
+                    color: isDark
+                        ? const Color(0x33545458)
+                        : const Color(0x26000000),
+                    width: AppleSizes.hairline,
+                  ),
+                ),
+                child: const Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      Icons.map_rounded,
+                      size: 12,
+                      color: TransitColors.brandGreen,
+                    ),
+                    SizedBox(width: 4),
+                    Text(
+                      'Espandi mappa',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: TransitColors.brandGreen,
                       ),
                     ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: const [
-                        Icon(
-                          Icons.map_rounded,
-                          size: 12,
-                          color: TransitColors.brandGreen,
-                        ),
-                        SizedBox(width: 4),
-                        Text(
-                          'Espandi mappa',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            color: TransitColors.brandGreen,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                  ],
                 ),
               ),
             ),

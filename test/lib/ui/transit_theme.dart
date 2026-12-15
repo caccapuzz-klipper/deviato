@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// Design Tokens e Costanti Visive per il Transit Design System (v6.1.7).
 /// Estratti e conformi alle specifiche in Transit_Design_System/.
@@ -472,14 +473,30 @@ class TransitLiveWaveIcon extends StatefulWidget {
 class _TransitLiveWaveIconState extends State<TransitLiveWaveIcon>
     with SingleTickerProviderStateMixin {
   late final AnimationController _pulseController;
+  late final Animation<double> _opacityAnimation;
 
   @override
   void initState() {
     super.initState();
     _pulseController = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 1400),
-    )..repeat(reverse: true);
+      duration: const Duration(milliseconds: 1800),
+    );
+    _opacityAnimation = Tween<double>(begin: 0.55, end: 1.0).animate(
+      CurvedAnimation(parent: _pulseController, curve: Curves.easeInOut),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final tickerEnabled = TickerMode.valuesOf(context).enabled;
+    if (disableAnimations || !tickerEnabled) {
+      _pulseController.stop();
+    } else if (!_pulseController.isAnimating) {
+      _pulseController.repeat(reverse: true);
+    }
   }
 
   @override
@@ -490,19 +507,20 @@ class _TransitLiveWaveIconState extends State<TransitLiveWaveIcon>
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: _pulseController,
-      builder: (context, _) {
-        final opacity = 0.55 + (_pulseController.value * 0.45);
-        return Opacity(
-          opacity: opacity,
-          child: Icon(
-            Icons.wifi_tethering,
-            size: widget.size,
-            color: widget.color,
-          ),
-        );
-      },
+    final icon = Icon(
+      Icons.wifi_tethering,
+      size: widget.size,
+      color: widget.color,
+    );
+    if (MediaQuery.disableAnimationsOf(context) ||
+        !TickerMode.valuesOf(context).enabled) {
+      return icon;
+    }
+    return RepaintBoundary(
+      child: FadeTransition(
+        opacity: _opacityAnimation,
+        child: icon,
+      ),
     );
   }
 }
@@ -546,13 +564,16 @@ class TransitEtaPill extends StatelessWidget {
             const TransitLiveWaveIcon(size: 13, color: TransitColors.greenVibrant),
             const SizedBox(width: 5),
           ],
-          Text(
-            minutes,
-            style: const TextStyle(
-              color: TransitColors.etaPillText,
-              fontSize: 15,
-              fontWeight: FontWeight.w800,
-              fontFeatures: [FontFeature.tabularFigures()],
+          TransitNumericTransition(
+            valueKey: ValueKey(minutes),
+            child: Text(
+              minutes,
+              style: const TextStyle(
+                color: TransitColors.etaPillText,
+                fontSize: 15,
+                fontWeight: FontWeight.w800,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
             ),
           ),
           if (unit.isNotEmpty) ...[
@@ -569,6 +590,182 @@ class TransitEtaPill extends StatelessWidget {
         ],
       ),
     );
+  }
+}
+
+/// Feedback tattile nativo leggero per azioni chiave (selezione fermate, avvio guida).
+class TransitHaptics {
+  const TransitHaptics._();
+
+  static void light() => HapticFeedback.lightImpact();
+  static void medium() => HapticFeedback.mediumImpact();
+  static void selection() => HapticFeedback.selectionClick();
+}
+
+/// Curve percettive e durate ispirate ai preset Spring di SwiftUI,
+/// con rispetto automatico di Riduzione Movimento (`disableAnimationsOf`).
+class TransitMotion {
+  const TransitMotion._();
+
+  static const Curve smooth = Curves.easeOutCubic;
+  static const Curve snappy = Curves.easeOutBack;
+  static const Curve bouncy = Curves.elasticOut;
+
+  static const Duration fast = Duration(milliseconds: 200);
+  static const Duration medium = Duration(milliseconds: 320);
+  static const Duration slow = Duration(milliseconds: 450);
+
+  static Duration duration(BuildContext context, Duration base) =>
+      MediaQuery.disableAnimationsOf(context) ? Duration.zero : base;
+}
+
+/// Transizione numerica verticale per countdown e valori ETA in stile SwiftUI
+/// `.contentTransition(.numericText(countsDown: true))`.
+class TransitNumericTransition extends StatelessWidget {
+  const TransitNumericTransition({
+    required this.valueKey,
+    required this.child,
+    super.key,
+  });
+
+  final Key valueKey;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final d = TransitMotion.duration(context, TransitMotion.fast);
+    return AnimatedSwitcher(
+      duration: d,
+      switchInCurve: TransitMotion.smooth,
+      switchOutCurve: Curves.easeIn,
+      transitionBuilder: (child, anim) {
+        if (d == Duration.zero) return child;
+        final offset = Tween<Offset>(
+          begin: const Offset(0, 0.35),
+          end: Offset.zero,
+        ).animate(anim);
+        return ClipRect(
+          child: FadeTransition(
+            opacity: anim,
+            child: SlideTransition(position: offset, child: child),
+          ),
+        );
+      },
+      child: KeyedSubtree(key: valueKey, child: child),
+    );
+  }
+}
+
+/// Espansione fluida per dettagli itinerario e liste fermate intermedie.
+class TransitAnimatedExpand extends StatelessWidget {
+  const TransitAnimatedExpand({
+    required this.expanded,
+    required this.child,
+    super.key,
+  });
+
+  final bool expanded;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final d = TransitMotion.duration(context, TransitMotion.medium);
+    return AnimatedSize(
+      duration: d,
+      curve: TransitMotion.smooth,
+      alignment: Alignment.topCenter,
+      child: expanded
+          ? AnimatedOpacity(
+              duration: d,
+              opacity: 1.0,
+              child: child,
+            )
+          : const SizedBox(width: double.infinity, height: 0),
+    );
+  }
+}
+
+/// Maniglia standard per fogli trascinabili stile Transit / iOS.
+class TransitSheetHandle extends StatelessWidget {
+  const TransitSheetHandle({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Center(
+      child: Container(
+        margin: const EdgeInsets.only(top: 10, bottom: 6),
+        width: 38,
+        height: 4.5,
+        decoration: BoxDecoration(
+          color: isDark ? const Color(0x55FFFFFF) : const Color(0x33000000),
+          borderRadius: BorderRadius.circular(TransitSizes.radiusPill),
+        ),
+      ),
+    );
+  }
+}
+
+/// Pulsante circolare flottante sopra la mappa.
+class TransitFloatingButton extends StatelessWidget {
+  const TransitFloatingButton({
+    required this.icon,
+    required this.onPressed,
+    this.tooltip,
+    this.active = false,
+    this.size = 42,
+    super.key,
+  });
+
+  final IconData icon;
+  final VoidCallback onPressed;
+  final String? tooltip;
+  final bool active;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bg = active
+        ? TransitColors.brandGreen
+        : (isDark ? const Color(0xEB1C1C1E) : const Color(0xF5FFFFFF));
+    final fg = active ? TransitColors.white : TransitColors.label(context);
+
+    final btn = Material(
+      color: bg,
+      elevation: 0,
+      shape: CircleBorder(
+        side: BorderSide(
+          color: active
+              ? Colors.transparent
+              : TransitColors.separator(context),
+          width: TransitSizes.hairline,
+        ),
+      ),
+      child: InkWell(
+        customBorder: const CircleBorder(),
+        onTap: () {
+          TransitHaptics.light();
+          onPressed();
+        },
+        child: SizedBox(
+          width: size,
+          height: size,
+          child: Icon(icon, size: 20, color: fg),
+        ),
+      ),
+    );
+
+    final decorated = DecoratedBox(
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        boxShadow: isDark ? const [] : TransitSizes.elevationFab,
+      ),
+      child: btn,
+    );
+
+    if (tooltip == null) return decorated;
+    return Tooltip(message: tooltip!, child: decorated);
   }
 }
 

@@ -45,6 +45,7 @@ import 'package:gtt_deviazioni/core/models/notice.dart';
 import 'package:gtt_deviazioni/core/models/transit.dart';
 import 'package:gtt_deviazioni/core/publish/pubblicatore.dart';
 import 'package:gtt_deviazioni/core/ricostruzione/ricostruzione.dart';
+import 'package:gtt_deviazioni/core/routing/timetable_compiler.dart';
 import 'package:gtt_deviazioni/core/sources/alerts_source.dart';
 import 'package:gtt_deviazioni/core/sources/scioperi_mit.dart';
 import 'package:gtt_deviazioni/core/sources/variazioni_source.dart';
@@ -161,6 +162,37 @@ Future<void> main(List<String> args) async {
         FormatoPubblicato.stato(s))) {
       scritti++;
     }
+  }
+  if (_scrivi(
+    uscita,
+    'deviazioni_attive.json',
+    FormatoPubblicato.deviazioniAttive(
+      giro.stati,
+      feed: index.feedVersion,
+      generato: DateTime.now(),
+    ),
+  )) {
+    scritti++;
+  }
+  final orariFile = File('${uscita.path}/orari.bin.gz');
+  final feedFile = File('${uscita.path}/indice.json');
+  String? prevFeed;
+  if (feedFile.existsSync()) {
+    try {
+      prevFeed = FormatoPubblicato.leggiIndice(
+        jsonDecode(feedFile.readAsStringSync()) as Map<String, dynamic>,
+      ).feed;
+    } on Object {
+      prevFeed = null;
+    }
+  }
+  if (!orariFile.existsSync() || prevFeed != index.feedVersion) {
+    final bundle = await const TimetableCompiler().compile(gtfsDir);
+    orariFile.parent.createSync(recursive: true);
+    orariFile.writeAsBytesSync(bundle.toGzipBytes());
+    scritti++;
+    _log('orari.bin.gz compilato: ${bundle.stops.length} fermate, '
+        '${bundle.patterns.length} pattern');
   }
   _scrivi(
     uscita,

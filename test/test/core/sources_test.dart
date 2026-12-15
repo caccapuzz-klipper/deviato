@@ -6,6 +6,8 @@ import 'package:gtt_deviazioni/core/models/notice.dart';
 import 'package:gtt_deviazioni/core/pipeline/line_resolver.dart';
 import 'package:gtt_deviazioni/core/sources/alerts_source.dart';
 import 'package:gtt_deviazioni/core/sources/variazioni_source.dart';
+import 'package:gtt_deviazioni/core/sources/vehicles_source.dart';
+import 'package:gtfs_realtime_bindings/gtfs_realtime_bindings.dart';
 
 /// Le fixture sono la pagina e il feed VERI di GTT, salvati il 31/07/2026.
 /// I test girano offline ma su dati che nessuno ha addolcito.
@@ -239,5 +241,53 @@ void main() {
       expect(res.ambiguous.keys, contains('Venaria Express'));
       expect(res.isComplete, isFalse);
     }, timeout: long, skip: available ? false : 'GTFS non estratto');
+  });
+
+  group('VehiclesSource.parseSnapshot', () {
+    test('decodifica una sola volta contando totalInFeed e filtrando routeId',
+        () {
+      final msg = FeedMessage(
+        header: FeedHeader(gtfsRealtimeVersion: '2.0'),
+        entity: [
+          FeedEntity(
+            id: 'e1',
+            vehicle: VehiclePosition(
+              trip: TripDescriptor(routeId: '55U', tripId: 'T1'),
+              vehicle: VehicleDescriptor(id: 'V1'),
+              position: Position(latitude: 45.07, longitude: 7.67),
+            ),
+          ),
+          FeedEntity(
+            id: 'e2',
+            vehicle: VehiclePosition(
+              trip: TripDescriptor(routeId: '65U', tripId: 'T2'),
+              vehicle: VehicleDescriptor(id: 'V2'),
+              position: Position(latitude: 45.08, longitude: 7.68),
+            ),
+          ),
+          // Null Island deve essere scartato anche da totalInFeed
+          FeedEntity(
+            id: 'e3',
+            vehicle: VehiclePosition(
+              trip: TripDescriptor(routeId: '55U', tripId: 'T3'),
+              vehicle: VehicleDescriptor(id: 'V3'),
+              position: Position(latitude: 0.0, longitude: 0.0),
+            ),
+          ),
+        ],
+      );
+      final bytes = msg.writeToBuffer();
+      final source = VehiclesSource();
+
+      final snap55 = source.parseSnapshot(bytes, routeId: '55U');
+      expect(snap55.totalInFeed, equals(2));
+      expect(snap55.feedIsOff, isFalse);
+      expect(snap55.matching.map((v) => v.vehicleId), equals(['V1']));
+
+      final snapAll = source.parseSnapshot(bytes);
+      expect(snapAll.totalInFeed, equals(2));
+      expect(snapAll.matching, hasLength(2));
+      expect(source.parse(bytes, routeId: '65U').single.vehicleId, 'V2');
+    });
   });
 }

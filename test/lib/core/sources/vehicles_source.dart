@@ -65,30 +65,30 @@ class VehiclesSource {
 
   Future<VehicleSnapshot> fetch({String? routeId}) async {
     final bytes = await _http.getBytes(GttConfig.vehiclesUrl);
-    return VehicleSnapshot(
-      matching: parse(bytes, routeId: routeId),
-      totalInFeed: parse(bytes).length,
-    );
+    return parseSnapshot(bytes, routeId: routeId);
   }
 
-  /// Separato da [fetch] per poterlo provare su un payload salvato.
-  List<VehicleObservation> parse(List<int> bytes, {String? routeId}) {
+  /// Decodifica il feed GTFS-RT una sola volta calcolando sia il totale
+  /// complessivo sia i mezzi filtrati per [routeId].
+  VehicleSnapshot parseSnapshot(List<int> bytes, {String? routeId}) {
     final feed = FeedMessage.fromBuffer(bytes);
     final now = DateTime.now();
-    final out = <VehicleObservation>[];
+    final matching = <VehicleObservation>[];
+    var totalInFeed = 0;
 
     for (final entity in feed.entity) {
       if (!entity.hasVehicle()) continue;
       final v = entity.vehicle;
       if (!v.hasPosition()) continue;
 
-      final route = v.trip.routeId;
-      if (routeId != null && route != routeId) continue;
-
       final p = GeoPoint(v.position.latitude, v.position.longitude);
       if (!p.isPlausible) continue; // Null Island e affini
 
-      out.add(VehicleObservation(
+      totalInFeed++;
+      final route = v.trip.routeId;
+      if (routeId != null && route != routeId) continue;
+
+      matching.add(VehicleObservation(
         vehicleId: v.vehicle.id.isNotEmpty ? v.vehicle.id : entity.id,
         routeId: route,
         position: p,
@@ -99,6 +99,10 @@ class VehiclesSource {
             : now,
       ));
     }
-    return out;
+    return VehicleSnapshot(matching: matching, totalInFeed: totalInFeed);
   }
+
+  /// Separato da [fetch] per poterlo provare su un payload salvato.
+  List<VehicleObservation> parse(List<int> bytes, {String? routeId}) =>
+      parseSnapshot(bytes, routeId: routeId).matching;
 }

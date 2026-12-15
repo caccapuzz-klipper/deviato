@@ -28,6 +28,11 @@ jobs:
         working-directory: test
         run: flutter pub get
 
+      - name: Configura WidgetKit Extension (DeviatoWidget)
+        run: |
+          gem list -i xcodeproj || gem install xcodeproj --no-document
+          ruby scripts/add_widget_extension.rb test/ios/Runner.xcodeproj
+
       - name: Compila iOS Release (no codesign)
         working-directory: test
         run: flutter build ios --release --no-codesign

@@ -7,12 +7,18 @@ import '../core/io/formato_pubblicato.dart';
 import '../core/models/saved_journey.dart';
 import '../core/models/saved_stop.dart';
 import '../core/models/transit.dart';
+import '../core/net/gtt_http.dart';
 import '../core/pipeline/line_resolver.dart';
 import '../core/pipeline/stop_answer.dart';
 import '../core/pipeline/stop_search.dart';
 import '../core/pipeline/vehicle_watch.dart';
+import '../core/routing/realtime_overlay.dart';
+import '../core/routing/timetable_data.dart';
 import '../core/sources/scioperi_mit.dart';
+import '../core/sources/trip_updates_gtt.dart';
+import '../core/sources/vehicles_source.dart';
 import 'fonte_dati.dart';
+import 'live_vehicles_hub.dart';
 import 'settings.dart';
 
 /// A che punto e' l'avvio.
@@ -31,11 +37,54 @@ enum LoadState { idle, loading, ready, error }
 /// Resta qui cio' che e' di chi usa l'app: le sue linee, le sue fermate,
 /// e l'osservazione dei mezzi, che legge il feed di GTT direttamente.
 class AppRepository extends ChangeNotifier {
-  AppRepository(this.settings, {FonteDati? fonte})
-    : _fonte = fonte ?? DatiPubblicati();
+  AppRepository(this.settings, {FonteDati? fonte, GttHttp? http})
+    : _fonte = fonte ?? DatiPubblicati(),
+      _ownsHttp = http == null,
+      http = http ?? GttHttp();
 
   final Settings settings;
   final FonteDati _fonte;
+  final bool _ownsHttp;
+  final GttHttp http;
+
+  late final LiveVehiclesHub vehiclesHub = LiveVehiclesHub(
+    source: VehiclesSource(http: http),
+  );
+  late final TripUpdatesGttSource tripUpdates = TripUpdatesGttSource(http: http);
+  late final RealtimeOverlayService realtimeOverlay =
+      RealtimeOverlayService(http: http);
+
+  /// Pacchetto orario GTFS compatto (inclusa Metro M1 statica) per RAPTOR.
+  TimetableBundle? timetable;
+  bool caricandoTimetable = false;
+
+  /// Stato deviazioni di tutta la rete GTT (`deviazioni_attive.json`).
+  NetworkDeviationsSummary? networkDeviations;
+
+  bool isInBackground = false;
+
+  void pauseBackgroundWork() {
+    if (isInBackground) return;
+    isInBackground = true;
+    vehiclesHub.pause();
+    notifyListeners();
+  }
+
+  void resumeBackgroundWork() {
+    if (!isInBackground) return;
+    isInBackground = false;
+    vehiclesHub.resume();
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    vehiclesHub.dispose();
+    if (_ownsHttp) {
+      http.close();
+    }
+    super.dispose();
+  }
 
   LoadState state = LoadState.idle;
   String? error;
@@ -173,6 +222,67 @@ class AppRepository extends ChangeNotifier {
     }
   }
 
+  /// Carica pacchetto orario RAPTOR (`orari.bin.gz`) e deviazioni di rete
+  /// (`deviazioni_attive.json`). Degrada silenziosamente se non pubblicati.
+  Future<void> caricaDatiRouting({bool forza = false}) async {
+    try {
+      var devJson = await _fonte.salvato('deviazioni_attive.json');
+      if (forza || devJson == null || (_feed != null && devJson['feed'] != _feed)) {
+        devJson = await _fonte.scarica('deviazioni_attive.json') ?? devJson;
+      }
+      if (devJson != null) {
+        networkDeviations = FormatoPubblicato.leggiDeviazioniAttive(devJson);
+      }
+    } on Object catch (e) {
+      debugPrint('deviazioni_attive: $e');
+    }
+
+    if (caricandoTimetable) return;
+    if (!forza && timetable != null && timetable!.feedVersion == _feed) return;
+    if (_fonte case final FonteDatiBinaria binFonte) {
+      caricandoTimetable = true;
+      notifyListeners();
+      try {
+        var bytes = await binFonte.salvatoBytes('orari.bin.gz');
+        if (bytes != null) {
+          final parsed = await compute(TimetableBundle.fromGzipBytes, bytes);
+          if (_feed == null || parsed.feedVersion == _feed) {
+            timetable = parsed;
+            return;
+          }
+        }
+        final remote = await binFonte.scaricaBytes('orari.bin.gz');
+        if (remote != null) {
+          timetable = await compute(TimetableBundle.fromGzipBytes, remote);
+        }
+      } on Object catch (e) {
+        debugPrint('orari.bin.gz: $e');
+      } finally {
+        caricandoTimetable = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  /// Carica la geometria reale di [routeId] per [directionId] (anche se non in watchlist).
+  Future<RouteShape?> loadShapeFor(String routeId, int directionId) async {
+    final cached = index?.shapesOf(routeId) ?? const <RouteShape>[];
+    for (final s in cached) {
+      if (s.directionId == directionId) return s;
+    }
+    final line = allLines.where((l) => l.routeId == routeId).firstOrNull;
+    if (line == null) return cached.firstOrNull;
+    final st = await loadLine(line);
+    if (st == null) return null;
+    for (final s in st.mainShapes) {
+      if (s.directionId == directionId) return s;
+    }
+    for (final s in st.allShapes) {
+      if (s.directionId == directionId) return s;
+    }
+    return st.shape;
+  }
+
   /// Salva [stop] per la linea [routeId] in direzione [directionId], e
   /// aggiunge la linea se non c'e': una fermata salvata risponde solo per
   /// una linea seguita. Falso se la linea non si e' potuta aggiungere.
@@ -281,7 +391,10 @@ class AppRepository extends ChangeNotifier {
     }
 
     try {
-      final result = await VehicleWatch(maxDuration: watchSafetyLimit).watch(
+      final result = await VehicleWatch(
+        source: VehiclesSource(http: http),
+        maxDuration: watchSafetyLimit,
+      ).watch(
         line: status.line,
         shapes: status.allShapes.isNotEmpty ? status.allShapes : [status.shape],
         onProgress: (samples, tracks) {
@@ -716,6 +829,25 @@ class AppRepository extends ChangeNotifier {
 
   Future<void> removeSavedJourney(String id) async {
     await settings.removeSavedJourney(id);
+    notifyListeners();
+  }
+
+  /// Luoghi salvati (Casa, Lavoro, preferiti) e ricerche recenti.
+  List<SavedPlace> get savedPlaces => settings.savedPlaces;
+  List<SavedPlace> get recentSearches => settings.recentSearches;
+
+  Future<void> savePlace(SavedPlace place) async {
+    await settings.savePlace(place);
+    notifyListeners();
+  }
+
+  Future<void> removeSavedPlace(String id) async {
+    await settings.removeSavedPlace(id);
+    notifyListeners();
+  }
+
+  Future<void> addRecentSearch(SavedPlace place) async {
+    await settings.addRecentSearch(place);
     notifyListeners();
   }
 

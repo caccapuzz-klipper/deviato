@@ -11,6 +11,7 @@ import '../core/pipeline/stop_search.dart';
 import '../core/sources/trip_updates_gtt.dart';
 import '../core/text/display_names.dart';
 import '../data/app_repository.dart';
+import '../data/home_widget_bridge.dart';
 import 'apple_theme.dart';
 import 'line_badge.dart';
 import 'stop_screen.dart';
@@ -67,6 +68,14 @@ class FavoriteWidgetStop {
       await prefs.remove(_kCode);
     }
     await prefs.setStringList(_kLines, lines);
+    unawaited(
+      HomeWidgetBridge.syncFavoriteStop(
+        id: id,
+        name: name,
+        code: code,
+        lines: lines,
+      ),
+    );
   }
 
   static Future<void> clear() async {
@@ -75,6 +84,7 @@ class FavoriteWidgetStop {
     await prefs.remove(_kName);
     await prefs.remove(_kCode);
     await prefs.remove(_kLines);
+    unawaited(HomeWidgetBridge.clearFavoriteStop());
   }
 
   static Future<bool> isFavorite(String stopId, [String? stopCode]) async {
@@ -108,20 +118,22 @@ class FavoriteStopWidgetCard extends StatefulWidget {
 }
 
 class _FavoriteStopWidgetCardState extends State<FavoriteStopWidgetCard> {
-  final _source = TripUpdatesGttSource();
   FavoriteWidgetStop? _favorite;
   ArriviFermata? _arrivi;
   bool _loading = false;
   DateTime? _ultimoAggiornamento;
   Timer? _refreshTimer;
+  bool _wasInBackground = false;
 
   @override
   void initState() {
     super.initState();
+    _wasInBackground = widget.repo.isInBackground;
+    widget.repo.addListener(_onRepoChanged);
     _caricaFermata();
-    // Aggiornamento automatico ogni 35 secondi
+    // Aggiornamento automatico ogni 35 secondi (sospeso in background)
     _refreshTimer = Timer.periodic(const Duration(seconds: 35), (_) {
-      if (mounted && _favorite != null) {
+      if (mounted && _favorite != null && !widget.repo.isInBackground) {
         _aggiornaArrivi(_favorite!);
       }
     });
@@ -129,8 +141,23 @@ class _FavoriteStopWidgetCardState extends State<FavoriteStopWidgetCard> {
 
   @override
   void dispose() {
+    widget.repo.removeListener(_onRepoChanged);
     _refreshTimer?.cancel();
     super.dispose();
+  }
+
+  void _onRepoChanged() {
+    final inBg = widget.repo.isInBackground;
+    if (_wasInBackground && !inBg) {
+      final fav = _favorite;
+      final last = _ultimoAggiornamento;
+      if (fav != null &&
+          (last == null ||
+              DateTime.now().difference(last) > const Duration(seconds: 35))) {
+        _aggiornaArrivi(fav);
+      }
+    }
+    _wasInBackground = inBg;
   }
 
   Future<void> _caricaFermata() async {
@@ -153,13 +180,23 @@ class _FavoriteStopWidgetCardState extends State<FavoriteStopWidgetCard> {
     if (mounted) setState(() => _loading = true);
 
     try {
-      final res = await _source.fetchArriviPalina(palina, stopId: fav.id);
+      final res =
+          await widget.repo.tripUpdates.fetchArriviPalina(palina, stopId: fav.id);
       if (!mounted) return;
       setState(() {
         _arrivi = res;
         _ultimoAggiornamento = DateTime.now();
         _loading = false;
       });
+      unawaited(
+        HomeWidgetBridge.syncFavoriteStop(
+          id: fav.id,
+          name: fav.name,
+          code: fav.code,
+          lines: fav.lines,
+          arrivi: res,
+        ),
+      );
     } catch (_) {
       if (!mounted) return;
       setState(() => _loading = false);

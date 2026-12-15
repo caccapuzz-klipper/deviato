@@ -1,6 +1,9 @@
 import 'dart:async';
 
+import 'package:flutter/cupertino.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../core/config.dart';
@@ -9,14 +12,19 @@ import '../core/geo/projection.dart';
 import '../core/models/saved_journey.dart';
 import '../core/models/saved_stop.dart';
 import '../core/models/transit.dart';
-import '../core/sources/scioperi_mit.dart';
 import '../core/pipeline/arrivi_fermata.dart';
 import '../core/pipeline/line_search.dart';
 import '../core/pipeline/stop_answer.dart';
 import '../core/pipeline/vehicle_watch.dart';
+import '../core/sources/scioperi_mit.dart';
 import '../core/text/display_names.dart';
 import '../data/app_repository.dart';
+import '../data/settings.dart';
 import '../data/user_location.dart';
+import 'apple_theme.dart';
+import 'destination_search_sheet.dart';
+import 'favorite_stop_widget.dart';
+import 'home_map_layer.dart';
 import 'info_screen.dart';
 import 'journey_editor_screen.dart';
 import 'line_badge.dart';
@@ -24,14 +32,12 @@ import 'line_picker.dart';
 import 'line_screen.dart';
 import 'logo.dart';
 import 'saved_journey_screen.dart';
+import 'saved_line_map_preview.dart';
 import 'stop_screen.dart';
 import 'theme.dart';
-import 'package:flutter/cupertino.dart';
-import 'apple_theme.dart';
-import '../core/sources/vehicles_source.dart';
-import 'favorite_stop_widget.dart';
-import 'saved_line_map_preview.dart';
 import 'transit_theme.dart';
+import 'trip_planner_sheet.dart';
+import 'where_to_bar.dart';
 
 /// La home: le fermate che usi, e sotto le linee.
 ///
@@ -50,13 +56,79 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
+  final _mapController = MapController();
+  final _sheetController = DraggableScrollableController();
   int _sezione = 0; // 0: Di maggior interesse, 1: Linee salvate (con fermate), 2: Tutte le linee (mappe)
   final _filtroLinee = TextEditingController();
 
+  TripPlanOutcome? _activePlan;
+  bool _guidanceActive = false;
+  GeoPoint? _userLocation;
+
   @override
   void dispose() {
+    widget.repo.vehiclesHub.stop();
+    _mapController.dispose();
+    _sheetController.dispose();
     _filtroLinee.dispose();
     super.dispose();
+  }
+
+  Future<void> _openWhereToSearch() async {
+    final dest = await showDestinationSearchSheet(
+      context,
+      widget.repo,
+      userLocation: _userLocation,
+    );
+    if (dest == null || !mounted) return;
+    await _planToDestination(dest);
+  }
+
+  Future<void> _openQuickPlace(SavedPlace place) async {
+    await _planToDestination(
+      DestinationSelection(
+        title: place.label,
+        subtitle: place.address,
+        position: place.position,
+      ),
+    );
+  }
+
+  Future<void> _planToDestination(DestinationSelection dest) async {
+    final outcome = await showTripPlannerSheet(
+      context,
+      repo: widget.repo,
+      destination: dest,
+      initialOrigin: _userLocation,
+    );
+    if (outcome == null || !mounted) return;
+    if (!widget.repo.vehiclesHub.isStarted) {
+      widget.repo.vehiclesHub.start();
+    }
+    setState(() {
+      _activePlan = outcome;
+      _guidanceActive = outcome.startGuidance;
+    });
+    _fitMapToOutcome(outcome);
+  }
+
+  void _fitMapToOutcome(TripPlanOutcome outcome) {
+    final pts = <LatLng>[
+      LatLng(outcome.origin.lat, outcome.origin.lon),
+      LatLng(outcome.destination.lat, outcome.destination.lon),
+      for (final leg in outcome.option.legs)
+        for (final p in leg.geometry) LatLng(p.lat, p.lon),
+    ];
+    if (pts.length < 2) return;
+    try {
+      _mapController.fitCamera(
+        CameraFit.bounds(
+          bounds: LatLngBounds.fromPoints(pts),
+          padding: const EdgeInsets.fromLTRB(36, 120, 36, 260),
+        ),
+      );
+    } catch (_) {}
   }
 
   @override
@@ -64,39 +136,187 @@ class _HomeScreenState extends State<HomeScreen> {
     return ListenableBuilder(
       listenable: widget.repo,
       builder: (context, _) {
+        if (widget.repo.lines.isNotEmpty && !widget.repo.vehiclesHub.isStarted) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted && widget.repo.lines.isNotEmpty) {
+              widget.repo.vehiclesHub.start();
+            }
+          });
+        }
         return Scaffold(
+          key: _scaffoldKey,
           drawer: _buildDrawer(context),
-          appBar: AppBar(
-            title: const DeviatoLogo(),
-            actions: [
-              IconButton(
-                icon: const Icon(Icons.near_me_outlined),
-                tooltip: 'Fermate vicine',
-                onPressed: () => _mostraFermateVicine(context),
-              ),
-              IconButton(
-                icon: const Icon(Icons.search),
-                tooltip: 'Cerca linea o fermata',
-                onPressed: () => showLinePicker(context, widget.repo),
-              ),
-              IconButton(
-                icon: const Icon(Icons.sensors),
-                tooltip: 'Radar bus live',
-                onPressed: () => _mostraRadarMezzi(context),
-              ),
-              IconButton(
-                icon: const Icon(Icons.info_outline),
-                tooltip: 'Informazioni',
-                onPressed: () => Navigator.push(
-                  context,
-                  MaterialPageRoute<void>(
-                    builder: (_) => InfoScreen(repo: widget.repo),
-                  ),
+          body: Stack(
+            children: [
+              Positioned.fill(
+                child: HomeMapLayer(
+                  repo: widget.repo,
+                  mapController: _mapController,
+                  userLocation: _userLocation,
+                  previewOptions: _activePlan?.allOptions ?? const [],
+                  selectedOptionIndex: _activePlan?.selectedIndex ?? 0,
+                  onSelectOption: (idx) {
+                    final plan = _activePlan;
+                    if (plan == null) return;
+                    final updated = plan.selectIndex(idx);
+                    setState(() => _activePlan = updated);
+                    _fitMapToOutcome(updated);
+                  },
+                  originPoint: _activePlan?.origin,
+                  destinationPoint: _activePlan?.destination,
                 ),
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: _buildFloatingTopBar(context),
+              ),
+              if (_activePlan != null && _guidanceActive)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  child: SafeArea(
+                    top: false,
+                    child: LiveGuidanceOverlay(
+                      repo: widget.repo,
+                      outcome: _activePlan!,
+                      onLocationUpdate: (p) {
+                        if (mounted) setState(() => _userLocation = p);
+                      },
+                      onReroute: () {
+                        final plan = _activePlan;
+                        if (plan == null) return;
+                        _planToDestination(
+                          DestinationSelection(
+                            title: plan.destinationTitle,
+                            subtitle: plan.destinationTitle,
+                            position: plan.destination,
+                          ),
+                        );
+                      },
+                      onStop: () => setState(() {
+                        _guidanceActive = false;
+                        _activePlan = null;
+                      }),
+                    ),
+                  ),
+                )
+              else
+                _buildBottomSheet(context),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildFloatingTopBar(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return SafeArea(
+      bottom: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+        child: Row(
+          children: [
+            TransitFloatingButton(
+              icon: Icons.menu_rounded,
+              tooltip: 'Menu',
+              size: 38,
+              onPressed: () => _scaffoldKey.currentState?.openDrawer(),
+            ),
+            const SizedBox(width: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? const Color(0xEB1C1C1E)
+                    : const Color(0xF5FFFFFF),
+                borderRadius: BorderRadius.circular(TransitSizes.radiusPill),
+                border: Border.all(
+                  color: TransitColors.separator(context),
+                  width: TransitSizes.hairline,
+                ),
+                boxShadow: isDark ? const [] : TransitSizes.elevationFab,
+              ),
+              child: const DeviatoLogo(),
+            ),
+            const Spacer(),
+            TransitFloatingButton(
+              icon: Icons.near_me_outlined,
+              tooltip: 'Fermate vicine',
+              size: 38,
+              onPressed: () => _mostraFermateVicine(context),
+            ),
+            const SizedBox(width: 6),
+            TransitFloatingButton(
+              icon: Icons.search,
+              tooltip: 'Cerca linea o fermata',
+              size: 38,
+              onPressed: () => showLinePicker(context, widget.repo),
+            ),
+            const SizedBox(width: 6),
+            TransitFloatingButton(
+              icon: Icons.sensors,
+              tooltip: 'Radar bus live',
+              size: 38,
+              onPressed: () => _mostraRadarMezzi(context),
+            ),
+            const SizedBox(width: 6),
+            TransitFloatingButton(
+              icon: Icons.info_outline,
+              tooltip: 'Informazioni',
+              size: 38,
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => InfoScreen(repo: widget.repo),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottomSheet(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return DraggableScrollableSheet(
+      controller: _sheetController,
+      initialChildSize: 0.72,
+      minChildSize: 0.16,
+      maxChildSize: 0.92,
+      snap: true,
+      snapSizes: const [0.16, 0.72, 0.92],
+      builder: (context, scrollController) {
+        return Container(
+          decoration: BoxDecoration(
+            color: TransitColors.background(context),
+            borderRadius: const BorderRadius.vertical(
+              top: Radius.circular(TransitSizes.radiusBottomSheet),
+            ),
+            border: Border(
+              top: BorderSide(
+                color: TransitColors.separator(context),
+                width: TransitSizes.hairline,
+              ),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.5 : 0.16),
+                blurRadius: 16,
+                offset: const Offset(0, -4),
               ),
             ],
           ),
-          body: _body(context),
+          child: ClipRRect(
+            borderRadius: const BorderRadius.vertical(
+              top: Radius.circular(TransitSizes.radiusBottomSheet),
+            ),
+            child: _sheetBody(context, scrollController),
+          ),
         );
       },
     );
@@ -313,21 +533,35 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _body(BuildContext context) {
+  Widget _sheetBody(BuildContext context, ScrollController scrollController) {
     final repo = widget.repo;
     if (repo.state == LoadState.loading ||
         (repo.state == LoadState.idle && repo.settings.watchlist.isNotEmpty)) {
-      return const _Loading();
+      return ListView(
+        controller: scrollController,
+        padding: EdgeInsets.zero,
+        children: const [
+          TransitSheetHandle(),
+          SizedBox(height: 120, child: _Loading()),
+        ],
+      );
     }
     if (repo.state == LoadState.error) {
-      return _Message(
-        icon: Icons.cloud_off,
-        title: 'Impossibile caricare le linee',
-        detail: repo.error ?? '',
-        action: FilledButton(
-          onPressed: repo.initialise,
-          child: const Text('Riprova'),
-        ),
+      return ListView(
+        controller: scrollController,
+        padding: EdgeInsets.zero,
+        children: [
+          const TransitSheetHandle(),
+          _Message(
+            icon: Icons.cloud_off,
+            title: 'Impossibile caricare le linee',
+            detail: repo.error ?? '',
+            action: FilledButton(
+              onPressed: repo.initialise,
+              child: const Text('Riprova'),
+            ),
+          ),
+        ],
       );
     }
 
@@ -346,8 +580,67 @@ class _HomeScreenState extends State<HomeScreen> {
     return RefreshIndicator(
       onRefresh: repo.refreshAll,
       child: ListView(
+        controller: scrollController,
         padding: const EdgeInsets.only(bottom: 32),
         children: [
+          const TransitSheetHandle(),
+
+          WhereToBar(
+            savedPlaces: repo.savedPlaces,
+            onSearchTap: _openWhereToSearch,
+            onQuickPlaceTap: _openQuickPlace,
+          ),
+
+          TransitAnimatedExpand(
+            expanded: _activePlan != null,
+            child: _activePlan == null
+                ? const SizedBox.shrink()
+                : Container(
+                    margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: TransitColors.brandGreen.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: TransitColors.brandGreen.withValues(alpha: 0.5),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.alt_route_rounded,
+                          size: 18,
+                          color: TransitColors.brandGreen,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'Percorso verso ${_activePlan!.destinationTitle} '
+                            '(${_activePlan!.option.totalDuration.inMinutes.clamp(1, 999)} min)',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: () {
+                            TransitHaptics.medium();
+                            setState(() => _guidanceActive = true);
+                          },
+                          child: const Text('Guida'),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.close, size: 18),
+                          tooltip: 'Chiudi anteprima percorso',
+                          onPressed: () => setState(() => _activePlan = null),
+                        ),
+                      ],
+                    ),
+                  ),
+          ),
+
           if (repo.error != null)
             _ErrorBanner(message: repo.error!, onClose: repo.clearError),
 
@@ -356,7 +649,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
           // Selettore sezioni in stile Transit (AnimatablePillStackView)
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               physics: const BouncingScrollPhysics(),
@@ -411,56 +704,14 @@ class _HomeScreenState extends State<HomeScreen> {
         // Widget Fermata Preferita in primo piano stile Apple
         FavoriteStopWidgetCard(repo: widget.repo),
 
-        // Scheda in evidenza per inserimento rapido stile Apple
-        AppGroupedCard(
-          margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-          child: Row(
-            children: [
-              const Icon(CupertinoIcons.star_fill, color: AppleColors.systemOrange, size: 22),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Linee e fermate di maggior interesse',
-                      style: AppleTypography.headline(context).copyWith(fontSize: 15),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      'Orari immediati · Controllo deviazioni in tempo reale',
-                      style: AppleTypography.caption1(context),
-                    ),
-                  ],
-                ),
-              ),
-              CupertinoButton(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                color: AppleColors.systemBlue.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(AppleSizes.radiusSm),
-                onPressed: () => showLinePicker(context, widget.repo),
-                child: const Text(
-                  'Inserisci',
-                  style: TextStyle(
-                    color: AppleColors.systemBlue,
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-
         if (fermate.isEmpty && lines.isEmpty)
           AppGroupedCard(
-            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 28),
+            margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 20),
             child: Column(
               children: [
-                const Icon(CupertinoIcons.square_stack_3d_up, size: 44, color: AppleColors.systemBlue),
-                const SizedBox(height: 12),
+                const Icon(CupertinoIcons.square_stack_3d_up, size: 38, color: AppleColors.systemBlue),
+                const SizedBox(height: 10),
                 Text(
                   'Aggiungi le tue linee',
                   style: AppleTypography.headline(context).copyWith(fontSize: 17, fontWeight: FontWeight.bold),
@@ -473,7 +724,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   textAlign: TextAlign.center,
                   style: TextStyle(color: AppleColors.secondaryLabel(context), fontSize: 13, height: 1.3),
                 ),
-                const SizedBox(height: 16),
+                const SizedBox(height: 14),
                 FilledButton.icon(
                   onPressed: () => showLinePicker(context, widget.repo),
                   icon: const Icon(Icons.add, size: 18),
@@ -1590,58 +1841,18 @@ class _CardLineaSalvataConFermateState
   int _dirIndex = 0;
   bool _loading = false;
   final _filtroFermate = TextEditingController();
-  List<VehicleTrack> _liveVehicles = const [];
-  bool _loadingVehicles = false;
-  Timer? _vehiclesTimer;
 
   @override
   void initState() {
     super.initState();
     _caricaFermateSeNecessario();
-    _caricaMezziLive();
-    _vehiclesTimer = Timer.periodic(const Duration(seconds: 25), (_) {
-      if (mounted) _caricaMezziLive();
-    });
+    widget.repo.vehiclesHub.start();
   }
 
   @override
   void dispose() {
-    _vehiclesTimer?.cancel();
     _filtroFermate.dispose();
     super.dispose();
-  }
-
-  Future<void> _caricaMezziLive() async {
-    if (widget.repo.isWatching(widget.line.routeId)) {
-      if (mounted) {
-        setState(() {
-          _liveVehicles = widget.repo.liveTracks;
-          _loadingVehicles = false;
-        });
-      }
-      return;
-    }
-
-    if (_liveVehicles.isEmpty && mounted) {
-      setState(() => _loadingVehicles = true);
-    }
-
-    try {
-      final snapshot = await VehiclesSource().fetch(routeId: widget.line.routeId);
-      final tracks = <VehicleTrack>[];
-      for (final obs in snapshot.matching) {
-        final t = VehicleTrack(obs.vehicleId)..points.add(obs);
-        tracks.add(t);
-      }
-      if (mounted) {
-        setState(() {
-          _liveVehicles = tracks;
-          _loadingVehicles = false;
-        });
-      }
-    } catch (_) {
-      if (mounted) setState(() => _loadingVehicles = false);
-    }
   }
 
   Future<void> _caricaFermateSeNecessario() async {
@@ -1788,13 +1999,20 @@ class _CardLineaSalvataConFermateState
 
             // Preview della mappa con posizioni dei bus in tempo reale
             const SizedBox(height: 10),
-            SavedLineMapPreview(
-              line: widget.line,
-              status: status,
-              vehicles: isWatching ? watchTracks : _liveVehicles,
-              loadingVehicles: _loadingVehicles,
-              onOpenMap: widget.onApriMappa,
-              onRefreshVehicles: _caricaMezziLive,
+            ListenableBuilder(
+              listenable: widget.repo.vehiclesHub,
+              builder: (context, _) {
+                final hub = widget.repo.vehiclesHub;
+                final hubTracks = hub.tracksForRoute(widget.line.routeId);
+                return SavedLineMapPreview(
+                  line: widget.line,
+                  status: status,
+                  vehicles: isWatching ? watchTracks : hubTracks,
+                  loadingVehicles: hub.isLoading && hubTracks.isEmpty,
+                  onOpenMap: widget.onApriMappa,
+                  onRefreshVehicles: () => hub.refreshNow(),
+                );
+              },
             ),
 
             // Pulsanti veloci Mappa e Live

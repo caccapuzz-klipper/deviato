@@ -175,6 +175,25 @@ ThemeData buildTheme(Brightness brightness) {
       space: TransitSizes.hairline,
       color: isDark ? const Color(0x33545458) : const Color(0x26000000),
     ),
+    bottomSheetTheme: BottomSheetThemeData(
+      backgroundColor:
+          isDark ? TransitColors.surfaceDark1 : TransitColors.surfaceLight1,
+      surfaceTintColor: Colors.transparent,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(
+          top: Radius.circular(TransitSizes.radiusBottomSheet),
+        ),
+      ),
+    ),
+    inputDecorationTheme: InputDecorationTheme(
+      filled: true,
+      fillColor: isDark ? TransitColors.surfaceDark2 : TransitColors.surfaceLight2,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(14),
+        borderSide: BorderSide.none,
+      ),
+    ),
     cupertinoOverrideTheme: CupertinoThemeData(
       brightness: brightness,
       primaryColor: TransitColors.brandGreen,

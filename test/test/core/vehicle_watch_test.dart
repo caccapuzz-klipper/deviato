@@ -287,6 +287,10 @@ class _ScriptedSource implements VehiclesSource {
   }
 
   @override
+  VehicleSnapshot parseSnapshot(List<int> bytes, {String? routeId}) =>
+      throw UnimplementedError();
+
+  @override
   List<VehicleObservation> parse(List<int> bytes, {String? routeId}) =>
       throw UnimplementedError();
 }
