@@ -41,9 +41,12 @@ _ = [plist_file, entitlements_file]
 team_id = runner_target.build_configurations.first&.build_settings&.fetch('DEVELOPMENT_TEAM', nil)
 widget_target.build_configurations.each do |config|
   bs = config.build_settings
+  bs['PRODUCT_NAME'] = '$(TARGET_NAME)'
   bs['PRODUCT_BUNDLE_IDENTIFIER'] = 'it.caccapuzz.deviato.DeviatoWidget'
   bs['INFOPLIST_FILE'] = 'DeviatoWidget/Info.plist'
   bs['CODE_SIGN_ENTITLEMENTS'] = 'DeviatoWidget/DeviatoWidget.entitlements'
+  bs['APPLICATION_EXTENSION_API_ONLY'] = 'YES'
+  bs['CODE_SIGN_STYLE'] = 'Automatic'
   bs['SWIFT_VERSION'] = '5.0'
   bs['IPHONEOS_DEPLOYMENT_TARGET'] = '17.0'
   bs['TARGETED_DEVICE_FAMILY'] = '1,2'
