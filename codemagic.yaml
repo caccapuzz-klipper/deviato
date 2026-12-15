@@ -1,0 +1,41 @@
+workflows:
+  ios-unsigned-workflow:
+    name: DeviaTo iOS (.ipa non firmato)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      flutter: stable
+      xcode: latest
+      cocoapods: default
+    cache:
+      cache_paths:
+        - $HOME/.pub-cache
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: ui-apple
+          include: true
+          source: true
+    scripts:
+      - name: Installa dipendenze Flutter
+        script: |
+          cd test
+          flutter pub get
+      - name: Configura WidgetKit Extension (DeviatoWidget)
+        script: |
+          gem list -i xcodeproj || gem install xcodeproj --no-document
+          ruby scripts/add_widget_extension.rb test/ios/Runner.xcodeproj
+      - name: Compila iOS Release (no codesign)
+        script: |
+          cd test
+          flutter build ios --release --no-codesign
+      - name: Impacchetta .ipa non firmato
+        script: |
+          cd test/build/ios/iphoneos
+          rm -rf Payload Deviato-unsigned.ipa
+          mkdir -p Payload
+          cp -R Runner.app Payload/
+          zip -r -9 Deviato-unsigned.ipa Payload
+    artifacts:
+      - test/build/ios/iphoneos/Deviato-unsigned.ipa
