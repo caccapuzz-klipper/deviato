@@ -389,8 +389,9 @@ struct DeviatoGuidanceLiveActivity: Widget {
 }
 
 @main
-struct DeviatoWidgetBundle: WidgetBundle {
-    var body: some Widget {
+public struct DeviatoWidgetBundle: WidgetBundle {
+    public init() {}
+    public var body: some Widget {
         DeviatoStopWidget()
         DeviatoGuidanceLiveActivity()
     }

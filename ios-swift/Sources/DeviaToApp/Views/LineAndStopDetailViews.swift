@@ -151,25 +151,29 @@ struct LineDetailSheet: View {
             }
             Spacer()
             if !line.isMetro {
+                let isLiveOn = store.isLiveTracking(line: line)
                 Button {
-                    withAnimation(.snappy) {
-                        store.toggleLiveVehicles(for: line)
+                    let turnedOn = store.toggleLiveVehicles(for: line)
+                    if turnedOn {
+                        // From line detail card: jump straight to the map and collapse the bottom sheet!
+                        store.collapseSheetTrigger += 1
+                        dismiss()
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        if store.showLiveVehicles {
+                        if isLiveOn {
                             LivePulseDot(color: DeviaToTheme.brandInk, size: 5)
                         } else {
                             Image(systemName: "dot.radiowaves.left.and.right")
                                 .font(.caption.weight(.bold))
                         }
-                        Text(store.showLiveVehicles ? "Live ON" : "Mezzi live")
+                        Text(isLiveOn ? "Live ON" : "Mezzi live")
                             .font(.caption.weight(.bold))
                     }
-                    .foregroundStyle(store.showLiveVehicles ? DeviaToTheme.brandInk : .primary)
+                    .foregroundStyle(isLiveOn ? DeviaToTheme.brandInk : .primary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(store.showLiveVehicles ? DeviaToTheme.statusLiveGreen : Color(.secondarySystemGroupedBackground), in: Capsule())
+                    .background(isLiveOn ? DeviaToTheme.statusLiveGreen : Color(.secondarySystemGroupedBackground), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }

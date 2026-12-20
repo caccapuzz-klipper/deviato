@@ -239,6 +239,7 @@ final class AppStore {
     var selectedLineStatus: LineStatus?
     var selectedLineDirectionFilter: Int? = nil
     var showLiveVehicles = false
+    var liveTrackedLineRouteId: String? = nil
     var liveVehicles: [VehicleObservation] = []
     var liveFeedOff = false
 
@@ -265,6 +266,7 @@ final class AppStore {
     // Single clean root modal sheet
     var activeModal: SelectedSheetRoute?
     var requestDeviatedLinesFilterTrigger = 0
+    var collapseSheetTrigger = 0
     var cameraFocusRequest: (coordinates: [GeoCoordinate], id: UUID)?
 
     private let locationManager = CLLocationManager()
@@ -397,15 +399,28 @@ final class AppStore {
         stopVehiclePolling()
         liveVehicles = []
         showLiveVehicles = false
+        liveTrackedLineRouteId = nil
     }
 
-    func toggleLiveVehicles(for line: TransitLine) {
-        showLiveVehicles.toggle()
-        if showLiveVehicles {
-            startVehiclePolling(routeIds: [line.routeId])
-        } else {
+    func isLiveTracking(line: TransitLine) -> Bool {
+        showLiveVehicles && liveTrackedLineRouteId == line.routeId
+    }
+
+    /// Toggles live vehicle tracking for a line. Returns `true` if live tracking was turned ON.
+    @discardableResult
+    func toggleLiveVehicles(for line: TransitLine) -> Bool {
+        if isLiveTracking(line: line) {
+            showLiveVehicles = false
+            liveTrackedLineRouteId = nil
             stopVehiclePolling()
             liveVehicles = []
+            return false
+        } else {
+            showLiveVehicles = true
+            liveTrackedLineRouteId = line.routeId
+            startVehiclePolling(routeIds: [line.routeId])
+            Task { await selectLineOnMap(line) }
+            return true
         }
     }
 

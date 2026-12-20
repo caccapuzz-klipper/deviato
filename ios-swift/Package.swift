@@ -56,6 +56,7 @@ let package = Package(
                 .linkedFramework("SwiftUI", .when(platforms: [.iOS])),
                 .linkedFramework("WidgetKit", .when(platforms: [.iOS])),
                 .linkedFramework("ActivityKit", .when(platforms: [.iOS])),
+                .unsafeFlags(["-Xlinker", "-all_load"], .when(platforms: [.iOS])),
             ]
         ),
         .testTarget(
