@@ -13,7 +13,6 @@ struct HomeMapView: View {
     )
     @State private var sheetDetent: PresentationDetent = .medium
     @State private var isSheetPresented = true
-    @State private var isSidebarOpen = false
     @State private var selectedTab: HomeTab = .favorites
     @State private var onlyDeviatedLines = false
     @State private var refreshSpinCount = 0
@@ -23,7 +22,7 @@ struct HomeMapView: View {
             mapLayer
                 .ignoresSafeArea()
 
-            // Left edge swipe zone to open the sidebar drawer smoothly.
+            // Left edge swipe zone to open Menu & Settings cleanly above the sheet.
             HStack {
                 Color.clear
                     .frame(width: 20)
@@ -32,9 +31,7 @@ struct HomeMapView: View {
                         DragGesture(minimumDistance: 14)
                             .onEnded { value in
                                 if value.translation.width > 45 {
-                                    withAnimation(.snappy(duration: 0.3)) {
-                                        isSidebarOpen = true
-                                    }
+                                    store.activeModal = .settings
                                 }
                             }
                     )
@@ -62,12 +59,11 @@ struct HomeMapView: View {
                     .padding(.horizontal, 14)
                 }
             }
-
-            SidebarDrawerView(isOpen: $isSidebarOpen) {
-                selectedTab = .allLines
-                onlyDeviatedLines = true
-                sheetDetent = .large
-            }
+        }
+        .onChange(of: store.requestDeviatedLinesFilterTrigger) { _, _ in
+            selectedTab = .allLines
+            onlyDeviatedLines = true
+            sheetDetent = .large
         }
         .onChange(of: store.cameraFocusRequest?.id) { _, _ in
             guard let coords = store.cameraFocusRequest?.coordinates, !coords.isEmpty else { return }
@@ -111,9 +107,7 @@ struct HomeMapView: View {
     private var topBarRow: some View {
         HStack(spacing: 10) {
             Button {
-                withAnimation(.snappy(duration: 0.3)) {
-                    isSidebarOpen.toggle()
-                }
+                store.activeModal = .settings
             } label: {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 16, weight: .bold))
@@ -121,7 +115,7 @@ struct HomeMapView: View {
                     .deviatoGlassCircle(interactive: true)
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Apri menu laterale")
+            .accessibilityLabel("Apri menu e impostazioni")
 
             brandPill
         }
@@ -129,14 +123,7 @@ struct HomeMapView: View {
 
     private var brandPill: some View {
         HStack(spacing: 8) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(DeviaToTheme.brandAccent)
-                    .frame(width: 28, height: 28)
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 14, weight: .heavy))
-                    .foregroundStyle(DeviaToTheme.brandInk)
-            }
+            DeviaToLogoView(size: 30)
             VStack(alignment: .leading, spacing: 0) {
                 Text("DeviaTo")
                     .font(.subheadline.weight(.bold))
@@ -405,11 +392,14 @@ struct HomeMapView: View {
         case .stop(let stop):
             StopDetailSheet(stop: stop)
                 .environment(store)
-        case .unifiedSearch(let pickingOrigin):
-            UnifiedSearchSheet(pickingOrigin: pickingOrigin)
+        case .unifiedSearch(let pickingOrigin, let savingFavoritePreset):
+            UnifiedSearchSheet(pickingOrigin: pickingOrigin, savingFavoritePreset: savingFavoritePreset)
                 .environment(store)
         case .tripPlanner:
             TripPlannerSheet()
+                .environment(store)
+        case .settings:
+            MenuAndSettingsSheet()
                 .environment(store)
         }
     }
@@ -458,8 +448,20 @@ private struct HomeBottomSheetContent: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                // Unified Search Bar + Prominent 1-Tap "Direzioni" CTA
-                HStack(spacing: 10) {
+                // Unified Search Bar + Prominent 1-Tap "Direzioni" CTA + Settings button
+                HStack(spacing: 8) {
+                    Button {
+                        store.activeModal = .settings
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                            .frame(width: 42, height: 42)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Menu e Impostazioni")
+
                     Button {
                         store.openDestinationSearch()
                     } label: {
@@ -472,7 +474,7 @@ private struct HomeBottomSheetContent: View {
                                 .lineLimit(1)
                             Spacer()
                         }
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 12)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
@@ -488,7 +490,7 @@ private struct HomeBottomSheetContent: View {
                                 .font(.subheadline.weight(.bold))
                         }
                         .foregroundStyle(DeviaToTheme.brandInk)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 12)
                         .padding(.vertical, 12)
                         .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
@@ -541,34 +543,100 @@ private struct HomeBottomSheetContent: View {
 
     private var favoritesSection: some View {
         LazyVStack(alignment: .leading, spacing: 18) {
-            if store.favoriteStops.isEmpty && store.savedLines.isEmpty && store.savedJourneys.isEmpty {
+            if store.favoritePlaces.isEmpty && store.favoriteStops.isEmpty && store.savedLines.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "star.circle.fill")
-                        .font(.system(size: 42))
-                        .foregroundStyle(DeviaToTheme.brandAccent)
-                    Text("Salva le tue linee e fermate")
+                    DeviaToLogoView(size: 56)
+                    Text("Salva Casa, fermate e linee")
                         .font(.headline)
-                    Text("Apri «Tutte le linee» per seguire deviazioni in tempo reale o tocca «Direzioni» per calcolare un percorso.")
+                    Text("Aggiungi il tuo indirizzo di Casa o cerca una fermata e una linea GTT per averli sempre a portata di mano.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                    Button {
-                        withAnimation(.snappy) { selectedTab = .allLines }
-                    } label: {
-                        Text("Esplora linee GTT")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(DeviaToTheme.brandInk)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
-                            .background(DeviaToTheme.brandAccent, in: Capsule())
+                    HStack(spacing: 10) {
+                        Button {
+                            store.openSearchToAddFavorite(presetLabel: "Casa")
+                        } label: {
+                            Label("Aggiungi Casa", systemImage: "house.fill")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(DeviaToTheme.brandInk)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                                .background(DeviaToTheme.brandAccent, in: Capsule())
+                        }
+                        Button {
+                            withAnimation(.snappy) { selectedTab = .allLines }
+                        } label: {
+                            Text("Tutte le linee")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color.secondary.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
                     }
                     .padding(.top, 4)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 28)
-                .padding(.horizontal, 24)
+                .padding(.vertical, 26)
+                .padding(.horizontal, 20)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .padding(.horizontal, 16)
+            }
+
+            if !store.favoritePlaces.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Indirizzi preferiti")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .textCase(.uppercase)
+                        Spacer()
+                        Button("+ Aggiungi") {
+                            store.openSearchToAddFavorite(presetLabel: "Preferito")
+                        }
+                        .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 20)
+
+                    ForEach(store.favoritePlaces) { place in
+                        Button {
+                            store.startDirections(to: place)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: place.icon)
+                                    .font(.title3)
+                                    .foregroundStyle(DeviaToTheme.brandAccent)
+                                    .frame(width: 26)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(place.label)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    if let addr = place.address, addr != place.label {
+                                        Text(addr)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer()
+                                Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(DeviaToTheme.brandAccent)
+                            }
+                            .padding(14)
+                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                store.removeFavoritePlace(place.id)
+                            } label: {
+                                Label("Rimuovi indirizzo", systemImage: "trash")
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                    }
+                }
             }
 
             if !store.favoriteStops.isEmpty {
@@ -655,49 +723,6 @@ private struct HomeBottomSheetContent: View {
                 }
             }
 
-            if !store.savedJourneys.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Percorsi salvati")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .textCase(.uppercase)
-                        .padding(.horizontal, 20)
-
-                    ForEach(store.savedJourneys) { journey in
-                        Button {
-                            store.openSavedJourney(journey)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "point.topleft.down.curvedto.point.bottomright.up")
-                                    .foregroundStyle(DeviaToTheme.brandAccent)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(journey.destinationName)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    Text("Da \(journey.originName)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(14)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button(role: .destructive) {
-                                store.removeSavedJourney(journey.id)
-                            } label: {
-                                Label("Elimina percorso", systemImage: "trash")
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                    }
-                }
-            }
         }
         .padding(.vertical, 10)
     }

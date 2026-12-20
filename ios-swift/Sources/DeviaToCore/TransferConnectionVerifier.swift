@@ -15,6 +15,7 @@ public struct TransferConnectionVerifier: Sendable {
         liveClient: any GTTLiveArrivalsFetching,
         now: Date = Date(),
         minTransferMinutes: Int = GTTConfig.minTransferMinutes,
+        includeScheduledTrips: Bool = true,
         cache: [String: StopArrivalsResponse] = [:]
     ) async -> (option: TripOption, cache: [String: StopArrivalsResponse]) {
         guard !option.transitLegs.isEmpty else { return (option, cache) }
@@ -127,14 +128,16 @@ public struct TransferConnectionVerifier: Sendable {
                     )
                     cursorTime = arr
                 } else {
-                    // Penalize leg 0 if the palina reports no upcoming departures for this line.
-                    penaltyMinutes += GTTConfig.noUpcomingDeparturePenaltyMinutes
+                    // When includeScheduledTrips is true, keep scheduled routes visible right after live ones
+                    // (light +8 min tie-breaker). Otherwise apply the full +40 min penalty.
+                    penaltyMinutes += includeScheduledTrips ? 8.0 : GTTConfig.noUpcomingDeparturePenaltyMinutes
                     let dep = leg.scheduledDeparture ?? cursorTime.addingTimeInterval(TimeInterval(leg.waitSeconds))
                     let arr = dep.addingTimeInterval(TimeInterval(rideSec))
                     updatedLegs.append(
                         leg.updating(
                             scheduledDeparture: dep,
                             scheduledArrival: arr,
+                            isRealtime: false,
                             noUpcomingDeparture: true
                         )
                     )
@@ -196,16 +199,16 @@ public struct TransferConnectionVerifier: Sendable {
                         transferStop: stop,
                         lineName: line.shortName,
                         estimatedArrivalAtTransfer: estimatedArrival,
-                        matchedDeparture: nil,
-                        departureLabel: nil,
+                        matchedDeparture: includeScheduledTrips ? leg.scheduledDeparture : nil,
+                        departureLabel: includeScheduledTrips ? leg.departureTimeLabel : nil,
                         marginMinutes: nil,
                         isRealtime: false,
-                        status: .missed,
+                        status: includeScheduledTrips ? .scheduledOnly : .missed,
                         checkedAt: now
                     )
-                    penaltyMinutes += 15.0
+                    penaltyMinutes += includeScheduledTrips ? 4.0 : 15.0
                     let fallbackArr = leg.scheduledArrival ?? estimatedArrival.addingTimeInterval(TimeInterval(leg.durationSeconds))
-                    updatedLegs.append(leg.updating(transferCheck: check))
+                    updatedLegs.append(leg.updating(isRealtime: false, transferCheck: check))
                     cursorTime = fallbackArr
                 }
             }

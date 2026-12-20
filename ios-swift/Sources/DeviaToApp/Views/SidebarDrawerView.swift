@@ -2,16 +2,11 @@
 import DeviaToCore
 import SwiftUI
 
-/// Slide-over sidebar drawer with real utility:
-/// - GTT network live status + quick filter to today's deviated lines
-/// - 1-tap quick directions (saved journeys + key Turin hubs + custom Da -> A)
-/// - Home Widget stop status & quick picker
-/// - Map style switch (Standard / Hybrid) & Walking preference
-struct SidebarDrawerView: View {
+/// Dedicated Menu & Settings sheet opened from the top-left button (always presented
+/// cleanly above the bottom sheet so it is never obscured or unresponsive).
+struct MenuAndSettingsSheet: View {
     @Environment(AppStore.self) private var store
-    @Binding var isOpen: Bool
-    var onShowDeviatedLines: () -> Void
-    @GestureState private var dragOffset: CGFloat = 0
+    @Environment(\.dismiss) private var dismiss
 
     private var deviatedCount: Int {
         store.deviationsSummary?.byRoute.values.filter(\.hasActiveDeviation).count ?? 0
@@ -23,236 +18,214 @@ struct SidebarDrawerView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            if isOpen {
-                Color.black.opacity(0.38)
-                    .ignoresSafeArea()
-                    .transition(.opacity)
-                    .onTapGesture {
-                        withAnimation(.snappy(duration: 0.28)) {
-                            isOpen = false
+        NavigationStack {
+            List {
+                // Brand & live network status
+                Section {
+                    HStack(spacing: 14) {
+                        DeviaToLogoView(size: 52)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("DeviaTo")
+                                .font(.title3.weight(.bold))
+                            Text(store.dataUpdatedAt.map { "Rete GTT aggiornata alle \(TimeFormatterUtil.hhmm($0))" } ?? "Torino · Rete GTT")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
+                        Spacer()
                     }
+                    .padding(.vertical, 4)
 
-                drawerContent
-                    .frame(width: 304)
-                    .offset(x: min(0, dragOffset))
-                    .transition(.move(edge: .leading))
-                    .gesture(
-                        DragGesture(minimumDistance: 12)
-                            .updating($dragOffset) { value, state, _ in
-                                if value.translation.width < 0 {
-                                    state = value.translation.width
-                                }
-                            }
-                            .onEnded { value in
-                                if value.translation.width < -75 || value.predictedEndTranslation.width < -140 {
-                                    withAnimation(.snappy(duration: 0.26)) {
-                                        isOpen = false
-                                    }
-                                }
-                            }
-                    )
-            }
-        }
-        .animation(.snappy(duration: 0.3), value: isOpen)
-    }
-
-    private var drawerContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Header
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(DeviaToTheme.brandAccent)
-                        .frame(width: 40, height: 40)
-                    Image(systemName: "arrow.triangle.branch")
-                        .font(.system(size: 18, weight: .heavy))
-                        .foregroundStyle(DeviaToTheme.brandInk)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("DeviaTo")
-                        .font(.title3.weight(.bold))
-                    Text(store.dataUpdatedAt.map { "Aggiornata alle \(TimeFormatterUtil.hhmm($0))" } ?? "Torino · Rete GTT")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button {
-                    withAnimation(.snappy(duration: 0.25)) {
-                        isOpen = false
-                    }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.top, 18)
-            .padding(.bottom, 14)
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    // 1. Network status & Deviations filter
-                    VStack(alignment: .leading, spacing: 8) {
-                        sectionHeader("Stato rete GTT")
-                        Button {
-                            withAnimation(.snappy) { isOpen = false }
-                            onShowDeviatedLines()
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: deviatedCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
-                                    .foregroundStyle(deviatedCount > 0 ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusLiveGreen)
-                                    .font(.title3)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(deviatedCount > 0 ? "\(deviatedCount) linee deviate oggi" : "Nessuna deviazione rilevata")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                        .contentTransition(.numericText())
-                                    Text("Tocca per filtrare le linee deviate")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
-                            }
-                            .padding(12)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    // 2. Quick Directions
-                    VStack(alignment: .leading, spacing: 8) {
-                        sectionHeader("Direzioni rapide")
-
-                        Button {
-                            withAnimation(.snappy) { isOpen = false }
-                            store.activeModal = .tripPlanner
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
-                                    .foregroundStyle(DeviaToTheme.brandInk)
-                                Text("Nuovo percorso Da → A")
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(DeviaToTheme.brandInk)
-                                Spacer()
-                            }
-                            .padding(12)
-                            .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-
-                        ForEach(AppStore.quickTurinHubs) { hub in
-                            Button {
-                                withAnimation(.snappy) { isOpen = false }
-                                store.applyPlaceSelection(hub, pickingOrigin: false)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: "mappin.circle.fill")
-                                        .foregroundStyle(DeviaToTheme.brandAccent)
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(hub.name)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        if let sub = hub.subtitle {
-                                            Text(sub)
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                    }
-                                    Spacer()
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 9)
-                                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    // 3. Home Widget Status
-                    VStack(alignment: .leading, spacing: 8) {
-                        sectionHeader("Widget Home")
-                        HStack(spacing: 10) {
-                            Image(systemName: "square.grid.2x2.fill")
-                                .foregroundStyle(DeviaToTheme.brandAccent)
+                    Button {
+                        dismiss()
+                        store.requestDeviatedLinesFilterTrigger += 1
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: deviatedCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                                .foregroundStyle(deviatedCount > 0 ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusLiveGreen)
                                 .font(.title3)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(activeWidgetStop?.name ?? "Configurabile da Home")
+                                Text(deviatedCount > 0 ? "\(deviatedCount) linee deviate oggi" : "Nessuna deviazione rilevata")
                                     .font(.subheadline.weight(.semibold))
-                                Text(activeWidgetStop?.code.map { "Palina \($0) · attiva" } ?? "Tieni premuto il widget → Modifica Widget")
-                                    .font(.caption2)
+                                    .foregroundStyle(.primary)
+                                Text("Mostra subito le linee deviate sulla lista")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
-                        .padding(12)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-
-                    // 4. Map & Routing Preferences
-                    VStack(alignment: .leading, spacing: 10) {
-                        sectionHeader("Mappa e preferenze")
-
-                        Picker("Stile mappa", selection: Binding(
-                            get: { store.mapStyleChoice },
-                            set: { store.mapStyleChoice = $0 }
-                        )) {
-                            Text("Standard").tag(MapStyleChoice.standard)
-                            Text("Ibrida").tag(MapStyleChoice.hybrid)
-                        }
-                        .pickerStyle(.segmented)
-
-                        Toggle(isOn: Binding(
-                            get: { store.preferLessWalking },
-                            set: { store.preferLessWalking = $0 }
-                        )) {
-                            Label("Preferisci meno a piedi", systemImage: "figure.walk")
-                                .font(.subheadline)
-                        }
-                        .tint(DeviaToTheme.brandAccent)
-
-                        Button {
-                            Task { await store.refreshIndex(force: true) }
-                        } label: {
-                            HStack {
-                                Label("Aggiorna dati GTT", systemImage: "arrow.clockwise")
-                                    .font(.subheadline.weight(.medium))
-                                Spacer()
-                                if store.isLoadingIndex {
-                                    ProgressView().scaleEffect(0.8)
-                                }
-                            }
-                            .padding(12)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
-                .padding(18)
+
+                // Favorite Addresses (Casa, Lavoro, custom)
+                Section {
+                    if store.favoritePlaces.isEmpty {
+                        Text("Nessun indirizzo preferito salvato. Aggiungi Casa, Lavoro o qualsiasi indirizzo per raggiungerlo in un tocco.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.favoritePlaces) { place in
+                            Button {
+                                store.startDirections(to: place)
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: place.icon)
+                                        .foregroundStyle(DeviaToTheme.brandAccent)
+                                        .frame(width: 24)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(place.label)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        if let addr = place.address, addr != place.label {
+                                            Text(addr)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(DeviaToTheme.brandAccent)
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    store.removeFavoritePlace(place.id)
+                                } label: {
+                                    Label("Elimina", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        store.openSearchToAddFavorite(presetLabel: "Casa")
+                    } label: {
+                        Label("Imposta indirizzo di Casa", systemImage: "house.fill")
+                            .foregroundStyle(.primary)
+                    }
+
+                    Button {
+                        store.openSearchToAddFavorite(presetLabel: "Lavoro")
+                    } label: {
+                        Label("Imposta indirizzo di Lavoro", systemImage: "briefcase.fill")
+                            .foregroundStyle(.primary)
+                    }
+
+                    Button {
+                        store.openSearchToAddFavorite(presetLabel: "Preferito")
+                    } label: {
+                        Label("Aggiungi altro indirizzo preferito", systemImage: "plus.circle.fill")
+                            .foregroundStyle(DeviaToTheme.brandAccent)
+                    }
+                } header: {
+                    Text("Indirizzi preferiti")
+                }
+
+                // Routing & Search Customization
+                Section {
+                    Toggle(isOn: Binding(
+                        get: { store.includeScheduledTrips },
+                        set: { store.includeScheduledTrips = $0 }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Mostra percorsi programmati")
+                                .font(.subheadline)
+                            Text("Include anche corse da orario programmato oltre a quelle live")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(DeviaToTheme.brandAccent)
+
+                    Toggle(isOn: Binding(
+                        get: { store.showFavoritePlacesInSearch },
+                        set: { store.showFavoritePlacesInSearch = $0 }
+                    )) {
+                        Text("Indirizzi preferiti nella ricerca")
+                            .font(.subheadline)
+                    }
+                    .tint(DeviaToTheme.brandAccent)
+
+                    Toggle(isOn: Binding(
+                        get: { store.showSearchHistory },
+                        set: { store.showSearchHistory = $0 }
+                    )) {
+                        Text("Cronologia posti cercati")
+                            .font(.subheadline)
+                    }
+                    .tint(DeviaToTheme.brandAccent)
+
+                    Toggle(isOn: Binding(
+                        get: { store.preferLessWalking },
+                        set: { store.preferLessWalking = $0 }
+                    )) {
+                        Text("Preferisci meno a piedi")
+                            .font(.subheadline)
+                    }
+                    .tint(DeviaToTheme.brandAccent)
+
+                    if !store.recentPlaces.isEmpty {
+                        Button(role: .destructive) {
+                            store.clearRecentPlaces()
+                        } label: {
+                            Label("Svuota cronologia ricerche (\(store.recentPlaces.count))", systemImage: "trash")
+                        }
+                    }
+                } header: {
+                    Text("Ricerca e percorsi")
+                }
+
+                // Map & Widget
+                Section {
+                    Picker("Stile mappa", selection: Binding(
+                        get: { store.mapStyleChoice },
+                        set: { store.mapStyleChoice = $0 }
+                    )) {
+                        Text("Standard").tag(MapStyleChoice.standard)
+                        Text("Ibrida (Satellite)").tag(MapStyleChoice.hybrid)
+                    }
+
+                    HStack(spacing: 12) {
+                        Image(systemName: "square.grid.2x2.fill")
+                            .foregroundStyle(DeviaToTheme.brandAccent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Widget Home")
+                                .font(.subheadline.weight(.medium))
+                            Text(activeWidgetStop.map { "\($0.name) (Palina \($0.code ?? $0.id))" } ?? "Tieni premuto il widget → Modifica Widget per scegliere la palina")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Button {
+                        Task { await store.refreshIndex(force: true) }
+                    } label: {
+                        HStack {
+                            Label("Aggiorna dati rete GTT", systemImage: "arrow.clockwise")
+                            Spacer()
+                            if store.isLoadingIndex {
+                                ProgressView().scaleEffect(0.8)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Mappa e Widget")
+                }
             }
             .deviatoSoftScrollEdge()
+            .navigationTitle("Menu e Impostazioni")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Fine") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
         }
-        .background(.ultraThickMaterial)
-        .ignoresSafeArea(edges: .bottom)
-        .shadow(color: .black.opacity(0.24), radius: 22, x: 6)
-    }
-
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.bold))
-            .foregroundStyle(.secondary)
-            .textCase(.uppercase)
-            .padding(.leading, 4)
     }
 }
 #endif

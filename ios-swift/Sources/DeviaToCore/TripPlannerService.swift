@@ -23,7 +23,8 @@ public actor TripPlannerService {
         to destination: GeoCoordinate,
         destinationName: String = "Destinazione",
         at date: Date = Date(),
-        preferLessWalking: Bool = false
+        preferLessWalking: Bool = false,
+        includeScheduledTrips: Bool = true
     ) async -> [TripOption] {
         let deviations = await repository.loadDeviationsSummary()
         var options: [TripOption] = []
@@ -56,7 +57,7 @@ public actor TripPlannerService {
 
         guard !options.isEmpty else { return [] }
 
-        let topCandidates = Array(options.prefix(6))
+        let topCandidates = Array(options.prefix(10))
         var enriched: [TripOption] = []
         enriched.reserveCapacity(topCandidates.count)
 
@@ -70,9 +71,17 @@ public actor TripPlannerService {
         var cache: [String: StopArrivalsResponse] = [:]
         var verified: [TripOption] = []
         for opt in enriched {
-            let res = await verifier.verify(option: opt, liveClient: liveClient, now: date, cache: cache)
+            let res = await verifier.verify(
+                option: opt,
+                liveClient: liveClient,
+                now: date,
+                includeScheduledTrips: includeScheduledTrips,
+                cache: cache
+            )
             cache = res.cache
-            verified.append(res.option)
+            if includeScheduledTrips || !res.option.hasNoUpcomingFirstDeparture {
+                verified.append(res.option)
+            }
         }
 
         return verified.sorted { lhs, rhs in
@@ -171,7 +180,7 @@ public actor TripPlannerService {
                 return d <= maxR ? (item, d) : nil
             }
             .sorted { $0.1 < $1.1 }
-            .prefix(12)
+            .prefix(20)
 
         let nearDest = stopIdx.stops
             .compactMap { item -> (SearchableStop, Double)? in
@@ -181,7 +190,7 @@ public actor TripPlannerService {
                 return d <= maxR ? (item, d) : nil
             }
             .sorted { $0.1 < $1.1 }
-            .prefix(12)
+            .prefix(20)
 
         // Direct connections sharing (routeId, directionId).
         var options: [TripOption] = []
@@ -274,16 +283,20 @@ public actor TripPlannerService {
             }
         }
 
-        // If fewer than 3 direct options, also check 1-transfer routes via common intermediate hubs.
-        if options.count < 3 {
-            let originRoutes = Set(nearOrigin.flatMap { $0.0.passages.map(\.routeId) }).prefix(6)
-            let destRoutes = Set(nearDest.flatMap { $0.0.passages.map(\.routeId) }).prefix(6)
+        // Also check 1-transfer routes (prioritizing Metro M1 + major lines) so scheduled & multi-leg options always appear.
+        if options.count < 8 {
+            let originRoutes = Array(Set(nearOrigin.flatMap { $0.0.passages.map(\.routeId) }))
+                .sorted { (linesById[$0]?.isMetro == true ? 0 : 1) < (linesById[$1]?.isMetro == true ? 0 : 1) }
+                .prefix(10)
+            let destRoutes = Array(Set(nearDest.flatMap { $0.0.passages.map(\.routeId) }))
+                .sorted { (linesById[$0]?.isMetro == true ? 0 : 1) < (linesById[$1]?.isMetro == true ? 0 : 1) }
+                .prefix(10)
             var transferAdded = 0
 
-            for oRouteId in originRoutes where transferAdded < 4 {
+            for oRouteId in originRoutes where transferAdded < 8 {
                 guard let oLine = linesById[oRouteId],
                       let oShapes = try? await repository.loadShapes(routeId: oRouteId) else { continue }
-                for dRouteId in destRoutes where dRouteId != oRouteId && transferAdded < 4 {
+                for dRouteId in destRoutes where dRouteId != oRouteId && transferAdded < 8 {
                     guard let dLine = linesById[dRouteId],
                           let dShapes = try? await repository.loadShapes(routeId: dRouteId) else { continue }
                     let sig = "\(oLine.normalizedKey)→\(dLine.normalizedKey)"

@@ -145,7 +145,7 @@ final class TransferConnectionVerifierTests: XCTestCase {
         XCTAssertFalse(metroLeg.isRealtime)
     }
 
-    func testNoUpcomingFirstDepartureAddsPenalty() async {
+    func testNoUpcomingFirstDepartureRespectsIncludeScheduledTripsFlag() async {
         let now = at(16, 00)
         let stop = TransitStop(id: "S67", code: "3001", name: "Don Bosco", coordinate: .turinCenter)
         let opt = TripOption(
@@ -160,9 +160,16 @@ final class TransferConnectionVerifierTests: XCTestCase {
             departureTime: now
         )
         let mock = MockLiveClient(responses: ["3001": StopArrivalsResponse(stopCode: "3001", lines: [])])
-        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
-        XCTAssertTrue(verified.hasNoUpcomingFirstDeparture)
-        XCTAssertGreaterThanOrEqual(verified.scoreMinutes, 50)
+
+        // With includeScheduledTrips = true (default): kept visible with light +8 min tie-breaker.
+        let (verifiedScheduled, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now, includeScheduledTrips: true)
+        XCTAssertTrue(verifiedScheduled.hasNoUpcomingFirstDeparture)
+        XCTAssertEqual(verifiedScheduled.scoreMinutes, 18, accuracy: 0.1)
+
+        // With includeScheduledTrips = false: full +40 min penalty applied.
+        let (verifiedStrict, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now, includeScheduledTrips: false)
+        XCTAssertTrue(verifiedStrict.hasNoUpcomingFirstDeparture)
+        XCTAssertGreaterThanOrEqual(verifiedStrict.scoreMinutes, 50)
     }
 
     func testRouteNormalizationAndLiveJSONParsing() {

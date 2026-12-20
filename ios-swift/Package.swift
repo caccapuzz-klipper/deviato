@@ -31,6 +31,9 @@ let package = Package(
             name: "DeviaToApp",
             dependencies: ["DeviaToCore"],
             path: "Sources/DeviaToApp",
+            resources: [
+                .process("Resources"),
+            ],
             linkerSettings: [
                 .linkedLibrary("z"),
                 .linkedFramework("SwiftUI", .when(platforms: [.iOS])),

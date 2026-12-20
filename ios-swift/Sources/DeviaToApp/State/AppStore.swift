@@ -120,15 +120,17 @@ final class LocationDelegate: NSObject, CLLocationManagerDelegate, @unchecked Se
 enum SelectedSheetRoute: Identifiable, Equatable {
     case line(TransitLine)
     case stop(TransitStop)
-    case unifiedSearch(pickingOrigin: Bool)
+    case unifiedSearch(pickingOrigin: Bool, savingFavoritePreset: String? = nil)
     case tripPlanner
+    case settings
 
     var id: String {
         switch self {
         case .line(let l): return "line-\(l.routeId)"
         case .stop(let s): return "stop-\(s.id)"
-        case .unifiedSearch(let p): return "search-\(p)"
+        case .unifiedSearch(let p, let f): return "search-\(p)-\(f ?? "")"
         case .tripPlanner: return "planner"
+        case .settings: return "settings"
         }
     }
 }
@@ -167,13 +169,28 @@ final class AppStore {
     // Saved user data
     var savedLineIds: [String] = []
     var favoriteStops: [SavedFavoriteStop] = []
+    var favoritePlaces: [SavedPlace] = []
+    var recentPlaces: [SavedPlace] = []
     var widgetStopId: String?
     var savedJourneys: [SavedJourney] = []
+
+    // User-customizable Settings (with Marco's requested defaults)
+    var showFavoritePlacesInSearch: Bool = true {
+        didSet { UserDefaults.standard.set(showFavoritePlacesInSearch, forKey: showFavPlacesKey) }
+    }
+    var showSearchHistory: Bool = true {
+        didSet { UserDefaults.standard.set(showSearchHistory, forKey: showHistoryKey) }
+    }
+    var includeScheduledTrips: Bool = true {
+        didSet { UserDefaults.standard.set(includeScheduledTrips, forKey: includeScheduledKey) }
+    }
 
     // Location & Map
     var userCoordinate: GeoCoordinate = .turinCenter
     var hasLiveLocation = false
-    var mapStyleChoice: MapStyleChoice = .standard
+    var mapStyleChoice: MapStyleChoice = .standard {
+        didSet { UserDefaults.standard.set(mapStyleChoice.rawValue, forKey: mapStyleKey) }
+    }
     var selectedLineStatus: LineStatus?
     var selectedLineDirectionFilter: Int? = nil
     var showLiveVehicles = false
@@ -183,7 +200,9 @@ final class AppStore {
     // Trip planning
     var originPlace: PlaceSelection?
     var destinationPlace: PlaceSelection?
-    var preferLessWalking = false
+    var preferLessWalking = false {
+        didSet { UserDefaults.standard.set(preferLessWalking, forKey: preferLessWalkingKey) }
+    }
     var isPlanningTrips = false
     var plannedOptions: [TripOption] = []
     var selectedTripOption: TripOption?
@@ -195,17 +214,28 @@ final class AppStore {
     // Active modal sheet on top of HomeMapView
     var activeModal: SelectedSheetRoute?
 
+    // Pending home filter action (e.g. from Settings -> "Linee deviate di oggi")
+    var requestDeviatedLinesFilterTrigger = 0
+
     // Camera trigger
     var cameraFocusRequest: (coordinates: [GeoCoordinate], id: UUID)?
 
     private let locationManager = CLLocationManager()
     private let locationDelegate = LocationDelegate()
     private var vehiclePollingTask: Task<Void, Never>?
+    private var activePlanningRequestId = UUID()
 
     private let savedLinesKey = "deviato_saved_lines_v2"
     private let favoriteStopsKey = "deviato_favorite_stops_v2"
+    private let favoritePlacesKey = "deviato_favorite_places_v2"
+    private let recentPlacesKey = "deviato_recent_places_v2"
     private let savedJourneysKey = "deviato_saved_journeys_v2"
     private let widgetStopIdKey = "deviato_widget_stop_id_v2"
+    private let showFavPlacesKey = "deviato_setting_show_fav_places"
+    private let showHistoryKey = "deviato_setting_show_history"
+    private let includeScheduledKey = "deviato_setting_include_scheduled"
+    private let mapStyleKey = "deviato_setting_map_style"
+    private let preferLessWalkingKey = "deviato_setting_less_walking"
 
     private init() {
         self.planner = TripPlannerService(repository: repository, liveClient: liveClient)
@@ -328,30 +358,6 @@ final class AppStore {
 
     // MARK: - Search & Trip Planning
 
-    static let quickTurinHubs: [PlaceSelection] = [
-        PlaceSelection(
-            id: "hub-poli",
-            name: "Politecnico di Torino",
-            subtitle: "Corso Duca degli Abruzzi 24",
-            coordinate: GeoCoordinate(latitude: 45.0623, longitude: 7.6624),
-            stop: nil
-        ),
-        PlaceSelection(
-            id: "hub-pn",
-            name: "Porta Nuova",
-            subtitle: "Stazione FS · Metro M1",
-            coordinate: GeoCoordinate(latitude: 45.0620, longitude: 7.6780),
-            stop: nil
-        ),
-        PlaceSelection(
-            id: "hub-ps",
-            name: "Porta Susa",
-            subtitle: "Stazione FS · Metro M1",
-            coordinate: GeoCoordinate(latitude: 45.0715, longitude: 7.6660),
-            stop: nil
-        ),
-    ]
-
     func swapOriginAndDestination() {
         let currentOrigin = originPlace ?? PlaceSelection(
             id: "current-location",
@@ -377,15 +383,33 @@ final class AppStore {
         applyPlaceSelection(place, pickingOrigin: false)
     }
 
+    func startDirections(to savedPlace: SavedPlace) {
+        let place = PlaceSelection(
+            id: savedPlace.id,
+            name: savedPlace.label,
+            subtitle: savedPlace.address,
+            coordinate: savedPlace.coordinate,
+            stop: savedPlace.stopId.map {
+                TransitStop(id: $0, code: savedPlace.stopCode, name: savedPlace.label, coordinate: savedPlace.coordinate)
+            }
+        )
+        applyPlaceSelection(place, pickingOrigin: false)
+    }
+
     func openDestinationSearch() {
-        activeModal = .unifiedSearch(pickingOrigin: false)
+        activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: nil)
     }
 
     func openOriginSearch() {
-        activeModal = .unifiedSearch(pickingOrigin: true)
+        activeModal = .unifiedSearch(pickingOrigin: true, savingFavoritePreset: nil)
+    }
+
+    func openSearchToAddFavorite(presetLabel: String? = nil) {
+        activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: presetLabel ?? "Preferito")
     }
 
     func applyPlaceSelection(_ place: PlaceSelection, pickingOrigin: Bool) {
+        recordRecentPlace(place)
         if pickingOrigin {
             originPlace = place
             activeModal = .tripPlanner
@@ -395,6 +419,61 @@ final class AppStore {
             activeModal = .tripPlanner
             Task { await computeTrips() }
         }
+    }
+
+    // MARK: - Favorite Addresses & Single-Place Search History
+
+    func saveFavoritePlace(_ place: PlaceSelection, label: String, icon: String) {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalLabel = trimmedLabel.isEmpty ? place.name : trimmedLabel
+        let item = SavedPlace(
+            id: "\(finalLabel.lowercased())-\(Int(place.coordinate.latitude * 10000))-\(Int(place.coordinate.longitude * 10000))",
+            label: finalLabel,
+            address: place.subtitle ?? place.name,
+            coordinate: place.coordinate,
+            icon: icon,
+            stopCode: place.stop?.code,
+            stopId: place.stop?.id
+        )
+        // Replace existing entry with same label (e.g. updating "Casa" or "Lavoro").
+        favoritePlaces.removeAll { $0.label.caseInsensitiveCompare(finalLabel) == .orderedSame }
+        favoritePlaces.insert(item, at: 0)
+        persistFavoritePlaces()
+    }
+
+    func removeFavoritePlace(_ id: String) {
+        favoritePlaces.removeAll { $0.id == id }
+        persistFavoritePlaces()
+    }
+
+    func recordRecentPlace(_ place: PlaceSelection) {
+        guard place.id != "current-location" else { return }
+        let entry = SavedPlace(
+            id: "hist-\(place.name.lowercased())-\(Int(place.coordinate.latitude * 10000))",
+            label: place.name,
+            address: place.subtitle,
+            coordinate: place.coordinate,
+            icon: place.stop != nil ? "bus.fill" : "clock.arrow.circlepath",
+            stopCode: place.stop?.code,
+            stopId: place.stop?.id,
+            savedAt: Date()
+        )
+        recentPlaces.removeAll { $0.label.caseInsensitiveCompare(place.name) == .orderedSame }
+        recentPlaces.insert(entry, at: 0)
+        if recentPlaces.count > 15 {
+            recentPlaces = Array(recentPlaces.prefix(15))
+        }
+        persistRecentPlaces()
+    }
+
+    func removeRecentPlace(_ id: String) {
+        recentPlaces.removeAll { $0.id == id }
+        persistRecentPlaces()
+    }
+
+    func clearRecentPlaces() {
+        recentPlaces.removeAll()
+        persistRecentPlaces()
     }
 
     func openSavedJourney(_ journey: SavedJourney) {
@@ -421,6 +500,8 @@ final class AppStore {
         let originCoord = originPlace?.coordinate ?? userCoordinate
         let originName = originPlace?.name ?? (hasLiveLocation ? "La tua posizione" : "Torino Centro")
 
+        let requestId = UUID()
+        activePlanningRequestId = requestId
         isPlanningTrips = true
         let results = await planner.planTrips(
             from: originCoord,
@@ -428,8 +509,11 @@ final class AppStore {
             to: dest.coordinate,
             destinationName: dest.name,
             at: Date(),
-            preferLessWalking: preferLessWalking
+            preferLessWalking: preferLessWalking,
+            includeScheduledTrips: includeScheduledTrips
         )
+        // Discard stale results if a newer trip request was launched while awaiting.
+        guard activePlanningRequestId == requestId else { return }
         plannedOptions = results
         selectedTripOption = results.first
         isPlanningTrips = false
@@ -651,13 +735,37 @@ final class AppStore {
     }
 
     private func loadPersistedState() {
-        savedLineIds = UserDefaults.standard.stringArray(forKey: savedLinesKey) ?? []
-        widgetStopId = UserDefaults.standard.string(forKey: widgetStopIdKey)
-        if let data = UserDefaults.standard.data(forKey: favoriteStopsKey),
+        let d = UserDefaults.standard
+        savedLineIds = d.stringArray(forKey: savedLinesKey) ?? []
+        widgetStopId = d.string(forKey: widgetStopIdKey)
+        if d.object(forKey: showFavPlacesKey) != nil {
+            showFavoritePlacesInSearch = d.bool(forKey: showFavPlacesKey)
+        }
+        if d.object(forKey: showHistoryKey) != nil {
+            showSearchHistory = d.bool(forKey: showHistoryKey)
+        }
+        if d.object(forKey: includeScheduledKey) != nil {
+            includeScheduledTrips = d.bool(forKey: includeScheduledKey)
+        }
+        if d.object(forKey: preferLessWalkingKey) != nil {
+            preferLessWalking = d.bool(forKey: preferLessWalkingKey)
+        }
+        if let rawStyle = d.string(forKey: mapStyleKey), let parsed = MapStyleChoice(rawValue: rawStyle) {
+            mapStyleChoice = parsed
+        }
+        if let data = d.data(forKey: favoriteStopsKey),
            let decoded = try? JSONDecoder().decode([SavedFavoriteStop].self, from: data) {
             favoriteStops = decoded
         }
-        if let data = UserDefaults.standard.data(forKey: savedJourneysKey),
+        if let data = d.data(forKey: favoritePlacesKey),
+           let decoded = try? JSONDecoder().decode([SavedPlace].self, from: data) {
+            favoritePlaces = decoded
+        }
+        if let data = d.data(forKey: recentPlacesKey),
+           let decoded = try? JSONDecoder().decode([SavedPlace].self, from: data) {
+            recentPlaces = decoded
+        }
+        if let data = d.data(forKey: savedJourneysKey),
            let decoded = try? JSONDecoder().decode([SavedJourney].self, from: data) {
             savedJourneys = decoded
         }
@@ -666,6 +774,18 @@ final class AppStore {
     private func persistFavoriteStops() {
         if let data = try? JSONEncoder().encode(favoriteStops) {
             UserDefaults.standard.set(data, forKey: favoriteStopsKey)
+        }
+    }
+
+    private func persistFavoritePlaces() {
+        if let data = try? JSONEncoder().encode(favoritePlaces) {
+            UserDefaults.standard.set(data, forKey: favoritePlacesKey)
+        }
+    }
+
+    private func persistRecentPlaces() {
+        if let data = try? JSONEncoder().encode(recentPlaces) {
+            UserDefaults.standard.set(data, forKey: recentPlacesKey)
         }
     }
 }

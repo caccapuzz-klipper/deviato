@@ -129,6 +129,31 @@ extension View {
     }
 }
 
+/// In-app DeviaTo dachshund GTT logo loaded from bundled resources.
+struct DeviaToLogoView: View {
+    var size: CGFloat = 30
+
+    var body: some View {
+        Group {
+            if let url = Bundle.module.url(forResource: "DeviaToLogo", withExtension: "png"),
+               let uiImage = UIImage(contentsOfFile: url.path) {
+                Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                ZStack {
+                    Color(red: 1.0 / 255.0, green: 45.0 / 255.0, blue: 94.0 / 255.0)
+                    Image(systemName: "arrow.triangle.branch")
+                        .font(.system(size: size * 0.48, weight: .heavy))
+                        .foregroundStyle(DeviaToTheme.brandAccent)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.24, style: .continuous))
+    }
+}
+
 /// Pulsing radar dot using `PhaseAnimator` (respects Reduce Motion).
 struct LivePulseDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

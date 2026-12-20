@@ -351,14 +351,16 @@ public struct RaptorRouter: Sendable {
         guard !originAccess.isEmpty, !destEgress.isEmpty else { return [] }
 
         let inf = Int.max / 4
-        var bestArrival = Array(repeating: inf, count: stopCount)
+        var earliestArrival = Array(repeating: inf, count: stopCount)
+        var roundArrival = Array(repeating: Array(repeating: inf, count: stopCount), count: maxRounds + 1)
         var labels: [[Label?]] = Array(repeating: Array(repeating: nil, count: stopCount), count: maxRounds + 1)
         var markedStops = Set<Int>()
 
         for access in originAccess {
             let arr = startMinute + access.walkMinutes
-            if arr < bestArrival[access.stopIdx] {
-                bestArrival[access.stopIdx] = arr
+            if arr < roundArrival[0][access.stopIdx] {
+                roundArrival[0][access.stopIdx] = arr
+                earliestArrival[access.stopIdx] = min(earliestArrival[access.stopIdx], arr)
                 labels[0][access.stopIdx] = Label(
                     arrivalMinute: arr,
                     prevStopIdx: nil,
@@ -406,13 +408,20 @@ public struct RaptorRouter: Sendable {
                     let stopId = timetable.stops[sIdx].id
                     let stopBlocked = deviations?.isStopBlocked(routeId: pattern.routeId, stopId: stopId) ?? false
 
-                    // Drop off from active trip if earlier than bestArrival.
+                    // Drop off from active trip if it improves this round AND beats global earliest
+                    // (or ties within 4 min for Pareto-diverse destination alternatives).
                     if let tIdx = activeTripIdx, !stopBlocked, pos > activeBoardPos {
                         let trip = pattern.trips[tIdx]
                         if pos < trip.arrivalMinutes.count {
                             let arrMin = trip.arrivalMinutes[pos]
-                            if arrMin < bestArrival[sIdx] {
-                                bestArrival[sIdx] = arrMin
+                            let isDest = destEgress[sIdx] != nil
+                            let improvesRound = arrMin < roundArrival[k][sIdx]
+                            let improvesGlobal = arrMin < earliestArrival[sIdx] || (isDest && arrMin <= earliestArrival[sIdx] + 6)
+                            if improvesRound && improvesGlobal {
+                                roundArrival[k][sIdx] = arrMin
+                                if arrMin < earliestArrival[sIdx] {
+                                    earliestArrival[sIdx] = arrMin
+                                }
                                 labels[k][sIdx] = Label(
                                     arrivalMinute: arrMin,
                                     prevStopIdx: pattern.stopIndices[activeBoardPos],
@@ -476,8 +485,9 @@ public struct RaptorRouter: Sendable {
                     for fp in timetable.footpaths[sIdx] {
                         let fpMin = max(1, Int(ceil(Double(fp.walkSeconds) / 60.0)))
                         let arr = baseLabel.arrivalMinute + fpMin
-                        if arr < bestArrival[fp.toStopIndex] && fp.distanceMeters <= GTTConfig.transferWalkRadiusMeters {
-                            bestArrival[fp.toStopIndex] = arr
+                        if arr < roundArrival[k][fp.toStopIndex] && arr < earliestArrival[fp.toStopIndex] && fp.distanceMeters <= GTTConfig.transferWalkRadiusMeters {
+                            roundArrival[k][fp.toStopIndex] = arr
+                            earliestArrival[fp.toStopIndex] = arr
                             labels[k][fp.toStopIndex] = Label(
                                 arrivalMinute: arr,
                                 prevStopIdx: sIdx,

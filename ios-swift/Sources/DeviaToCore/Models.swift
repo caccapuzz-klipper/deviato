@@ -773,6 +773,40 @@ public struct SavedFavoriteStop: Sendable, Codable, Identifiable, Equatable {
     }
 }
 
+public struct SavedPlace: Sendable, Codable, Identifiable, Equatable, Hashable {
+    public let id: String
+    /// Custom label such as "Casa", "Lavoro", or place name.
+    public let label: String
+    /// Full address or stop subtitle.
+    public let address: String?
+    public let coordinate: GeoCoordinate
+    /// SF Symbol name (e.g. "house.fill", "briefcase.fill", "mappin.circle.fill").
+    public let icon: String
+    public let stopCode: String?
+    public let stopId: String?
+    public let savedAt: Date
+
+    public init(
+        id: String = UUID().uuidString,
+        label: String,
+        address: String? = nil,
+        coordinate: GeoCoordinate,
+        icon: String = "mappin.circle.fill",
+        stopCode: String? = nil,
+        stopId: String? = nil,
+        savedAt: Date = Date()
+    ) {
+        self.id = id
+        self.label = label
+        self.address = address
+        self.coordinate = coordinate
+        self.icon = icon
+        self.stopCode = stopCode
+        self.stopId = stopId
+        self.savedAt = savedAt
+    }
+}
+
 public struct SavedJourney: Sendable, Codable, Identifiable, Equatable {
     public let id: String
     public let title: String

@@ -1,6 +1,7 @@
 version: 1
 bundleID: it.caccapuzz.deviato
 product: DeviaToApp
+iconPath: Resources/AppIcon.png
 infoPath: Info.plist
 entitlementsPath: DeviaTo.entitlements
 extensions:
