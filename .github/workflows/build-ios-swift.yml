@@ -1,0 +1,72 @@
+name: Build iOS Swift (DeviaTo Native)
+
+on:
+  push:
+    branches: [ui-apple, main]
+    paths:
+      - "ios-swift/**"
+      - ".github/workflows/build-ios-swift.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ios-swift:
+    name: Test Core & Build Unsigned IPA
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: ios-swift
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Swift & Xcode versions
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Run DeviaToCore unit tests
+        run: swift test
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build iOS Release (.app)
+        run: |
+          xcodebuild \
+            -project DeviaTo.xcodeproj \
+            -scheme DeviaTo \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            ARCHS="arm64" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/DeviaTo.app"
+          test -d "$APP_PATH"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          cd build/ipa
+          zip -r -q ../DeviaTo-Swift-unsigned.ipa Payload
+          ls -lh ../DeviaTo-Swift-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeviaTo-Swift-unsigned-ipa
+          path: ios-swift/build/DeviaTo-Swift-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
