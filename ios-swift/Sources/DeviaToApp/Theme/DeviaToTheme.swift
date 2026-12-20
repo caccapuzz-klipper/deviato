@@ -17,9 +17,9 @@ enum DeviaToTheme {
 
     static let brandInk = Color(red: 1.0 / 255.0, green: 1.0 / 255.0, blue: 1.0 / 255.0) // #010101
     static let statusLiveGreen = Color(red: 52.0 / 255.0, green: 199.0 / 255.0, blue: 89.0 / 255.0) // #34C759
-    static let statusTightAmber = Color(red: 1.0, green: 149.0 / 255.0, blue: 0.0, alpha: 1.0) // #FF9500
-    static let statusAlertRed = Color(red: 1.0, green: 59.0 / 255.0, blue: 48.0 / 255.0, alpha: 1.0) // #FF3B30
-    static let routeOutboundBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0, alpha: 1.0) // #0A84FF
+    static let statusTightAmber = Color(red: 1.0, green: 149.0 / 255.0, blue: 0.0) // #FF9500
+    static let statusAlertRed = Color(red: 1.0, green: 59.0 / 255.0, blue: 48.0 / 255.0) // #FF3B30
+    static let routeOutboundBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0) // #0A84FF
     static let routeInboundGreen = Color(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0) // #30D158
     static let metroRed = Color(red: 211.0 / 255.0, green: 47.0 / 255.0, blue: 47.0 / 255.0)
 

@@ -71,80 +71,22 @@ struct HomeMapView: View {
             // Active trip or guidance polylines (real GTFS road shapes + MKDirections walk paths).
             if let trip = store.guidance?.option ?? store.selectedTripOption {
                 ForEach(trip.legs) { leg in
-                    if leg.type == .walk {
-                        let walkCoords = store.walkingPolylinesByLegId[leg.id] ?? leg.points.map(\.clCoordinate)
-                        if walkCoords.count >= 2 {
-                            MapPolyline(coordinates: walkCoords)
-                                .stroke(
-                                    Color.secondary.opacity(0.85),
-                                    style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [6, 7])
-                                )
-                        }
-                    } else if leg.points.count >= 2 {
-                        let palette = DeviaToTheme.lineColors(
-                            hex: leg.line?.colorHex,
-                            isMetro: leg.line?.isMetro ?? false,
-                            isTram: leg.line?.isTram ?? false
-                        )
-                        let strokeColor = leg.hasDeviation ? DeviaToTheme.statusAlertRed : palette.background
-                        MapPolyline(coordinates: leg.points.map(\.clCoordinate))
-                            .stroke(strokeColor, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
-                    }
+                    tripLegPolyline(leg)
                 }
 
                 // Boarding & transfer stop markers (ordered under callout badges).
                 ForEach(Array(trip.legs.enumerated()), id: \.element.id) { idx, leg in
-                    if leg.type == .transit, let from = leg.fromStop {
-                        Annotation(from.name, coordinate: from.coordinate.clCoordinate, anchor: .center) {
-                            Circle()
-                                .fill(Color(.systemBackground))
-                                .frame(width: 12, height: 12)
-                                .overlay(Circle().stroke(Color.primary, lineWidth: 2.5))
-                        }
-                        .annotationTitles(.hidden)
-
-                        Annotation("", coordinate: from.coordinate.clCoordinate, anchor: .bottom) {
-                            LineBadgeView(
-                                text: leg.line?.shortName ?? "",
-                                colorHex: leg.line?.colorHex,
-                                isMetro: leg.line?.isMetro ?? false,
-                                isTram: leg.line?.isTram ?? false,
-                                hasDeviation: leg.hasDeviation,
-                                compact: true
-                            )
-                            .offset(y: -14)
-                            .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
-                        }
-                        .annotationTitles(.hidden)
-                    }
-                    if idx == trip.legs.count - 1, let dest = leg.points.last {
-                        Annotation("Destinazione", coordinate: dest.clCoordinate, anchor: .bottom) {
-                            Image(systemName: "mappin.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(DeviaToTheme.statusAlertRed, .white)
-                                .shadow(radius: 3)
-                        }
-                        .annotationTitles(.hidden)
-                    }
+                    tripLegAnnotations(idx: idx, leg: leg, totalLegs: trip.legs.count)
                 }
             } else if let lineStatus = store.selectedLineStatus {
                 // Selected line full route shapes.
                 ForEach(filteredShapes(lineStatus)) { shape in
-                    if shape.points.count >= 2 {
-                        let color = shape.directionId == 0
-                            ? DeviaToTheme.routeOutboundBlue
-                            : DeviaToTheme.routeInboundGreen
-                        MapPolyline(coordinates: shape.points.map(\.clCoordinate))
-                            .stroke(color, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
-                    }
+                    lineShapePolyline(shape)
                 }
 
                 // Deviation overlays in red.
                 ForEach(lineStatus.reports) { report in
-                    if let geom = report.deviatedGeometry, geom.count >= 2 {
-                        MapPolyline(coordinates: geom.map(\.clCoordinate))
-                            .stroke(DeviaToTheme.statusAlertRed, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
-                    }
+                    deviationReportPolyline(report)
                 }
 
                 // Stop markers for active direction.
@@ -193,6 +135,84 @@ struct HomeMapView: View {
         .mapStyle(.standard(elevation: .flat, emphasis: .muted, pointsOfInterest: .excludingAll))
         .mapControls {
             MapCompass()
+        }
+    }
+
+    @MapContentBuilder
+    private func tripLegPolyline(_ leg: TripLeg) -> some MapContent {
+        if leg.type == .walk {
+            let walkCoords = store.walkingPolylinesByLegId[leg.id] ?? leg.points.map(\.clCoordinate)
+            if walkCoords.count >= 2 {
+                MapPolyline(coordinates: walkCoords)
+                    .stroke(
+                        Color.secondary.opacity(0.85),
+                        style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [6, 7])
+                    )
+            }
+        } else if leg.points.count >= 2 {
+            let palette = DeviaToTheme.lineColors(
+                hex: leg.line?.colorHex,
+                isMetro: leg.line?.isMetro ?? false,
+                isTram: leg.line?.isTram ?? false
+            )
+            let strokeColor = leg.hasDeviation ? DeviaToTheme.statusAlertRed : palette.background
+            MapPolyline(coordinates: leg.points.map(\.clCoordinate))
+                .stroke(strokeColor, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
+        }
+    }
+
+    @MapContentBuilder
+    private func tripLegAnnotations(idx: Int, leg: TripLeg, totalLegs: Int) -> some MapContent {
+        if leg.type == .transit, let from = leg.fromStop {
+            Annotation(from.name, coordinate: from.coordinate.clCoordinate, anchor: .center) {
+                Circle()
+                    .fill(Color(.systemBackground))
+                    .frame(width: 12, height: 12)
+                    .overlay(Circle().stroke(Color.primary, lineWidth: 2.5))
+            }
+            .annotationTitles(.hidden)
+
+            Annotation("", coordinate: from.coordinate.clCoordinate, anchor: .bottom) {
+                LineBadgeView(
+                    text: leg.line?.shortName ?? "",
+                    colorHex: leg.line?.colorHex,
+                    isMetro: leg.line?.isMetro ?? false,
+                    isTram: leg.line?.isTram ?? false,
+                    hasDeviation: leg.hasDeviation,
+                    compact: true
+                )
+                .offset(y: -14)
+                .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
+            }
+            .annotationTitles(.hidden)
+        }
+        if idx == totalLegs - 1, let dest = leg.points.last {
+            Annotation("Destinazione", coordinate: dest.clCoordinate, anchor: .bottom) {
+                Image(systemName: "mappin.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(DeviaToTheme.statusAlertRed, .white)
+                    .shadow(radius: 3)
+            }
+            .annotationTitles(.hidden)
+        }
+    }
+
+    @MapContentBuilder
+    private func lineShapePolyline(_ shape: RouteShape) -> some MapContent {
+        if shape.points.count >= 2 {
+            let color = shape.directionId == 0
+                ? DeviaToTheme.routeOutboundBlue
+                : DeviaToTheme.routeInboundGreen
+            MapPolyline(coordinates: shape.points.map(\.clCoordinate))
+                .stroke(color, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+        }
+    }
+
+    @MapContentBuilder
+    private func deviationReportPolyline(_ report: LineDeviationReport) -> some MapContent {
+        if let geom = report.deviatedGeometry, geom.count >= 2 {
+            MapPolyline(coordinates: geom.map(\.clCoordinate))
+                .stroke(DeviaToTheme.statusAlertRed, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
         }
     }
 

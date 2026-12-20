@@ -2,7 +2,7 @@
 import CoreLocation
 import DeviaToCore
 import Foundation
-import MapKit
+@preconcurrency import MapKit
 import Observation
 import SwiftUI
 import UserNotifications

@@ -1,6 +1,6 @@
 #if os(iOS)
 import DeviaToCore
-import MapKit
+@preconcurrency import MapKit
 import SwiftUI
 
 // MARK: - Unified Search (MKLocalSearch + GTT Stops)
