@@ -1,5 +1,7 @@
 .build/
 .swiftpm/
+.bsp/
 build/
+xtool/
 *.xcodeproj/
 *.xcworkspace/

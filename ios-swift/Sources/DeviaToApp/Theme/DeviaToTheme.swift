@@ -3,11 +3,7 @@ import DeviaToCore
 import SwiftUI
 import UIKit
 
-/// DeviaTo native Apple HIG theme:
-/// - Brand Yellow/Amber for primary CTAs and identity.
-/// - Green exclusively for positive/live/regular states.
-/// - Amber exclusively for tight transfers/delays.
-/// - Red exclusively for deviations, skipped stops, and errors.
+/// DeviaTo native Apple HIG + iOS 26/27 Liquid Glass theme.
 enum DeviaToTheme {
     static let brandAccent = Color(UIColor { traits in
         traits.userInterfaceStyle == .dark
@@ -54,6 +50,113 @@ enum DeviaToTheme {
         }
         return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
     }
+
+    static func brandYellowFallback(_ fg: Color) -> Color {
+        fg == .white ? Color(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0) : Color(red: 1.0, green: 59.0 / 255.0, blue: 48.0 / 255.0)
+    }
+}
+
+// MARK: - iOS 26+ Liquid Glass Modifiers with iOS 17–25 Material Fallback
+
+extension View {
+    @ViewBuilder
+    func deviatoGlassCapsule(interactive: Bool = false, tint: Color? = nil) -> some View {
+        if #available(iOS 26, *) {
+            if let tint {
+                if interactive {
+                    self.glassEffect(.regular.tint(tint).interactive(), in: .capsule)
+                } else {
+                    self.glassEffect(.regular.tint(tint), in: .capsule)
+                }
+            } else if interactive {
+                self.glassEffect(.regular.interactive(), in: .capsule)
+            } else {
+                self.glassEffect(.regular, in: .capsule)
+            }
+        } else {
+            self
+                .background(.regularMaterial, in: Capsule())
+                .shadow(color: .black.opacity(0.14), radius: 8, y: 3)
+        }
+    }
+
+    @ViewBuilder
+    func deviatoGlassCircle(interactive: Bool = true) -> some View {
+        if #available(iOS 26, *) {
+            if interactive {
+                self.glassEffect(.regular.interactive(), in: .circle)
+            } else {
+                self.glassEffect(.regular, in: .circle)
+            }
+        } else {
+            self
+                .background(.regularMaterial, in: Circle())
+                .shadow(color: .black.opacity(0.14), radius: 6, y: 2)
+        }
+    }
+
+    @ViewBuilder
+    func deviatoGlassCard(cornerRadius: CGFloat = 22, interactive: Bool = false) -> some View {
+        if #available(iOS 26, *) {
+            if interactive {
+                self.glassEffect(.regular.interactive(), in: .rect(cornerRadius: cornerRadius))
+            } else {
+                self.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+            }
+        } else {
+            self
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
+        }
+    }
+
+    @ViewBuilder
+    func deviatoSoftScrollEdge() -> some View {
+        if #available(iOS 26, *) {
+            self.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func deviatoRotateEffect<V: Equatable>(value: V) -> some View {
+        if #available(iOS 18, *) {
+            self.symbolEffect(.rotate, value: value)
+        } else {
+            self.symbolEffect(.bounce, value: value)
+        }
+    }
+}
+
+/// Pulsing radar dot using `PhaseAnimator` (respects Reduce Motion).
+struct LivePulseDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var color: Color = DeviaToTheme.statusLiveGreen
+    var size: CGFloat = 8
+
+    private enum Phase: CaseIterable {
+        case rest, pulse
+    }
+
+    var body: some View {
+        ZStack {
+            if !reduceMotion {
+                PhaseAnimator(Phase.allCases) { phase in
+                    Circle()
+                        .fill(color.opacity(phase == .pulse ? 0.0 : 0.45))
+                        .frame(width: size * 2.2, height: size * 2.2)
+                        .scaleEffect(phase == .pulse ? 1.45 : 0.65)
+                } animation: { phase in
+                    phase == .pulse ? .easeOut(duration: 1.2) : .easeIn(duration: 0.25)
+                }
+            }
+            Circle()
+                .fill(color)
+                .frame(width: size, height: size)
+        }
+        .frame(width: size * 2, height: size * 2)
+    }
 }
 
 /// High-contrast pill badge for GTT Bus / Tram / Metro lines.
@@ -96,21 +199,18 @@ struct LineBadgeView: View {
     }
 }
 
-private extension DeviaToTheme {
-    static func brandYellowFallback(_ fg: Color) -> Color {
-        fg == .white ? Color(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0) : Color(red: 1.0, green: 59.0 / 255.0, blue: 48.0 / 255.0)
-    }
-}
-
 /// Compact semantic pill indicating service state (Regolare / Deviata / Live).
 struct StatusPillView: View {
     let label: String
     let color: Color
     var icon: String? = nil
+    var pulse: Bool = false
 
     var body: some View {
         HStack(spacing: 4) {
-            if let icon {
+            if pulse {
+                LivePulseDot(color: color, size: 6)
+            } else if let icon {
                 Image(systemName: icon)
                     .font(.system(size: 10, weight: .bold))
             } else {

@@ -13,18 +13,41 @@ struct HomeMapView: View {
     )
     @State private var sheetDetent: PresentationDetent = .medium
     @State private var isSheetPresented = true
+    @State private var isSidebarOpen = false
+    @State private var selectedTab: HomeTab = .favorites
+    @State private var onlyDeviatedLines = false
+    @State private var refreshSpinCount = 0
 
     var body: some View {
         ZStack(alignment: .top) {
             mapLayer
                 .ignoresSafeArea()
 
+            // Left edge swipe zone to open the sidebar drawer smoothly.
+            HStack {
+                Color.clear
+                    .frame(width: 20)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 14)
+                            .onEnded { value in
+                                if value.translation.width > 45 {
+                                    withAnimation(.snappy(duration: 0.3)) {
+                                        isSidebarOpen = true
+                                    }
+                                }
+                            }
+                    )
+                Spacer()
+            }
+            .ignoresSafeArea()
+
             VStack(spacing: 10) {
-                HStack(alignment: .top) {
+                HStack(alignment: .top, spacing: 10) {
                     if let guidance = store.guidance {
                         ActiveGuidanceOverlay(guidance: guidance)
                     } else {
-                        brandPill
+                        topBarControls
                         Spacer()
                     }
                 }
@@ -39,6 +62,12 @@ struct HomeMapView: View {
                     .padding(.horizontal, 14)
                 }
             }
+
+            SidebarDrawerView(isOpen: $isSidebarOpen) {
+                selectedTab = .allLines
+                onlyDeviatedLines = true
+                sheetDetent = .large
+            }
         }
         .onChange(of: store.cameraFocusRequest?.id) { _, _ in
             guard let coords = store.cameraFocusRequest?.coordinates, !coords.isEmpty else { return }
@@ -47,22 +76,162 @@ struct HomeMapView: View {
             }
         }
         .sheet(isPresented: $isSheetPresented) {
-            HomeBottomSheetContent(sheetDetent: $sheetDetent)
-                .presentationDetents([.height(116), .medium, .large], selection: $sheetDetent)
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .presentationCornerRadius(24)
-                .presentationDragIndicator(.visible)
-                .interactiveDismissDisabled()
-                .sheet(item: Binding(
-                    get: { store.activeModal },
-                    set: { store.activeModal = $0 }
-                )) { route in
-                    modalContent(for: route)
+            HomeBottomSheetContent(
+                sheetDetent: $sheetDetent,
+                selectedTab: $selectedTab,
+                onlyDeviatedLines: $onlyDeviatedLines
+            )
+            .presentationDetents([.height(124), .medium, .large], selection: $sheetDetent)
+            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+            .presentationCornerRadius(26)
+            .presentationDragIndicator(.visible)
+            .interactiveDismissDisabled()
+            .sheet(item: Binding(
+                get: { store.activeModal },
+                set: { store.activeModal = $0 }
+            )) { route in
+                modalContent(for: route)
+            }
+        }
+    }
+
+    // MARK: - Top Bar & Floating Controls (Liquid Glass grouped)
+
+    @ViewBuilder
+    private var topBarControls: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 12) {
+                topBarRow
+            }
+        } else {
+            topBarRow
+        }
+    }
+
+    private var topBarRow: some View {
+        HStack(spacing: 10) {
+            Button {
+                withAnimation(.snappy(duration: 0.3)) {
+                    isSidebarOpen.toggle()
                 }
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 16, weight: .bold))
+                    .frame(width: 42, height: 42)
+                    .deviatoGlassCircle(interactive: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Apri menu laterale")
+
+            brandPill
+        }
+    }
+
+    private var brandPill: some View {
+        HStack(spacing: 8) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(DeviaToTheme.brandAccent)
+                    .frame(width: 28, height: 28)
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 14, weight: .heavy))
+                    .foregroundStyle(DeviaToTheme.brandInk)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                Text("DeviaTo")
+                    .font(.subheadline.weight(.bold))
+                Text(store.lines.isEmpty ? "Caricamento rete…" : "Torino · GTT")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            if store.selectedLineStatus != nil {
+                Button {
+                    withAnimation(.snappy) {
+                        store.clearSelectedLine()
+                    }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.leading, 4)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .deviatoGlassCapsule(interactive: true)
+        .onTapGesture(count: 2) {
+            store.requestLocationRecenter()
+        }
+    }
+
+    @ViewBuilder
+    private var floatingMapControls: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 12) {
+                floatingControlsStack
+            }
+        } else {
+            floatingControlsStack
+        }
+    }
+
+    private var floatingControlsStack: some View {
+        VStack(spacing: 10) {
+            Button {
+                store.requestLocationRecenter()
+            } label: {
+                Image(systemName: store.hasLiveLocation ? "location.fill" : "location")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 42, height: 42)
+                    .deviatoGlassCircle(interactive: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Centra sulla mia posizione")
+
+            Button {
+                refreshSpinCount += 1
+                Task { await store.refreshIndex(force: true) }
+            } label: {
+                Group {
+                    if store.isLoadingIndex {
+                        ProgressView().scaleEffect(0.8)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 15, weight: .semibold))
+                            .deviatoRotateEffect(value: refreshSpinCount)
+                    }
+                }
+                .frame(width: 42, height: 42)
+                .deviatoGlassCircle(interactive: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Aggiorna dati GTT")
+
+            Button {
+                withAnimation(.snappy) {
+                    store.mapStyleChoice = store.mapStyleChoice == .standard ? .hybrid : .standard
+                }
+            } label: {
+                Image(systemName: store.mapStyleChoice == .standard ? "map" : "globe.europe.africa.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .frame(width: 42, height: 42)
+                    .deviatoGlassCircle(interactive: true)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cambia stile mappa")
         }
     }
 
     // MARK: - Apple MapKit Layer
+
+    private var activeMapStyle: MapStyle {
+        switch store.mapStyleChoice {
+        case .standard:
+            .standard(elevation: .flat, emphasis: .muted, pointsOfInterest: .excludingAll)
+        case .hybrid:
+            .hybrid(elevation: .flat, pointsOfInterest: .excludingAll)
+        }
+    }
 
     private var mapLayer: some View {
         Map(position: $cameraPosition) {
@@ -119,6 +288,7 @@ struct HomeMapView: View {
             ForEach(store.liveVehicles) { vehicle in
                 Annotation(vehicle.vehicleId, coordinate: vehicle.coordinate.clCoordinate) {
                     ZStack {
+                        LivePulseDot(color: DeviaToTheme.brandAccent, size: 12)
                         Circle()
                             .fill(DeviaToTheme.brandAccent)
                             .frame(width: 24, height: 24)
@@ -132,7 +302,7 @@ struct HomeMapView: View {
                 .annotationTitles(.hidden)
             }
         }
-        .mapStyle(.standard(elevation: .flat, emphasis: .muted, pointsOfInterest: .excludingAll))
+        .mapStyle(activeMapStyle)
         .mapControls {
             MapCompass()
         }
@@ -226,72 +396,6 @@ struct HomeMapView: View {
         return out.isEmpty ? Array(status.shapes.prefix(2)) : out
     }
 
-    private var brandPill: some View {
-        HStack(spacing: 8) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(DeviaToTheme.brandAccent)
-                    .frame(width: 28, height: 28)
-                Image(systemName: "arrow.triangle.branch")
-                    .font(.system(size: 14, weight: .heavy))
-                    .foregroundStyle(DeviaToTheme.brandInk)
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                Text("DeviaTo")
-                    .font(.subheadline.weight(.bold))
-                Text(store.lines.isEmpty ? "Caricamento rete…" : "Torino · GTT")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            if store.selectedLineStatus != nil {
-                Button {
-                    store.clearSelectedLine()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.leading, 4)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(.regularMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
-    }
-
-    private var floatingMapControls: some View {
-        VStack(spacing: 8) {
-            Button {
-                store.requestLocationRecenter()
-            } label: {
-                Image(systemName: store.hasLiveLocation ? "location.fill" : "location")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 40, height: 40)
-                    .background(.regularMaterial, in: Circle())
-                    .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                Task { await store.refreshIndex(force: true) }
-            } label: {
-                Group {
-                    if store.isLoadingIndex {
-                        ProgressView()
-                            .scaleEffect(0.8)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                }
-                .frame(width: 40, height: 40)
-                .background(.regularMaterial, in: Circle())
-                .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
     @ViewBuilder
     private func modalContent(for route: SelectedSheetRoute) -> some View {
         switch route {
@@ -338,7 +442,7 @@ struct HomeMapView: View {
 
 // MARK: - Persistent Native Bottom Sheet
 
-private enum HomeTab: String, CaseIterable {
+enum HomeTab: String, CaseIterable {
     case favorites = "Preferiti"
     case allLines = "Tutte le linee"
 }
@@ -346,41 +450,80 @@ private enum HomeTab: String, CaseIterable {
 private struct HomeBottomSheetContent: View {
     @Environment(AppStore.self) private var store
     @Binding var sheetDetent: PresentationDetent
-    @State private var selectedTab: HomeTab = .favorites
+    @Binding var selectedTab: HomeTab
+    @Binding var onlyDeviatedLines: Bool
     @State private var lineFilter = ""
+    @Namespace private var tabNS
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                // Single unified search bar
-                Button {
-                    store.openDestinationSearch()
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
-                        Text("Dove vuoi andare? (indirizzo, luogo o fermata)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
-                            .foregroundStyle(DeviaToTheme.brandAccent)
+                // Unified Search Bar + Prominent 1-Tap "Direzioni" CTA
+                HStack(spacing: 10) {
+                    Button {
+                        store.openDestinationSearch()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(.secondary)
+                            Text("Dove vuoi andare?")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .buttonStyle(.plain)
+
+                    Button {
+                        store.activeModal = .tripPlanner
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                                .font(.subheadline.weight(.bold))
+                            Text("Direzioni")
+                                .font(.subheadline.weight(.bold))
+                        }
+                        .foregroundStyle(DeviaToTheme.brandInk)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
+                        .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
                 .padding(.horizontal, 16)
                 .padding(.top, 14)
 
-                Picker("Sezione", selection: $selectedTab) {
+                // Animated matchedGeometryEffect segmented bar
+                HStack(spacing: 6) {
                     ForEach(HomeTab.allCases, id: \.self) { tab in
-                        Text(tab.rawValue).tag(tab)
+                        let isSelected = selectedTab == tab
+                        Button {
+                            withAnimation(.snappy(duration: 0.26)) {
+                                selectedTab = tab
+                            }
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.subheadline.weight(isSelected ? .bold : .medium))
+                                .foregroundStyle(isSelected ? DeviaToTheme.brandInk : .secondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background {
+                                    if isSelected {
+                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                            .fill(DeviaToTheme.brandAccent)
+                                            .matchedGeometryEffect(id: "homeTabPill", in: tabNS)
+                                    }
+                                }
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
+                .padding(4)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                 .padding(.horizontal, 16)
 
                 ScrollView {
@@ -390,6 +533,7 @@ private struct HomeBottomSheetContent: View {
                         allLinesSection
                     }
                 }
+                .deviatoSoftScrollEdge()
             }
             .background(Color(.systemGroupedBackground))
         }
@@ -404,12 +548,12 @@ private struct HomeBottomSheetContent: View {
                         .foregroundStyle(DeviaToTheme.brandAccent)
                     Text("Salva le tue linee e fermate")
                         .font(.headline)
-                    Text("Apri «Tutte le linee» per seguire deviazioni in tempo reale o cercare una fermata per il Widget Home.")
+                    Text("Apri «Tutte le linee» per seguire deviazioni in tempo reale o tocca «Direzioni» per calcolare un percorso.")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     Button {
-                        selectedTab = .allLines
+                        withAnimation(.snappy) { selectedTab = .allLines }
                     } label: {
                         Text("Esplora linee GTT")
                             .font(.subheadline.weight(.bold))
@@ -436,8 +580,8 @@ private struct HomeBottomSheetContent: View {
                         .padding(.horizontal, 20)
 
                     ForEach(store.favoriteStops) { fav in
+                        let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
                         Button {
-                            let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
                             store.activeModal = .stop(stop)
                         } label: {
                             HStack(spacing: 12) {
@@ -468,6 +612,23 @@ private struct HomeBottomSheetContent: View {
                             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                store.startDirections(to: stop)
+                            } label: {
+                                Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                            }
+                            Button {
+                                store.setWidgetStop(stop, arrivals: nil)
+                            } label: {
+                                Label("Mostra nel Widget Home", systemImage: "square.grid.2x2.fill")
+                            }
+                            Button(role: .destructive) {
+                                store.toggleFavoriteStop(stop)
+                            } label: {
+                                Label("Rimuovi dai preferiti", systemImage: "star.slash")
+                            }
+                        }
                         .padding(.horizontal, 16)
                     }
                 }
@@ -482,7 +643,7 @@ private struct HomeBottomSheetContent: View {
                             .textCase(.uppercase)
                         Spacer()
                         Button("+ Aggiungi") {
-                            selectedTab = .allLines
+                            withAnimation(.snappy) { selectedTab = .allLines }
                         }
                         .font(.caption.weight(.semibold))
                     }
@@ -526,6 +687,13 @@ private struct HomeBottomSheetContent: View {
                             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                store.removeSavedJourney(journey.id)
+                            } label: {
+                                Label("Elimina percorso", systemImage: "trash")
+                            }
+                        }
                         .padding(.horizontal, 16)
                     }
                 }
@@ -557,6 +725,25 @@ private struct HomeBottomSheetContent: View {
             .padding(.horizontal, 16)
             .padding(.top, 4)
 
+            HStack {
+                Button {
+                    withAnimation(.snappy) { onlyDeviatedLines.toggle() }
+                } label: {
+                    Label(
+                        onlyDeviatedLines ? "Solo linee deviate (attivo)" : "Mostra solo linee deviate",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(onlyDeviatedLines ? .white : DeviaToTheme.statusAlertRed)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(onlyDeviatedLines ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusAlertRed.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+
             if let error = store.indexError {
                 Text(error)
                     .font(.subheadline)
@@ -565,6 +752,11 @@ private struct HomeBottomSheetContent: View {
             } else if filteredLines.isEmpty && store.isLoadingIndex {
                 ProgressView("Caricamento linee GTT…")
                     .padding(32)
+            } else if filteredLines.isEmpty {
+                Text(onlyDeviatedLines ? "Nessuna linea deviata al momento." : "Nessuna linea trovata.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(28)
             } else {
                 ForEach(filteredLines) { line in
                     lineRow(line)
@@ -575,9 +767,13 @@ private struct HomeBottomSheetContent: View {
     }
 
     private var filteredLines: [TransitLine] {
+        var base = store.lines
+        if onlyDeviatedLines {
+            base = base.filter { store.deviationsSummary?.hasDeviation(routeId: $0.routeId) ?? false }
+        }
         let q = lineFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.lines }
-        return store.lines.filter {
+        guard !q.isEmpty else { return base }
+        return base.filter {
             $0.shortName.lowercased().contains(q) ||
             ($0.longName?.lowercased().contains(q) ?? false)
         }
@@ -627,6 +823,16 @@ private struct HomeBottomSheetContent: View {
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                store.toggleSaveLine(line)
+            } label: {
+                Label(
+                    store.isLineSaved(line.routeId) ? "Rimuovi dai preferiti" : "Salva nei preferiti",
+                    systemImage: store.isLineSaved(line.routeId) ? "star.slash" : "star.fill"
+                )
+            }
+        }
         .padding(.horizontal, 16)
     }
 }

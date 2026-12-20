@@ -2,25 +2,49 @@
 import DeviaToCore
 import SwiftUI
 
-/// Persistent active guidance overlay:
-/// - Stays active until the user explicitly taps `Termina`.
-/// - Can be collapsed to a slim pill so the user can freely navigate the whole app.
-/// - Clear `‹ Indietro` / `Avanti ›` step controls + clickable horizontal step chips.
-/// - Shows palina code, headsign/direction, and live transfer verification.
+/// Persistent active guidance overlay with iOS 26+ Liquid Glass morphing,
+/// horizontal swipe gesture between steps (`‹ Indietro` / `Avanti ›`),
+/// vertical swipe to collapse/expand, and haptic feedback.
 struct ActiveGuidanceOverlay: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let guidance: ActiveGuidanceState
 
+    @Namespace private var glassNS
+    @Namespace private var chipNS
+    @GestureState private var dragTranslation: CGSize = .zero
+    @State private var stepFeedbackTrigger = 0
+
     var body: some View {
+        guidanceContainer
+            .sensoryFeedback(.impact(flexibility: .soft), trigger: stepFeedbackTrigger)
+    }
+
+    @ViewBuilder
+    private var guidanceContainer: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 16) {
+                contentBody
+            }
+        } else {
+            contentBody
+        }
+    }
+
+    @ViewBuilder
+    private var contentBody: some View {
         if guidance.isCollapsed {
             collapsedPill
+                .modifier(GlassIdentityModifier(id: "guidance", namespace: glassNS))
         } else {
             expandedCard
+                .modifier(GlassIdentityModifier(id: "guidance", namespace: glassNS))
         }
     }
 
     private var collapsedPill: some View {
         HStack(spacing: 10) {
+            LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 6)
             if let leg = guidance.currentLeg {
                 if leg.type == .transit {
                     LineBadgeView(
@@ -37,29 +61,37 @@ struct ActiveGuidanceOverlay: View {
                 }
                 Text("Tappa \(guidance.currentStepIndex + 1)/\(guidance.option.legs.count) · \(leg.toName)")
                     .font(.caption.weight(.semibold))
+                    .contentTransition(.numericText())
                     .lineLimit(1)
             }
             Spacer()
-            Button {
-                withAnimation(.spring(duration: 0.3)) {
-                    store.toggleGuidanceCollapse()
-                }
-            } label: {
-                Image(systemName: "chevron.down.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(DeviaToTheme.brandAccent)
-            }
+            Image(systemName: "chevron.down.circle.fill")
+                .font(.title3)
+                .foregroundStyle(DeviaToTheme.brandAccent)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.regularMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+        .padding(.vertical, 9)
+        .deviatoGlassCapsule(interactive: true)
+        .offset(y: max(0, dragTranslation.height * 0.35))
         .contentShape(Capsule())
         .onTapGesture {
-            withAnimation(.spring(duration: 0.3)) {
+            withAnimation(.snappy(duration: 0.32)) {
                 store.toggleGuidanceCollapse()
             }
         }
+        .gesture(
+            DragGesture(minimumDistance: 12)
+                .updating($dragTranslation) { value, state, _ in
+                    state = value.translation
+                }
+                .onEnded { value in
+                    if value.translation.height > 28 {
+                        withAnimation(.snappy(duration: 0.32)) {
+                            store.toggleGuidanceCollapse()
+                        }
+                    }
+                }
+        )
     }
 
     private var expandedCard: some View {
@@ -67,13 +99,16 @@ struct ActiveGuidanceOverlay: View {
             // Header row: step counter, collapse, discreet Termina
             HStack {
                 StatusPillView(
-                    label: "Guida attiva · \(guidance.currentStepIndex + 1)/\(guidance.option.legs.count)",
+                    label: "Tappa \(guidance.currentStepIndex + 1) di \(guidance.option.legs.count)",
                     color: DeviaToTheme.statusLiveGreen,
-                    icon: "location.north.fill"
+                    pulse: true
                 )
+                .contentTransition(.numericText())
+
                 Spacer()
+
                 Button {
-                    withAnimation(.spring(duration: 0.3)) {
+                    withAnimation(.snappy(duration: 0.32)) {
                         store.toggleGuidanceCollapse()
                     }
                 } label: {
@@ -82,8 +117,12 @@ struct ActiveGuidanceOverlay: View {
                         .foregroundStyle(.secondary)
                         .padding(6)
                 }
+                .accessibilityLabel("Minimizza guida")
+
                 Button("Termina") {
-                    store.stopGuidance()
+                    withAnimation(.smooth(duration: 0.25)) {
+                        store.stopGuidance()
+                    }
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -92,7 +131,7 @@ struct ActiveGuidanceOverlay: View {
                 .background(Color.secondary.opacity(0.16), in: Capsule())
             }
 
-            // Current step details
+            // Current step details (swipe left/right to navigate steps!)
             if let leg = guidance.currentLeg {
                 HStack(alignment: .top, spacing: 12) {
                     if leg.type == .walk {
@@ -100,7 +139,7 @@ struct ActiveGuidanceOverlay: View {
                             .font(.title2.weight(.bold))
                             .foregroundStyle(DeviaToTheme.brandAccent)
                             .frame(width: 44, height: 44)
-                            .background(DeviaToTheme.brandAccent.opacity(0.15), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(DeviaToTheme.brandAccent.opacity(0.16), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     } else {
                         LineBadgeView(
                             text: leg.line?.shortName ?? "?",
@@ -118,6 +157,7 @@ struct ActiveGuidanceOverlay: View {
                             Text("\(Int(leg.distanceMeters.rounded())) m · circa \(leg.durationMinutes) min")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .contentTransition(.numericText())
                         } else {
                             let dir = leg.headsign.map { "verso \($0)" } ?? ""
                             Text("\(leg.line?.modeLabel ?? "Linea") \(leg.line?.shortName ?? "") \(dir)")
@@ -139,6 +179,8 @@ struct ActiveGuidanceOverlay: View {
                     }
                     Spacer(minLength: 0)
                 }
+                .id(leg.id)
+                .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .trailing).combined(with: .opacity), removal: .opacity))
 
                 if let check = leg.transferCheck {
                     let color: Color = switch check.status {
@@ -158,13 +200,16 @@ struct ActiveGuidanceOverlay: View {
                 }
             }
 
-            // Clickable horizontal step chips
+            // Clickable horizontal step chips with matchedGeometryEffect highlight
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Array(guidance.option.legs.enumerated()), id: \.element.id) { idx, leg in
                         let isCurrent = idx == guidance.currentStepIndex
                         Button {
-                            store.selectGuidanceStep(idx)
+                            withAnimation(.snappy(duration: 0.28)) {
+                                store.selectGuidanceStep(idx)
+                                stepFeedbackTrigger += 1
+                            }
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: leg.type == .walk ? "figure.walk" : (leg.line?.isMetro == true ? "tram.fill.tunnel" : "bus.fill"))
@@ -174,7 +219,16 @@ struct ActiveGuidanceOverlay: View {
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(isCurrent ? DeviaToTheme.brandAccent : Color.secondary.opacity(0.14), in: Capsule())
+                            .background {
+                                if isCurrent {
+                                    Capsule()
+                                        .fill(DeviaToTheme.brandAccent)
+                                        .matchedGeometryEffect(id: "activeChip", in: chipNS)
+                                } else {
+                                    Capsule()
+                                        .fill(Color.secondary.opacity(0.14))
+                                }
+                            }
                             .foregroundStyle(isCurrent ? DeviaToTheme.brandInk : .primary)
                         }
                         .buttonStyle(.plain)
@@ -185,7 +239,10 @@ struct ActiveGuidanceOverlay: View {
             // Prev / Next navigation controls
             HStack(spacing: 10) {
                 Button {
-                    store.previousGuidanceStep()
+                    withAnimation(.snappy(duration: 0.28)) {
+                        store.previousGuidanceStep()
+                        stepFeedbackTrigger += 1
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "chevron.left")
@@ -194,14 +251,17 @@ struct ActiveGuidanceOverlay: View {
                     .font(.subheadline.weight(.semibold))
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
-                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Color.secondary.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(!guidance.canGoBack)
-                .opacity(guidance.canGoBack ? 1 : 0.45)
+                .opacity(guidance.canGoBack ? 1 : 0.42)
 
                 Button {
-                    store.nextGuidanceStep()
+                    withAnimation(.snappy(duration: 0.28)) {
+                        store.nextGuidanceStep()
+                        stepFeedbackTrigger += 1
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Text("Avanti")
@@ -211,16 +271,59 @@ struct ActiveGuidanceOverlay: View {
                     .foregroundStyle(DeviaToTheme.brandInk)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
-                    .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .disabled(!guidance.canGoNext)
-                .opacity(guidance.canGoNext ? 1 : 0.45)
+                .opacity(guidance.canGoNext ? 1 : 0.42)
             }
         }
         .padding(14)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: .black.opacity(0.18), radius: 14, y: 5)
+        .deviatoGlassCard(cornerRadius: 22)
+        .offset(
+            x: dragTranslation.width * 0.22,
+            y: min(0, dragTranslation.height * 0.28)
+        )
+        .gesture(
+            DragGesture(minimumDistance: 16)
+                .updating($dragTranslation) { value, state, _ in
+                    state = value.translation
+                }
+                .onEnded { value in
+                    if abs(value.translation.width) > abs(value.translation.height) {
+                        if value.translation.width < -50 && guidance.canGoNext {
+                            withAnimation(.snappy(duration: 0.28)) {
+                                store.nextGuidanceStep()
+                                stepFeedbackTrigger += 1
+                            }
+                        } else if value.translation.width > 50 && guidance.canGoBack {
+                            withAnimation(.snappy(duration: 0.28)) {
+                                store.previousGuidanceStep()
+                                stepFeedbackTrigger += 1
+                            }
+                        }
+                    } else if value.translation.height < -40 {
+                        withAnimation(.snappy(duration: 0.3)) {
+                            store.toggleGuidanceCollapse()
+                        }
+                    }
+                }
+        )
+    }
+}
+
+private struct GlassIdentityModifier: ViewModifier {
+    let id: String
+    let namespace: Namespace.ID
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content
+                .glassEffectID(id, in: namespace)
+                .glassEffectTransition(.matchedGeometry)
+        } else {
+            content
+        }
     }
 }
 #endif

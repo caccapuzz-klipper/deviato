@@ -5,7 +5,7 @@
     <key>CFBundleDisplayName</key>
     <string>DeviaTo</string>
     <key>CFBundleExecutable</key>
-    <string>$(EXECUTABLE_NAME)</string>
+    <string>DeviaToApp</string>
     <key>CFBundleIdentifier</key>
     <string>it.caccapuzz.deviato</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -17,7 +17,7 @@
     <key>CFBundleShortVersionString</key>
     <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

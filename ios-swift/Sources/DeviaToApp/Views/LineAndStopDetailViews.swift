@@ -2,7 +2,7 @@
 import DeviaToCore
 import SwiftUI
 
-// MARK: - Line Detail Sheet (No black screens, horizontal chips, vertical stop timeline)
+// MARK: - Line Detail Sheet (Animated direction pills, Live Radar, Vertical Stop Timeline)
 
 struct LineDetailSheet: View {
     @Environment(AppStore.self) private var store
@@ -13,6 +13,8 @@ struct LineDetailSheet: View {
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var selectedDirection: Int = 0
+    @State private var starBounceCount = 0
+    @Namespace private var dirNS
 
     private var availableDirections: [RouteShape] {
         guard let status else { return [] }
@@ -75,6 +77,7 @@ struct LineDetailSheet: View {
                         }
                         .padding(16)
                     }
+                    .deviatoSoftScrollEdge()
                 }
             }
             .background(Color(.systemGroupedBackground))
@@ -87,10 +90,13 @@ struct LineDetailSheet: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         store.toggleSaveLine(line)
+                        starBounceCount += 1
                     } label: {
                         Image(systemName: store.isLineSaved(line.routeId) ? "star.fill" : "star")
                             .foregroundStyle(store.isLineSaved(line.routeId) ? DeviaToTheme.brandAccent : .primary)
+                            .symbolEffect(.bounce, value: starBounceCount)
                     }
+                    .sensoryFeedback(.selection, trigger: starBounceCount)
                 }
             }
             .task {
@@ -140,19 +146,30 @@ struct LineDetailSheet: View {
                     Text(store.showLiveVehicles ? "Mezzi live: \(store.liveVehicles.count)" : "Tocca per seguire i mezzi live")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .contentTransition(.numericText())
                 }
             }
             Spacer()
             if !line.isMetro {
                 Button {
-                    store.toggleLiveVehicles(for: line)
+                    withAnimation(.snappy) {
+                        store.toggleLiveVehicles(for: line)
+                    }
                 } label: {
-                    Label(store.showLiveVehicles ? "Live ON" : "Mezzi live", systemImage: "dot.radiowaves.left.and.right")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(store.showLiveVehicles ? DeviaToTheme.brandInk : .primary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(store.showLiveVehicles ? DeviaToTheme.statusLiveGreen : Color(.secondarySystemGroupedBackground), in: Capsule())
+                    HStack(spacing: 6) {
+                        if store.showLiveVehicles {
+                            LivePulseDot(color: DeviaToTheme.brandInk, size: 5)
+                        } else {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.caption.weight(.bold))
+                        }
+                        Text(store.showLiveVehicles ? "Live ON" : "Mezzi live")
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(store.showLiveVehicles ? DeviaToTheme.brandInk : .primary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(store.showLiveVehicles ? DeviaToTheme.statusLiveGreen : Color(.secondarySystemGroupedBackground), in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
@@ -191,8 +208,10 @@ struct LineDetailSheet: View {
                 ForEach(availableDirections) { shape in
                     let isSelected = shape.directionId == selectedDirection
                     Button {
-                        selectedDirection = shape.directionId
-                        store.selectedLineDirectionFilter = shape.directionId
+                        withAnimation(.snappy(duration: 0.26)) {
+                            selectedDirection = shape.directionId
+                            store.selectedLineDirectionFilter = shape.directionId
+                        }
                         store.focusMap(on: shape.points)
                     } label: {
                         Text(shape.headsign.isEmpty ? "Direzione \(shape.directionId + 1)" : "verso \(shape.headsign)")
@@ -200,7 +219,16 @@ struct LineDetailSheet: View {
                             .foregroundStyle(isSelected ? DeviaToTheme.brandInk : .primary)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(isSelected ? DeviaToTheme.brandAccent : Color(.secondarySystemGroupedBackground), in: Capsule())
+                            .background {
+                                if isSelected {
+                                    Capsule()
+                                        .fill(DeviaToTheme.brandAccent)
+                                        .matchedGeometryEffect(id: "dirPill", in: dirNS)
+                                } else {
+                                    Capsule()
+                                        .fill(Color(.secondarySystemGroupedBackground))
+                                }
+                            }
                     }
                     .buttonStyle(.plain)
                 }
@@ -274,6 +302,18 @@ struct LineDetailSheet: View {
                         .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 12)
+                    .contextMenu {
+                        Button {
+                            store.startDirections(to: stop)
+                        } label: {
+                            Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                        }
+                        Button {
+                            store.setWidgetStop(stop, arrivals: nil)
+                        } label: {
+                            Label("Mostra nel Widget Home", systemImage: "square.grid.2x2.fill")
+                        }
+                    }
                     if idx < shape.stops.count - 1 {
                         Divider().padding(.leading, 42)
                     }
@@ -284,7 +324,7 @@ struct LineDetailSheet: View {
     }
 }
 
-// MARK: - Stop Detail Sheet (Live Arrivals + Widget Home Picker)
+// MARK: - Stop Detail Sheet (Live Arrivals + Widget Home + 1-Tap Directions)
 
 struct StopDetailSheet: View {
     @Environment(AppStore.self) private var store
@@ -293,7 +333,8 @@ struct StopDetailSheet: View {
 
     @State private var arrivals: StopArrivalsResponse?
     @State private var isLoading = true
-    @State private var didSetWidget = false
+    @State private var widgetFeedback = 0
+    @State private var starFeedback = 0
 
     var body: some View {
         NavigationStack {
@@ -310,27 +351,39 @@ struct StopDetailSheet: View {
                         Spacer()
                         Button {
                             store.toggleFavoriteStop(stop, lines: arrivals?.lines.map(\.linea) ?? [])
+                            starFeedback += 1
                         } label: {
                             Image(systemName: store.isStopFavorite(stop.id) ? "star.fill" : "star")
                                 .font(.title3)
                                 .foregroundStyle(store.isStopFavorite(stop.id) ? DeviaToTheme.brandAccent : .secondary)
+                                .symbolEffect(.bounce, value: starFeedback)
                         }
                         .buttonStyle(.plain)
+                        .sensoryFeedback(.selection, trigger: starFeedback)
+                    }
+
+                    Button {
+                        store.startDirections(to: stop)
+                    } label: {
+                        Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(DeviaToTheme.brandAccent)
                     }
 
                     Button {
                         store.setWidgetStop(stop, arrivals: arrivals)
-                        didSetWidget = true
+                        widgetFeedback += 1
                     } label: {
                         Label(
-                            store.widgetStopId == stop.id || didSetWidget
-                                ? "Attiva nel Widget Home"
+                            store.widgetStopId == stop.id || widgetFeedback > 0
+                                ? "Attiva nel Widget Home (Palina \(stop.displayCode))"
                                 : "Mostra nel Widget Home",
                             systemImage: "square.grid.2x2.fill"
                         )
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(store.widgetStopId == stop.id || didSetWidget ? DeviaToTheme.statusLiveGreen : .primary)
+                        .foregroundStyle(store.widgetStopId == stop.id || widgetFeedback > 0 ? DeviaToTheme.statusLiveGreen : .primary)
                     }
+                    .sensoryFeedback(.success, trigger: widgetFeedback)
                 }
 
                 Section("Prossimi passaggi") {
@@ -363,10 +416,16 @@ struct StopDetailSheet: View {
                                 if let next = lineArr.nextArrival {
                                     let isLive = isMetro ? false : next.isRealtime
                                     VStack(alignment: .trailing, spacing: 2) {
-                                        Text(next.etaLabel(from: Date()))
-                                            .font(.subheadline.weight(.bold))
-                                            .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .primary)
-                                            .monospacedDigit()
+                                        HStack(spacing: 4) {
+                                            if isLive {
+                                                LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 5)
+                                            }
+                                            Text(next.etaLabel(from: Date()))
+                                                .font(.subheadline.weight(.bold))
+                                                .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .primary)
+                                                .monospacedDigit()
+                                                .contentTransition(.numericText())
+                                        }
                                         Text(isMetro ? "Programmato" : (isLive ? "Live" : "Previsto"))
                                             .font(.caption2)
                                             .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .secondary)
@@ -381,6 +440,7 @@ struct StopDetailSheet: View {
                     }
                 }
             }
+            .deviatoSoftScrollEdge()
             .navigationTitle("Fermata")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

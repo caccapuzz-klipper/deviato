@@ -8,10 +8,13 @@ let package = Package(
         .macOS(.v14),
     ],
     products: [
-        // An xtool project exposes one library product representing the main app.
         .library(
             name: "DeviaToApp",
             targets: ["DeviaToApp"]
+        ),
+        .library(
+            name: "DeviatoWidget",
+            targets: ["DeviatoWidget"]
         ),
     ],
     targets: [
@@ -35,6 +38,17 @@ let package = Package(
                 .linkedFramework("CoreLocation", .when(platforms: [.iOS])),
                 .linkedFramework("UserNotifications", .when(platforms: [.iOS])),
                 .linkedFramework("WidgetKit", .when(platforms: [.iOS])),
+            ]
+        ),
+        .target(
+            name: "DeviatoWidget",
+            dependencies: ["DeviaToCore"],
+            path: "Sources/DeviatoWidget",
+            linkerSettings: [
+                .linkedLibrary("z"),
+                .linkedFramework("SwiftUI", .when(platforms: [.iOS])),
+                .linkedFramework("WidgetKit", .when(platforms: [.iOS])),
+                .linkedFramework("AppIntents", .when(platforms: [.iOS])),
             ]
         ),
         .testTarget(

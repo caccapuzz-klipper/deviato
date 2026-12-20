@@ -133,6 +133,11 @@ enum SelectedSheetRoute: Identifiable, Equatable {
     }
 }
 
+enum MapStyleChoice: String, CaseIterable, Hashable {
+    case standard
+    case hybrid
+}
+
 struct PlaceSelection: Equatable, Identifiable {
     let id: String
     let name: String
@@ -168,6 +173,7 @@ final class AppStore {
     // Location & Map
     var userCoordinate: GeoCoordinate = .turinCenter
     var hasLiveLocation = false
+    var mapStyleChoice: MapStyleChoice = .standard
     var selectedLineStatus: LineStatus?
     var selectedLineDirectionFilter: Int? = nil
     var showLiveVehicles = false
@@ -321,6 +327,55 @@ final class AppStore {
     }
 
     // MARK: - Search & Trip Planning
+
+    static let quickTurinHubs: [PlaceSelection] = [
+        PlaceSelection(
+            id: "hub-poli",
+            name: "Politecnico di Torino",
+            subtitle: "Corso Duca degli Abruzzi 24",
+            coordinate: GeoCoordinate(latitude: 45.0623, longitude: 7.6624),
+            stop: nil
+        ),
+        PlaceSelection(
+            id: "hub-pn",
+            name: "Porta Nuova",
+            subtitle: "Stazione FS · Metro M1",
+            coordinate: GeoCoordinate(latitude: 45.0620, longitude: 7.6780),
+            stop: nil
+        ),
+        PlaceSelection(
+            id: "hub-ps",
+            name: "Porta Susa",
+            subtitle: "Stazione FS · Metro M1",
+            coordinate: GeoCoordinate(latitude: 45.0715, longitude: 7.6660),
+            stop: nil
+        ),
+    ]
+
+    func swapOriginAndDestination() {
+        let currentOrigin = originPlace ?? PlaceSelection(
+            id: "current-location",
+            name: hasLiveLocation ? "La tua posizione" : "Torino Centro",
+            subtitle: nil,
+            coordinate: userCoordinate,
+            stop: nil
+        )
+        let currentDest = destinationPlace
+        originPlace = currentDest
+        destinationPlace = currentOrigin
+        Task { await computeTrips() }
+    }
+
+    func startDirections(to stop: TransitStop) {
+        let place = PlaceSelection(
+            id: "stop-\(stop.id)",
+            name: stop.name,
+            subtitle: stop.code.map { "Palina \($0)" },
+            coordinate: stop.coordinate,
+            stop: stop
+        )
+        applyPlaceSelection(place, pickingOrigin: false)
+    }
 
     func openDestinationSearch() {
         activeModal = .unifiedSearch(pickingOrigin: false)

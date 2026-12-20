@@ -3,3 +3,7 @@ bundleID: it.caccapuzz.deviato
 product: DeviaToApp
 infoPath: Info.plist
 entitlementsPath: DeviaTo.entitlements
+extensions:
+  - product: DeviatoWidget
+    infoPath: DeviatoWidget-Info.plist
+    entitlementsPath: DeviaTo.entitlements
