@@ -18,6 +18,27 @@ enum DeviaToTheme {
     static let routeOutboundBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0) // #0A84FF
     static let routeInboundGreen = Color(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0) // #30D158
     static let metroRed = Color(red: 211.0 / 255.0, green: 47.0 / 255.0, blue: 47.0 / 255.0)
+    static let legEmerald = Color(red: 16.0 / 255.0, green: 185.0 / 255.0, blue: 129.0 / 255.0) // #10B981
+    static let legIndigo = Color(red: 99.0 / 255.0, green: 102.0 / 255.0, blue: 241.0 / 255.0) // #6366F1
+    static let legOrange = Color(red: 249.0 / 255.0, green: 115.0 / 255.0, blue: 22.0 / 255.0) // #F97316
+    static let walkSlate = Color(red: 100.0 / 255.0, green: 116.0 / 255.0, blue: 139.0 / 255.0) // #64748B
+
+    /// Guarantees distinct, high-contrast colors for consecutive legs in an itinerary
+    /// (so leg 1, leg 2, and leg 3 are immediately distinguishable on the map and in Live Activity).
+    static func tripLegColor(transitIndex: Int, line: TransitLine?, hasDeviation: Bool) -> (color: Color, hex: String) {
+        if hasDeviation { return (statusAlertRed, "FF3B30") }
+        if line?.isMetro == true { return (metroRed, "D32F2F") }
+        switch transitIndex % 3 {
+        case 0:
+            if line?.isTram == true { return (legEmerald, "10B981") }
+            return (routeOutboundBlue, "0A84FF")
+        case 1:
+            if line?.isTram == true { return (legEmerald, "10B981") }
+            return (legIndigo, "6366F1")
+        default:
+            return (legOrange, "F97316")
+        }
+    }
 
     /// Returns a clean GTFS background color + WCAG-contrasting foreground color.
     static func lineColors(hex: String?, isMetro: Bool = false, isTram: Bool = false) -> (background: Color, foreground: Color, needsBorder: Bool) {

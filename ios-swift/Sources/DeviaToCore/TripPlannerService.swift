@@ -58,13 +58,18 @@ public actor TripPlannerService {
         guard !options.isEmpty else { return [] }
 
         let topCandidates = Array(options.prefix(10))
-        var enriched: [TripOption] = []
-        enriched.reserveCapacity(topCandidates.count)
 
-        // Hydrate real road polylines & deviation status for each transit leg.
-        for opt in topCandidates {
-            let hydrated = await hydrateGeometryAndStatus(option: opt)
-            enriched.append(hydrated)
+        // Hydrate real road polylines & deviation status for all candidates IN PARALLEL.
+        let enriched: [TripOption] = await withTaskGroup(of: (Int, TripOption).self) { group in
+            for (idx, opt) in topCandidates.enumerated() {
+                group.addTask {
+                    let hydrated = await self.hydrateGeometryAndStatus(option: opt)
+                    return (idx, hydrated)
+                }
+            }
+            var pairs: [(Int, TripOption)] = []
+            for await pair in group { pairs.append(pair) }
+            return pairs.sorted { $0.0 < $1.0 }.map(\.1)
         }
 
         // Run two-phase live verification (sharing stop arrival cache across options).

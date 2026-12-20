@@ -25,7 +25,10 @@ let package = Package(
         .target(
             name: "DeviaToCore",
             dependencies: ["CZlib"],
-            path: "Sources/DeviaToCore"
+            path: "Sources/DeviaToCore",
+            linkerSettings: [
+                .linkedFramework("ActivityKit", .when(platforms: [.iOS])),
+            ]
         ),
         .target(
             name: "DeviaToApp",
@@ -41,6 +44,7 @@ let package = Package(
                 .linkedFramework("CoreLocation", .when(platforms: [.iOS])),
                 .linkedFramework("UserNotifications", .when(platforms: [.iOS])),
                 .linkedFramework("WidgetKit", .when(platforms: [.iOS])),
+                .linkedFramework("ActivityKit", .when(platforms: [.iOS])),
             ]
         ),
         .target(
@@ -51,7 +55,7 @@ let package = Package(
                 .linkedLibrary("z"),
                 .linkedFramework("SwiftUI", .when(platforms: [.iOS])),
                 .linkedFramework("WidgetKit", .when(platforms: [.iOS])),
-                .linkedFramework("AppIntents", .when(platforms: [.iOS])),
+                .linkedFramework("ActivityKit", .when(platforms: [.iOS])),
             ]
         ),
         .testTarget(

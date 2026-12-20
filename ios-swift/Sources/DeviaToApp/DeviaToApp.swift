@@ -10,23 +10,15 @@ final class GuidanceNotificationDelegate: NSObject, UNUserNotificationCenterDele
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification
     ) async -> UNNotificationPresentationOptions {
-        [.banner, .list, .sound]
+        [.banner, .sound]
     }
 
     func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let actionId = response.actionIdentifier
         await MainActor.run {
-            switch actionId {
-            case GuidanceNotificationManager.actionNext:
-                AppStore.shared.nextGuidanceStep()
-            case GuidanceNotificationManager.actionStop:
-                AppStore.shared.stopGuidance()
-            default:
-                AppStore.shared.expandGuidance()
-            }
+            AppStore.shared.expandGuidance()
         }
     }
 }
@@ -37,7 +29,6 @@ struct DeviaToApp: App {
 
     init() {
         UNUserNotificationCenter.current().delegate = GuidanceNotificationDelegate.shared
-        GuidanceNotificationManager.registerCategories()
     }
 
     var body: some Scene {

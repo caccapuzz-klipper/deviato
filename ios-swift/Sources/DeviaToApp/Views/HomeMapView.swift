@@ -3,6 +3,12 @@ import DeviaToCore
 import MapKit
 import SwiftUI
 
+private enum SheetSnap: CaseIterable {
+    case collapsed
+    case medium
+    case expanded
+}
+
 struct HomeMapView: View {
     @Environment(AppStore.self) private var store
     @State private var cameraPosition: MapCameraPosition = .region(
@@ -11,84 +17,141 @@ struct HomeMapView: View {
             span: MKCoordinateSpan(latitudeDelta: 0.06, longitudeDelta: 0.06)
         )
     )
-    @State private var sheetDetent: PresentationDetent = .medium
-    @State private var isSheetPresented = true
+    @State private var sheetSnap: SheetSnap = .medium
+    @GestureState private var sheetDragY: CGFloat = 0
     @State private var selectedTab: HomeTab = .favorites
     @State private var onlyDeviatedLines = false
     @State private var refreshSpinCount = 0
 
     var body: some View {
-        ZStack(alignment: .top) {
-            mapLayer
-                .ignoresSafeArea()
+        GeometryReader { geo in
+            let maxH = geo.size.height
+            let baseHeight = snapHeight(sheetSnap, totalHeight: maxH)
+            let liveHeight = max(112, min(maxH * 0.88, baseHeight - sheetDragY))
 
-            // Left edge swipe zone to open Menu & Settings cleanly above the sheet.
-            HStack {
-                Color.clear
-                    .frame(width: 20)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 14)
-                            .onEnded { value in
-                                if value.translation.width > 45 {
-                                    store.activeModal = .settings
-                                }
-                            }
-                    )
-                Spacer()
-            }
-            .ignoresSafeArea()
+            ZStack(alignment: .bottom) {
+                mapLayer
+                    .ignoresSafeArea()
 
-            VStack(spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    if let guidance = store.guidance {
-                        ActiveGuidanceOverlay(guidance: guidance)
-                    } else {
-                        topBarControls
-                        Spacer()
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-
-                if store.guidance == nil {
-                    HStack {
-                        Spacer()
-                        floatingMapControls
+                // Top floating controls & Active Guidance (ALWAYS directly hittable — no UIKit sheet blocking!)
+                VStack(spacing: 10) {
+                    HStack(alignment: .top, spacing: 10) {
+                        if let guidance = store.guidance {
+                            ActiveGuidanceOverlay(guidance: guidance)
+                        } else {
+                            topBarControls
+                            Spacer()
+                        }
                     }
                     .padding(.horizontal, 14)
+                    .padding(.top, 8)
+
+                    if store.guidance == nil {
+                        HStack {
+                            Spacer()
+                            floatingMapControls
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                    Spacer()
                 }
+                .zIndex(2)
+
+                // 120Hz Interactive Bottom Sheet in-ZStack (zero modal conflicts!)
+                interactiveBottomSheet(height: liveHeight, totalHeight: maxH)
+                    .zIndex(3)
             }
         }
         .onChange(of: store.requestDeviatedLinesFilterTrigger) { _, _ in
             selectedTab = .allLines
             onlyDeviatedLines = true
-            sheetDetent = .large
+            withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.86)) {
+                sheetSnap = .expanded
+            }
+        }
+        .onChange(of: store.guidance?.option.id) { _, newVal in
+            if newVal != nil {
+                withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.86)) {
+                    sheetSnap = .collapsed
+                }
+            }
         }
         .onChange(of: store.cameraFocusRequest?.id) { _, _ in
             guard let coords = store.cameraFocusRequest?.coordinates, !coords.isEmpty else { return }
-            withAnimation(.easeInOut(duration: 0.45)) {
+            withAnimation(.easeInOut(duration: 0.28)) {
                 cameraPosition = regionFitting(coords)
             }
         }
-        .sheet(isPresented: $isSheetPresented) {
-            HomeBottomSheetContent(
-                sheetDetent: $sheetDetent,
-                selectedTab: $selectedTab,
-                onlyDeviatedLines: $onlyDeviatedLines
-            )
-            .presentationDetents([.height(124), .medium, .large], selection: $sheetDetent)
-            .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-            .presentationCornerRadius(26)
-            .presentationDragIndicator(.visible)
-            .interactiveDismissDisabled()
-            .sheet(item: Binding(
-                get: { store.activeModal },
-                set: { store.activeModal = $0 }
-            )) { route in
-                modalContent(for: route)
-            }
+        .sheet(item: Binding(
+            get: { store.activeModal },
+            set: { store.activeModal = $0 }
+        )) { route in
+            modalContent(for: route)
         }
+    }
+
+    private func snapHeight(_ snap: SheetSnap, totalHeight: CGFloat) -> CGFloat {
+        switch snap {
+        case .collapsed: return 124
+        case .medium: return max(280, totalHeight * 0.45)
+        case .expanded: return totalHeight * 0.86
+        }
+    }
+
+    private func interactiveBottomSheet(height: CGFloat, totalHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            // Drag handle area (120Hz direct drag tracking)
+            VStack(spacing: 0) {
+                Capsule()
+                    .fill(Color.secondary.opacity(0.4))
+                    .frame(width: 40, height: 5)
+                    .padding(.top, 9)
+                    .padding(.bottom, 6)
+            }
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 6)
+                    .updating($sheetDragY) { value, state, _ in
+                        state = value.translation.height
+                    }
+                    .onEnded { value in
+                        let projected = snapHeight(sheetSnap, totalHeight: totalHeight) - value.predictedEndTranslation.height
+                        let collapsedH = snapHeight(.collapsed, totalHeight: totalHeight)
+                        let mediumH = snapHeight(.medium, totalHeight: totalHeight)
+                        let expandedH = snapHeight(.expanded, totalHeight: totalHeight)
+
+                        let target: SheetSnap
+                        if projected < (collapsedH + mediumH) / 2 {
+                            target = .collapsed
+                        } else if projected < (mediumH + expandedH) / 2 {
+                            target = .medium
+                        } else {
+                            target = .expanded
+                        }
+                        withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.86)) {
+                            sheetSnap = target
+                        }
+                    }
+            )
+
+            HomeBottomSheetContent(
+                selectedTab: $selectedTab,
+                onlyDeviatedLines: $onlyDeviatedLines,
+                isCollapsed: sheetSnap == .collapsed,
+                onExpandRequest: {
+                    withAnimation(.interactiveSpring(response: 0.26, dampingFraction: 0.86)) {
+                        sheetSnap = .expanded
+                    }
+                }
+            )
+        }
+        .frame(height: height, alignment: .top)
+        .frame(maxWidth: .infinity)
+        .background(Color(.systemGroupedBackground))
+        .clipShape(UnevenRoundedRectangle(topLeadingRadius: 26, bottomLeadingRadius: 0, bottomTrailingRadius: 0, topTrailingRadius: 26, style: .continuous))
+        .shadow(color: .black.opacity(0.18), radius: 18, y: -4)
+        .ignoresSafeArea(edges: .bottom)
     }
 
     // MARK: - Top Bar & Floating Controls (Liquid Glass grouped)
@@ -111,8 +174,9 @@ struct HomeMapView: View {
             } label: {
                 Image(systemName: "line.3.horizontal")
                     .font(.system(size: 16, weight: .bold))
-                    .frame(width: 42, height: 42)
+                    .frame(width: 44, height: 44)
                     .deviatoGlassCircle(interactive: true)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Apri menu e impostazioni")
@@ -133,7 +197,7 @@ struct HomeMapView: View {
             }
             if store.selectedLineStatus != nil {
                 Button {
-                    withAnimation(.snappy) {
+                    withAnimation(.snappy(duration: 0.22)) {
                         store.clearSelectedLine()
                     }
                 } label: {
@@ -195,7 +259,7 @@ struct HomeMapView: View {
             .accessibilityLabel("Aggiorna dati GTT")
 
             Button {
-                withAnimation(.snappy) {
+                withAnimation(.snappy(duration: 0.22)) {
                     store.mapStyleChoice = store.mapStyleChoice == .standard ? .hybrid : .standard
                 }
             } label: {
@@ -209,7 +273,7 @@ struct HomeMapView: View {
         }
     }
 
-    // MARK: - Apple MapKit Layer
+    // MARK: - Apple MapKit Layer (Zero-allocation precomputed polylines + Multi-line live buses!)
 
     private var activeMapStyle: MapStyle {
         switch store.mapStyleChoice {
@@ -224,28 +288,44 @@ struct HomeMapView: View {
         Map(position: $cameraPosition) {
             UserAnnotation()
 
-            // Active trip or guidance polylines (real GTFS road shapes + MKDirections walk paths).
             if let trip = store.guidance?.option ?? store.selectedTripOption {
-                ForEach(trip.legs) { leg in
-                    tripLegPolyline(leg)
+                // 1. UNDERLAY: Full end-to-end bus route shapes in subtle opacity (0.24)
+                ForEach(store.fullRouteBackgroundLines) { line in
+                    MapPolyline(coordinates: line.coordinates)
+                        .stroke(
+                            line.color.opacity(line.opacity),
+                            style: StrokeStyle(lineWidth: line.lineWidth, lineCap: .round, lineJoin: .round)
+                        )
                 }
 
-                // Boarding & transfer stop markers (ordered under callout badges).
+                // 2. OVERLAY: User's actual transit segments & MKDirections walk legs in vivid distinct colors
+                ForEach(store.activeTripSegmentLines) { line in
+                    if line.isDashed {
+                        MapPolyline(coordinates: line.coordinates)
+                            .stroke(
+                                line.color.opacity(line.opacity),
+                                style: StrokeStyle(lineWidth: line.lineWidth, lineCap: .round, dash: [6, 7])
+                            )
+                    } else {
+                        MapPolyline(coordinates: line.coordinates)
+                            .stroke(
+                                line.color.opacity(line.opacity),
+                                style: StrokeStyle(lineWidth: line.lineWidth, lineCap: .round, lineJoin: .round)
+                            )
+                    }
+                }
+
+                // 3. Boarding & transfer stop annotations
                 ForEach(Array(trip.legs.enumerated()), id: \.element.id) { idx, leg in
                     tripLegAnnotations(idx: idx, leg: leg, totalLegs: trip.legs.count)
                 }
             } else if let lineStatus = store.selectedLineStatus {
-                // Selected line full route shapes.
                 ForEach(filteredShapes(lineStatus)) { shape in
                     lineShapePolyline(shape)
                 }
-
-                // Deviation overlays in red.
                 ForEach(lineStatus.reports) { report in
                     deviationReportPolyline(report)
                 }
-
-                // Stop markers for active direction.
                 if let primaryShape = filteredShapes(lineStatus).first {
                     let skipped = lineStatus.allSkippedStopIds
                     ForEach(primaryShape.stops) { stop in
@@ -271,19 +351,24 @@ struct HomeMapView: View {
                 }
             }
 
-            // Live vehicles overlay (Bus / Tram).
+            // 4. ALL LIVE BUSES/TRAMS across every line in the active trip (or inspected line)!
             ForEach(store.liveVehicles) { vehicle in
-                Annotation(vehicle.vehicleId, coordinate: vehicle.coordinate.clCoordinate) {
+                let norm = RouteKeyNormalizer.normalize(vehicle.routeId)
+                let color = store.tripRouteColorsByNormalizedKey[norm] ?? DeviaToTheme.brandAccent
+                let textColor: Color = (color == DeviaToTheme.brandAccent) ? DeviaToTheme.brandInk : .white
+                Annotation(norm, coordinate: vehicle.coordinate.clCoordinate) {
                     ZStack {
-                        LivePulseDot(color: DeviaToTheme.brandAccent, size: 12)
                         Circle()
-                            .fill(DeviaToTheme.brandAccent)
-                            .frame(width: 24, height: 24)
-                            .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                            .shadow(color: .black.opacity(0.25), radius: 3)
-                        Image(systemName: "bus.fill")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(DeviaToTheme.brandInk)
+                            .fill(color)
+                            .frame(width: 28, height: 28)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 2.2))
+                            .shadow(color: .black.opacity(0.28), radius: 4, y: 1)
+                        Text(norm)
+                            .font(.system(size: 10, weight: .heavy, design: .rounded))
+                            .foregroundStyle(textColor)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.7)
+                            .padding(.horizontal, 2)
                     }
                 }
                 .annotationTitles(.hidden)
@@ -292,29 +377,6 @@ struct HomeMapView: View {
         .mapStyle(activeMapStyle)
         .mapControls {
             MapCompass()
-        }
-    }
-
-    @MapContentBuilder
-    private func tripLegPolyline(_ leg: TripLeg) -> some MapContent {
-        if leg.type == .walk {
-            let walkCoords = store.walkingPolylinesByLegId[leg.id] ?? leg.points.map(\.clCoordinate)
-            if walkCoords.count >= 2 {
-                MapPolyline(coordinates: walkCoords)
-                    .stroke(
-                        Color.secondary.opacity(0.85),
-                        style: StrokeStyle(lineWidth: 4, lineCap: .round, dash: [6, 7])
-                    )
-            }
-        } else if leg.points.count >= 2 {
-            let palette = DeviaToTheme.lineColors(
-                hex: leg.line?.colorHex,
-                isMetro: leg.line?.isMetro ?? false,
-                isTram: leg.line?.isTram ?? false
-            )
-            let strokeColor = leg.hasDeviation ? DeviaToTheme.statusAlertRed : palette.background
-            MapPolyline(coordinates: leg.points.map(\.clCoordinate))
-                .stroke(strokeColor, style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round))
         }
     }
 
@@ -430,7 +492,7 @@ struct HomeMapView: View {
     }
 }
 
-// MARK: - Persistent Native Bottom Sheet
+// MARK: - Bottom Sheet Content
 
 enum HomeTab: String, CaseIterable {
     case favorites = "Preferiti"
@@ -439,72 +501,72 @@ enum HomeTab: String, CaseIterable {
 
 private struct HomeBottomSheetContent: View {
     @Environment(AppStore.self) private var store
-    @Binding var sheetDetent: PresentationDetent
     @Binding var selectedTab: HomeTab
     @Binding var onlyDeviatedLines: Bool
+    let isCollapsed: Bool
+    let onExpandRequest: () -> Void
     @State private var lineFilter = ""
     @Namespace private var tabNS
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 12) {
-                // Unified Search Bar + Prominent 1-Tap "Direzioni" CTA + Settings button
-                HStack(spacing: 8) {
-                    Button {
-                        store.activeModal = .settings
-                    } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.subheadline.weight(.bold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 42, height: 42)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Menu e Impostazioni")
-
-                    Button {
-                        store.openDestinationSearch()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Image(systemName: "magnifyingglass")
-                                .foregroundStyle(.secondary)
-                            Text("Dove vuoi andare?")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            Spacer()
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 12)
+        VStack(spacing: 10) {
+            // Search Bar + Direct "Direzioni" CTA + Settings button
+            HStack(spacing: 8) {
+                Button {
+                    store.activeModal = .settings
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 42, height: 42)
                         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        store.activeModal = .tripPlanner
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
-                                .font(.subheadline.weight(.bold))
-                            Text("Direzioni")
-                                .font(.subheadline.weight(.bold))
-                        }
-                        .foregroundStyle(DeviaToTheme.brandInk)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 12)
-                        .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
+                .buttonStyle(.plain)
+                .accessibilityLabel("Menu e Impostazioni")
 
-                // Animated matchedGeometryEffect segmented bar
+                Button {
+                    store.openDestinationSearch()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        Text("Dove vuoi andare?")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.activeModal = .tripPlanner
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                            .font(.subheadline.weight(.bold))
+                        Text("Direzioni")
+                            .font(.subheadline.weight(.bold))
+                    }
+                    .foregroundStyle(DeviaToTheme.brandInk)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 12)
+                    .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 16)
+
+            if !isCollapsed {
+                // Fast matchedGeometryEffect tab bar
                 HStack(spacing: 6) {
                     ForEach(HomeTab.allCases, id: \.self) { tab in
                         let isSelected = selectedTab == tab
                         Button {
-                            withAnimation(.snappy(duration: 0.26)) {
+                            withAnimation(.snappy(duration: 0.22)) {
                                 selectedTab = tab
                             }
                         } label: {
@@ -537,12 +599,11 @@ private struct HomeBottomSheetContent: View {
                 }
                 .deviatoSoftScrollEdge()
             }
-            .background(Color(.systemGroupedBackground))
         }
     }
 
     private var favoritesSection: some View {
-        LazyVStack(alignment: .leading, spacing: 18) {
+        LazyVStack(alignment: .leading, spacing: 16) {
             if store.favoritePlaces.isEmpty && store.favoriteStops.isEmpty && store.savedLines.isEmpty {
                 VStack(spacing: 12) {
                     DeviaToLogoView(size: 56)
@@ -564,7 +625,7 @@ private struct HomeBottomSheetContent: View {
                                 .background(DeviaToTheme.brandAccent, in: Capsule())
                         }
                         Button {
-                            withAnimation(.snappy) { selectedTab = .allLines }
+                            withAnimation(.snappy(duration: 0.22)) { selectedTab = .allLines }
                         } label: {
                             Text("Tutte le linee")
                                 .font(.subheadline.weight(.semibold))
@@ -577,7 +638,7 @@ private struct HomeBottomSheetContent: View {
                     .padding(.top, 4)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 26)
+                .padding(.vertical, 24)
                 .padding(.horizontal, 20)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .padding(.horizontal, 16)
@@ -711,7 +772,7 @@ private struct HomeBottomSheetContent: View {
                             .textCase(.uppercase)
                         Spacer()
                         Button("+ Aggiungi") {
-                            withAnimation(.snappy) { selectedTab = .allLines }
+                            withAnimation(.snappy(duration: 0.22)) { selectedTab = .allLines }
                         }
                         .font(.caption.weight(.semibold))
                     }
@@ -722,9 +783,9 @@ private struct HomeBottomSheetContent: View {
                     }
                 }
             }
-
         }
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
+        .padding(.bottom, 28)
     }
 
     private var allLinesSection: some View {
@@ -735,6 +796,7 @@ private struct HomeBottomSheetContent: View {
                 TextField("Filtra linea (es. M1, 4, 15, 72…)", text: $lineFilter)
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
+                    .onTapGesture { onExpandRequest() }
                 if !lineFilter.isEmpty {
                     Button {
                         lineFilter = ""
@@ -752,7 +814,7 @@ private struct HomeBottomSheetContent: View {
 
             HStack {
                 Button {
-                    withAnimation(.snappy) { onlyDeviatedLines.toggle() }
+                    withAnimation(.snappy(duration: 0.22)) { onlyDeviatedLines.toggle() }
                 } label: {
                     Label(
                         onlyDeviatedLines ? "Solo linee deviate (attivo)" : "Mostra solo linee deviate",
@@ -788,7 +850,7 @@ private struct HomeBottomSheetContent: View {
                 }
             }
         }
-        .padding(.bottom, 20)
+        .padding(.bottom, 32)
     }
 
     private var filteredLines: [TransitLine] {

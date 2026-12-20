@@ -45,6 +45,10 @@
     </array>
     <key>LSRequiresIPhoneOS</key>
     <true/>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
+    <key>NSSupportsLiveActivitiesFrequentUpdates</key>
+    <true/>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>DeviaTo usa la tua posizione per mostrarti le fermate GTT vicine e calcolare il percorso migliore.</string>
     <key>UILaunchScreen</key>

@@ -1,149 +1,64 @@
 #if os(iOS)
-import AppIntents
+import ActivityKit
 import DeviaToCore
 import SwiftUI
 import WidgetKit
 
-// MARK: - App Intents for "Modifica Widget" & Interactive Refresh
-
-enum TurinStopPreset: String, AppEnum, Sendable {
-    case fromApp
-    case portaNuova
-    case politecnico
-    case portaSusa
-    case xviiiDicembre
-    case laTorre
-
-    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Fermata"
-
-    static let caseDisplayRepresentations: [TurinStopPreset: DisplayRepresentation] = [
-        .fromApp: "Fermata preferita dall'app",
-        .portaNuova: "Porta Nuova (Palina 40)",
-        .politecnico: "Politecnico (Palina 3283)",
-        .portaSusa: "Porta Susa (Palina 1297)",
-        .xviiiDicembre: "XVIII Dicembre (Palina 29)",
-        .laTorre: "La Torre · Nichelino (Palina 918)",
-    ]
-
-    var info: (code: String, name: String)? {
-        switch self {
-        case .fromApp: return nil
-        case .portaNuova: return ("40", "Porta Nuova")
-        case .politecnico: return ("3283", "Politecnico")
-        case .portaSusa: return ("1297", "Porta Susa")
-        case .xviiiDicembre: return ("29", "XVIII Dicembre")
-        case .laTorre: return ("918", "La Torre")
-        }
-    }
-}
-
-struct SelectStopWidgetIntent: WidgetConfigurationIntent {
-    static let title: LocalizedStringResource = "Fermata GTT"
-    static let description = IntentDescription("Scegli una fermata GTT o inserisci il numero di palina.")
-
-    @Parameter(title: "Fermata", default: .fromApp)
-    var presetStop: TurinStopPreset
-
-    @Parameter(title: "Oppure n° palina (es. 40)", default: "")
-    var customPalina: String
-}
-
-struct RefreshStopWidgetIntent: AppIntent {
-    static let title: LocalizedStringResource = "Aggiorna fermata"
-    static let description = IntentDescription("Aggiorna gli arrivi GTT in tempo reale.")
-
-    func perform() async throws -> some IntentResult {
-        WidgetCenter.shared.reloadAllTimelines()
-        return .result()
-    }
-}
-
-// MARK: - Timeline Entry & Provider
+// MARK: - StaticConfiguration Timeline Provider (works 100% with xtool — no AppIntents metadata needed!)
 
 struct DeviatoWidgetEntry: TimelineEntry {
     let date: Date
-    let stop: WidgetStopPayload?
+    let stop: WidgetStopPayload
 }
 
-struct DeviatoWidgetProvider: AppIntentTimelineProvider {
+struct DeviatoWidgetProvider: TimelineProvider {
     private let liveClient = GTTLiveClient()
 
     func placeholder(in context: Context) -> DeviatoWidgetEntry {
         DeviatoWidgetEntry(date: .now, stop: Self.samplePayload)
     }
 
-    func snapshot(for configuration: SelectStopWidgetIntent, in context: Context) async -> DeviatoWidgetEntry {
-        if let resolved = resolveTargetStop(for: configuration) {
-            return DeviatoWidgetEntry(date: .now, stop: resolved)
-        }
-        return DeviatoWidgetEntry(date: .now, stop: Self.samplePayload)
+    func getSnapshot(in context: Context, completion: @escaping (DeviatoWidgetEntry) -> Void) {
+        let stop = loadAppGroupStop() ?? Self.samplePayload
+        completion(DeviatoWidgetEntry(date: .now, stop: stop))
     }
 
-    func timeline(for configuration: SelectStopWidgetIntent, in context: Context) async -> Timeline<DeviatoWidgetEntry> {
-        guard let target = resolveTargetStop(for: configuration) else {
-            let next = Calendar.current.date(byAdding: .minute, value: 15, to: .now) ?? .now
-            return Timeline(entries: [DeviatoWidgetEntry(date: .now, stop: nil)], policy: .after(next))
-        }
-
+    func getTimeline(in context: Context, completion: @escaping (Timeline<DeviatoWidgetEntry>) -> Void) {
+        let target = loadAppGroupStop() ?? Self.defaultTurinStop
         let palina = (target.code?.isEmpty == false ? target.code : nil) ?? target.id
-        var finalPayload = target
+        nonisolated(unsafe) let finish = completion
 
-        if let response = try? await liveClient.fetchStopArrivals(stopCode: palina, stopId: target.id) {
-            let now = Date()
-            let liveItems: [WidgetArrivalItem] = response.lines.prefix(5).compactMap { lineArr in
-                guard let next = lineArr.nextArrival else { return nil }
-                let isMetro = RouteKeyNormalizer.normalize(lineArr.linea) == "M1"
-                return WidgetArrivalItem(
-                    line: lineArr.linea,
-                    direction: lineArr.direzioneBreve ?? lineArr.direzione,
-                    eta: next.etaLabel(from: now),
-                    orario: next.orario,
-                    isRealtime: isMetro ? false : next.isRealtime
-                )
+        Task {
+            var finalPayload = target
+            if let response = try? await liveClient.fetchStopArrivals(stopCode: palina, stopId: target.id) {
+                let now = Date()
+                let liveItems: [WidgetArrivalItem] = response.lines.prefix(5).compactMap { lineArr in
+                    guard let next = lineArr.nextArrival else { return nil }
+                    let isMetro = RouteKeyNormalizer.normalize(lineArr.linea) == "M1"
+                    return WidgetArrivalItem(
+                        line: lineArr.linea,
+                        direction: lineArr.direzioneBreve ?? lineArr.direzione,
+                        eta: next.etaLabel(from: now),
+                        orario: next.orario,
+                        isRealtime: isMetro ? false : next.isRealtime
+                    )
+                }
+                if !liveItems.isEmpty {
+                    finalPayload = WidgetStopPayload(
+                        id: target.id,
+                        name: target.name,
+                        code: target.code,
+                        lines: response.lines.map(\.linea),
+                        updatedAt: Date().ISO8601Format(),
+                        arrivals: liveItems
+                    )
+                }
             }
-            if !liveItems.isEmpty {
-                finalPayload = WidgetStopPayload(
-                    id: target.id,
-                    name: target.name,
-                    code: target.code,
-                    lines: response.lines.map(\.linea),
-                    updatedAt: Date().ISO8601Format(),
-                    arrivals: liveItems
-                )
-            }
-        }
 
-        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 5, to: .now) ?? .now
-        return Timeline(entries: [DeviatoWidgetEntry(date: .now, stop: finalPayload)], policy: .after(nextRefresh))
-    }
-
-    private func resolveTargetStop(for config: SelectStopWidgetIntent) -> WidgetStopPayload? {
-        let trimmedCustom = config.customPalina.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedCustom.isEmpty {
-            return WidgetStopPayload(
-                id: trimmedCustom,
-                name: "Palina \(trimmedCustom)",
-                code: trimmedCustom,
-                lines: nil,
-                updatedAt: nil,
-                arrivals: []
-            )
+            let nextRefresh = Calendar.current.date(byAdding: .minute, value: 5, to: .now) ?? .now
+            let entry = DeviatoWidgetEntry(date: .now, stop: finalPayload)
+            finish(Timeline(entries: [entry], policy: .after(nextRefresh)))
         }
-        if let preset = config.presetStop.info {
-            return WidgetStopPayload(
-                id: preset.code,
-                name: preset.name,
-                code: preset.code,
-                lines: nil,
-                updatedAt: nil,
-                arrivals: []
-            )
-        }
-        if let cached = loadAppGroupStop() {
-            return cached
-        }
-        // Sensible default so the widget is immediately alive on first add (editable via "Modifica Widget").
-        return WidgetStopPayload(id: "40", name: "Porta Nuova", code: "40", lines: ["4", "15"], updatedAt: nil, arrivals: [])
     }
 
     private func loadAppGroupStop() -> WidgetStopPayload? {
@@ -154,6 +69,15 @@ struct DeviatoWidgetProvider: AppIntentTimelineProvider {
         }
         return payload
     }
+
+    private static let defaultTurinStop = WidgetStopPayload(
+        id: "40",
+        name: "Porta Nuova",
+        code: "40",
+        lines: ["4", "15"],
+        updatedAt: nil,
+        arrivals: []
+    )
 
     private static let samplePayload = WidgetStopPayload(
         id: "40",
@@ -168,12 +92,23 @@ struct DeviatoWidgetProvider: AppIntentTimelineProvider {
     )
 }
 
-// MARK: - Widget UI
+// MARK: - Stop Widget UI
 
 private enum WidgetPalette {
     static let brandYellow = Color(red: 245.0 / 255.0, green: 180.0 / 255.0, blue: 0.0)
     static let brandInk = Color(red: 0.05, green: 0.05, blue: 0.05)
     static let liveGreen = Color(red: 52.0 / 255.0, green: 199.0 / 255.0, blue: 89.0 / 255.0)
+    static let progressBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0)
+
+    static func color(fromHex hex: String) -> Color {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+        guard cleaned.count == 6, let val = UInt64(cleaned, radix: 16) else { return progressBlue }
+        return Color(
+            red: Double((val >> 16) & 0xFF) / 255.0,
+            green: Double((val >> 8) & 0xFF) / 255.0,
+            blue: Double(val & 0xFF) / 255.0
+        )
+    }
 }
 
 struct DeviatoWidgetView: View {
@@ -198,31 +133,24 @@ struct DeviatoWidgetView: View {
     }
 
     private var deepLinkURL: URL? {
-        guard let stop = entry.stop else { return URL(string: "deviato://home") }
-        let code = stop.code ?? stop.id
+        let code = entry.stop.code ?? entry.stop.id
         return URL(string: "deviato://stop?code=\(code)")
     }
 
     private var smallView: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Circle()
                     .fill(WidgetPalette.brandYellow)
                     .frame(width: 8, height: 8)
-                Text(entry.stop?.name ?? "DeviaTo")
+                Text(entry.stop.name)
                     .font(.caption.weight(.bold))
                     .lineLimit(1)
                 Spacer(minLength: 2)
-                Button(intent: RefreshStopWidgetIntent()) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
             }
 
-            if let stop = entry.stop, !stop.arrivals.isEmpty {
-                ForEach(stop.arrivals.prefix(3)) { item in
+            if !entry.stop.arrivals.isEmpty {
+                ForEach(entry.stop.arrivals.prefix(3)) { item in
                     HStack(spacing: 6) {
                         Text(item.line)
                             .font(.system(size: 11, weight: .heavy, design: .rounded))
@@ -239,10 +167,10 @@ struct DeviatoWidgetView: View {
                 }
             } else {
                 Spacer()
-                Text("Tieni premuto → Modifica Widget per scegliere la palina")
+                Text("Palina \(entry.stop.code ?? entry.stop.id) · Tocca per aprire")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .lineLimit(3)
+                    .lineLimit(2)
             }
             Spacer(minLength: 0)
         }
@@ -250,40 +178,35 @@ struct DeviatoWidgetView: View {
 
     private var mediumView: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                HStack(spacing: 6) {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(WidgetPalette.brandYellow)
-                        .frame(width: 22, height: 22)
-                        .overlay(
-                            Image(systemName: "bus.fill")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(WidgetPalette.brandInk)
-                        )
-                    VStack(alignment: .leading, spacing: 0) {
-                        Text(entry.stop?.name ?? "Scegli fermata")
-                            .font(.subheadline.weight(.bold))
-                            .lineLimit(1)
-                        if let code = entry.stop?.code {
-                            Text("Palina \(code) · Torino GTT")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(WidgetPalette.brandYellow)
+                    .frame(width: 24, height: 24)
+                    .overlay(
+                        Image(systemName: "bus.fill")
+                            .font(.system(size: 12, weight: .bold))
+                            .foregroundStyle(WidgetPalette.brandInk)
+                    )
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(entry.stop.name)
+                        .font(.subheadline.weight(.bold))
+                        .lineLimit(1)
+                    if let code = entry.stop.code {
+                        Text("Palina \(code) · Torino GTT")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
-                Button(intent: RefreshStopWidgetIntent()) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.caption.weight(.semibold))
-                        .padding(6)
-                        .background(Color.secondary.opacity(0.14), in: Circle())
-                }
-                .buttonStyle(.plain)
+                Text(TimeFormatterUtil.hhmm(entry.date))
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
             }
 
-            if let stop = entry.stop, !stop.arrivals.isEmpty {
+            if !entry.stop.arrivals.isEmpty {
                 VStack(spacing: 5) {
-                    ForEach(stop.arrivals.prefix(3)) { item in
+                    ForEach(entry.stop.arrivals.prefix(3)) { item in
                         HStack(spacing: 8) {
                             Text(item.line)
                                 .font(.system(size: 12, weight: .heavy, design: .rounded))
@@ -311,7 +234,7 @@ struct DeviatoWidgetView: View {
                     }
                 }
             } else {
-                Text("Nessun passaggio imminente · Tieni premuto per cambiare palina")
+                Text("Nessun passaggio imminente · Tocca per aggiornare nell'app")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -321,11 +244,11 @@ struct DeviatoWidgetView: View {
 
     private var lockScreenView: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(entry.stop?.name ?? "DeviaTo")
+            Text(entry.stop.name)
                 .font(.caption2.weight(.bold))
                 .lineLimit(1)
-            if let stop = entry.stop, !stop.arrivals.isEmpty {
-                ForEach(stop.arrivals.prefix(2)) { item in
+            if !entry.stop.arrivals.isEmpty {
+                ForEach(entry.stop.arrivals.prefix(2)) { item in
                     HStack {
                         Text("\(item.line) \(item.direction)")
                             .font(.caption2)
@@ -337,9 +260,129 @@ struct DeviatoWidgetView: View {
                     }
                 }
             } else {
-                Text("Modifica widget per palina")
+                Text("Palina \(entry.stop.code ?? entry.stop.id)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+struct DeviatoStopWidget: Widget {
+    let kind = "DeviatoStopWidget"
+
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: kind, provider: DeviatoWidgetProvider()) { entry in
+            DeviatoWidgetView(entry: entry)
+        }
+        .configurationDisplayName("Fermata GTT Live")
+        .description("Passaggi in tempo reale della tua palina GTT preferita.")
+        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
+    }
+}
+
+// MARK: - Google Maps-Style Live Activity (Lock Screen + Dynamic Island, zero push spam!)
+
+struct DeviatoGuidanceLiveActivity: Widget {
+    var body: some WidgetConfiguration {
+        ActivityConfiguration(for: DeviatoGuidanceAttributes.self) { context in
+            let accent = WidgetPalette.color(fromHex: context.state.legColorHex)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(context.state.headline)
+                            .font(.headline.weight(.bold))
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text("Arrivo \(context.state.arrivalTimeLabel) · \(context.attributes.destinationName)")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.78))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Text(context.state.lineShortName)
+                        .font(.system(size: 13, weight: .heavy, design: .rounded))
+                        .foregroundStyle(WidgetPalette.brandInk)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(WidgetPalette.brandYellow, in: Capsule())
+                }
+
+                // Google Maps-style transit progress bar
+                GeometryReader { geo in
+                    let pct = max(0.06, min(1.0, context.state.progress))
+                    let barWidth = geo.size.width
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(.white.opacity(0.22))
+                            .frame(height: 6)
+                        Capsule()
+                            .fill(accent)
+                            .frame(width: barWidth * pct, height: 6)
+                        Circle()
+                            .fill(.white)
+                            .frame(width: 22, height: 22)
+                            .overlay(
+                                Image(systemName: context.state.isWalk ? "figure.walk" : "location.north.fill")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundStyle(accent)
+                                    .rotationEffect(.degrees(context.state.isWalk ? 0 : 90))
+                            )
+                            .offset(x: max(0, min(barWidth - 22, barWidth * pct - 11)))
+                    }
+                }
+                .frame(height: 22)
+
+                Text(context.state.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.7))
+                    .lineLimit(1)
+            }
+            .padding(16)
+            .widgetURL(URL(string: "deviato://guidance"))
+            .activityBackgroundTint(Color(red: 0.11, green: 0.12, blue: 0.14))
+            .activitySystemActionForegroundColor(.white)
+        } dynamicIsland: { context in
+            let accent = WidgetPalette.color(fromHex: context.state.legColorHex)
+            return DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) {
+                    Text(context.state.lineShortName)
+                        .font(.caption.weight(.heavy))
+                        .foregroundStyle(WidgetPalette.brandInk)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(WidgetPalette.brandYellow, in: Capsule())
+                }
+                DynamicIslandExpandedRegion(.trailing) {
+                    Text("Arr. \(context.state.arrivalTimeLabel)")
+                        .font(.caption.weight(.semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                }
+                DynamicIslandExpandedRegion(.bottom) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(context.state.headline)
+                            .font(.subheadline.weight(.bold))
+                            .lineLimit(1)
+                        ProgressView(value: max(0.05, min(1.0, context.state.progress)))
+                            .tint(accent)
+                        Text(context.state.subtitle)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            } compactLeading: {
+                Text(context.state.lineShortName)
+                    .font(.caption2.weight(.heavy))
+                    .foregroundStyle(WidgetPalette.brandYellow)
+            } compactTrailing: {
+                Text(context.state.arrivalTimeLabel)
+                    .font(.caption2.weight(.semibold))
+                    .monospacedDigit()
+            } minimal: {
+                Image(systemName: context.state.isWalk ? "figure.walk" : "bus.fill")
+                    .foregroundStyle(WidgetPalette.brandYellow)
             }
         }
     }
@@ -349,19 +392,7 @@ struct DeviatoWidgetView: View {
 struct DeviatoWidgetBundle: WidgetBundle {
     var body: some Widget {
         DeviatoStopWidget()
-    }
-}
-
-struct DeviatoStopWidget: Widget {
-    let kind = "DeviatoStopWidget"
-
-    var body: some WidgetConfiguration {
-        AppIntentConfiguration(kind: kind, intent: SelectStopWidgetIntent.self, provider: DeviatoWidgetProvider()) { entry in
-            DeviatoWidgetView(entry: entry)
-        }
-        .configurationDisplayName("Fermata GTT Live")
-        .description("Passaggi in tempo reale della tua palina GTT preferita.")
-        .supportedFamilies([.systemSmall, .systemMedium, .accessoryRectangular])
+        DeviatoGuidanceLiveActivity()
     }
 }
 #else

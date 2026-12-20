@@ -1,4 +1,5 @@
 #if os(iOS)
+import ActivityKit
 import CoreLocation
 import DeviaToCore
 import Foundation
@@ -10,75 +11,120 @@ import UserNotifications
 import WidgetKit
 #endif
 
-// MARK: - Interactive iOS Notification Bridge
+// MARK: - Silent Google Maps-Style Live Activity Manager + Transfer-Only Proximity Alert
 
-enum GuidanceNotificationManager {
-    static let categoryId = "DEVIATO_GUIDANCE"
-    static let actionNext = "GUIDANCE_NEXT"
-    static let actionStop = "GUIDANCE_STOP"
-    static let notificationId = "deviato_active_guidance"
-
-    static func registerCategories() {
-        let next = UNNotificationAction(
-            identifier: actionNext,
-            title: "Tappa successiva ›",
-            options: []
-        )
-        let stop = UNNotificationAction(
-            identifier: actionStop,
-            title: "Termina guida",
-            options: [.destructive]
-        )
-        let category = UNNotificationCategory(
-            identifier: categoryId,
-            actions: [next, stop],
-            intentIdentifiers: [],
-            options: []
-        )
-        UNUserNotificationCenter.current().setNotificationCategories([category])
+enum GuidanceLiveActivityManager {
+    static func start(option: TripOption, stepIndex: Int) {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let dest = option.legs.last?.toName ?? "Destinazione"
+        let summary = option.transitLegs.compactMap { $0.line?.shortName }.joined(separator: " → ")
+        let attributes = DeviatoGuidanceAttributes(destinationName: dest, routeSummary: summary)
+        let state = buildState(option: option, stepIndex: stepIndex)
+        Task {
+            // End any previous guidance Live Activity cleanly before starting the new one.
+            for existing in Activity<DeviatoGuidanceAttributes>.activities {
+                await existing.end(nil, dismissalPolicy: .immediate)
+            }
+            _ = try? Activity.request(
+                attributes: attributes,
+                content: ActivityContent(state: state, staleDate: nil),
+                pushType: nil
+            )
+        }
     }
 
     static func update(option: TripOption, stepIndex: Int) {
-        guard stepIndex >= 0, stepIndex < option.legs.count else { return }
+        let state = buildState(option: option, stepIndex: stepIndex)
+        Task {
+            for activity in Activity<DeviatoGuidanceAttributes>.activities {
+                await activity.update(ActivityContent(state: state, staleDate: nil))
+            }
+        }
+    }
+
+    static func end() {
+        Task {
+            for activity in Activity<DeviatoGuidanceAttributes>.activities {
+                await activity.end(nil, dismissalPolicy: .immediate)
+            }
+        }
+    }
+
+    /// Fires ONE local notification ONLY when the user physically approaches a transfer stop (< 120 m).
+    static func notifyApproachingTransfer(stopName: String, nextLineName: String, palinaCode: String?) {
         let center = UNUserNotificationCenter.current()
         Task {
             let settings = await center.notificationSettings()
             if settings.authorizationStatus == .notDetermined {
                 _ = try? await center.requestAuthorization(options: [.alert, .sound])
             }
-            let leg = option.legs[stepIndex]
             let content = UNMutableNotificationContent()
-            if leg.type == .walk {
-                content.title = "🚶 Cammina verso \(leg.toName)"
-                content.body = "\(Int(leg.distanceMeters.rounded())) m · ~\(leg.durationMinutes) min (tappa \(stepIndex + 1)/\(option.legs.count))"
-            } else {
-                let lineName = leg.line?.shortName ?? "Linea"
-                let palina = leg.fromStop?.code.map { " (palina \($0))" } ?? ""
-                let dir = leg.headsign.map { " verso \($0)" } ?? ""
-                content.title = "\(lineName)\(dir)"
-                var detail = "Sali a \(leg.fromName)\(palina) · Scendi a \(leg.toName)"
-                if let dep = leg.departureTimeLabel {
-                    detail += " · \(dep)"
-                }
-                if let check = leg.transferCheck, let margin = check.marginMinutes {
-                    detail += " · cambio \(margin >= 0 ? "+\(margin) min" : "perso")"
-                }
-                content.body = detail
-            }
-            content.categoryIdentifier = categoryId
+            content.title = "Cambio imminente a \(stopName)"
+            let palina = palinaCode.map { " (Palina \($0))" } ?? ""
+            content.body = "Scendi qui e prendi la linea \(nextLineName)\(palina)."
+            content.sound = .default
             content.interruptionLevel = .timeSensitive
 
-            let req = UNNotificationRequest(identifier: notificationId, content: content, trigger: nil)
-            center.removeDeliveredNotifications(withIdentifiers: [notificationId])
+            let req = UNNotificationRequest(identifier: "deviato_transfer_\(stopName)", content: content, trigger: nil)
             try? await center.add(req)
         }
     }
 
-    static func clear() {
-        let center = UNUserNotificationCenter.current()
-        center.removePendingNotificationRequests(withIdentifiers: [notificationId])
-        center.removeDeliveredNotifications(withIdentifiers: [notificationId])
+    private static func buildState(option: TripOption, stepIndex: Int) -> DeviatoGuidanceAttributes.ContentState {
+        let safeIdx = max(0, min(stepIndex, max(0, option.legs.count - 1)))
+        let leg = option.legs[safeIdx]
+        let total = max(1, option.legs.count)
+        let progress = Double(safeIdx + 1) / Double(total)
+        let arrLabel = option.arrivalTime.map { TimeFormatterUtil.hhmm($0) } ?? "--:--"
+
+        // Find transit index for consistent color.
+        var transitIdx = 0
+        for (i, l) in option.legs.enumerated() where l.type == .transit {
+            if i == safeIdx { break }
+            transitIdx += 1
+        }
+
+        if leg.type == .walk {
+            return DeviatoGuidanceAttributes.ContentState(
+                stepIndex: safeIdx,
+                totalSteps: total,
+                progress: progress,
+                lineShortName: "Piedi",
+                headline: "Cammina \(leg.durationMinutes) min · \(leg.toName)",
+                subtitle: "\(Int(leg.distanceMeters.rounded())) m · Tappa \(safeIdx + 1) di \(total)",
+                arrivalTimeLabel: arrLabel,
+                isWalk: true,
+                legColorHex: "64748B"
+            )
+        } else {
+            let lineName = leg.line?.shortName ?? "GTT"
+            let palina = leg.fromStop?.code.map { " (\($0))" } ?? ""
+            let dep = leg.departureTimeLabel.map { " · \($0)" } ?? ""
+            let colorHex = DeviaToTheme.tripLegColor(transitIndex: transitIdx, line: leg.line, hasDeviation: leg.hasDeviation).hex
+            return DeviatoGuidanceAttributes.ContentState(
+                stepIndex: safeIdx,
+                totalSteps: total,
+                progress: progress,
+                lineShortName: lineName,
+                headline: "\(lineName) → \(leg.toName)",
+                subtitle: "Sali a \(leg.fromName)\(palina)\(dep)",
+                arrivalTimeLabel: arrLabel,
+                isWalk: false,
+                legColorHex: colorHex
+            )
+        }
     }
+}
+
+// MARK: - Precomputed Map Overlays (zero allocations during 120Hz Map pan/zoom!)
+
+struct PrecomputedMapLine: Identifiable {
+    let id: String
+    let coordinates: [CLLocationCoordinate2D]
+    let color: Color
+    let lineWidth: CGFloat
+    let opacity: Double
+    let isDashed: Bool
 }
 
 // MARK: - Active Guidance State
@@ -140,7 +186,7 @@ enum MapStyleChoice: String, CaseIterable, Hashable {
     case hybrid
 }
 
-struct PlaceSelection: Equatable, Identifiable {
+struct PlaceSelection: Equatable, Identifiable, Hashable {
     let id: String
     let name: String
     let subtitle: String?
@@ -172,9 +218,8 @@ final class AppStore {
     var favoritePlaces: [SavedPlace] = []
     var recentPlaces: [SavedPlace] = []
     var widgetStopId: String?
-    var savedJourneys: [SavedJourney] = []
 
-    // User-customizable Settings (with Marco's requested defaults)
+    // User-customizable Settings
     var showFavoritePlacesInSearch: Bool = true {
         didSet { UserDefaults.standard.set(showFavoritePlacesInSearch, forKey: showFavPlacesKey) }
     }
@@ -197,6 +242,11 @@ final class AppStore {
     var liveVehicles: [VehicleObservation] = []
     var liveFeedOff = false
 
+    // Precomputed map polylines for 120Hz smooth panning
+    var fullRouteBackgroundLines: [PrecomputedMapLine] = []
+    var activeTripSegmentLines: [PrecomputedMapLine] = []
+    var tripRouteColorsByNormalizedKey: [String: Color] = [:]
+
     // Trip planning
     var originPlace: PlaceSelection?
     var destinationPlace: PlaceSelection?
@@ -210,14 +260,11 @@ final class AppStore {
 
     // Active persistent guidance
     var guidance: ActiveGuidanceState?
+    private var notifiedTransferStopIds: Set<String> = []
 
-    // Active modal sheet on top of HomeMapView
+    // Single clean root modal sheet
     var activeModal: SelectedSheetRoute?
-
-    // Pending home filter action (e.g. from Settings -> "Linee deviate di oggi")
     var requestDeviatedLinesFilterTrigger = 0
-
-    // Camera trigger
     var cameraFocusRequest: (coordinates: [GeoCoordinate], id: UUID)?
 
     private let locationManager = CLLocationManager()
@@ -229,7 +276,6 @@ final class AppStore {
     private let favoriteStopsKey = "deviato_favorite_stops_v2"
     private let favoritePlacesKey = "deviato_favorite_places_v2"
     private let recentPlacesKey = "deviato_recent_places_v2"
-    private let savedJourneysKey = "deviato_saved_journeys_v2"
     private let widgetStopIdKey = "deviato_widget_stop_id_v2"
     private let showFavPlacesKey = "deviato_setting_show_fav_places"
     private let showHistoryKey = "deviato_setting_show_history"
@@ -248,14 +294,37 @@ final class AppStore {
     private func configureLocation() {
         locationDelegate.onUpdate = { [weak self] coord in
             Task { @MainActor in
-                self?.userCoordinate = coord
-                self?.hasLiveLocation = true
+                guard let self else { return }
+                self.userCoordinate = coord
+                self.hasLiveLocation = true
+                self.checkTransferProximity(userCoord: coord)
             }
         }
         locationManager.delegate = locationDelegate
-        locationManager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        locationManager.desiredAccuracy = kCLLocationAccuracyBest
         locationManager.requestWhenInUseAuthorization()
         locationManager.startUpdatingLocation()
+    }
+
+    private func checkTransferProximity(userCoord: GeoCoordinate) {
+        guard let g = guidance,
+              let curLeg = g.currentLeg,
+              curLeg.type == .transit,
+              let alightStop = curLeg.toStop else { return }
+
+        // Check if there is a subsequent transit leg (a transfer!).
+        let remaining = g.option.legs.dropFirst(g.currentStepIndex + 1)
+        guard let nextTransit = remaining.first(where: { $0.type == .transit }),
+              let nextLineName = nextTransit.line?.shortName else { return }
+
+        if userCoord.distance(to: alightStop.coordinate) <= 120.0 && !notifiedTransferStopIds.contains(alightStop.id) {
+            notifiedTransferStopIds.insert(alightStop.id)
+            GuidanceLiveActivityManager.notifyApproachingTransfer(
+                stopName: alightStop.name,
+                nextLineName: nextLineName,
+                palinaCode: nextTransit.fromStop?.code
+            )
+        }
     }
 
     func requestLocationRecenter() {
@@ -271,17 +340,20 @@ final class AppStore {
     func refreshIndex(force: Bool) async {
         isLoadingIndex = true
         indexError = nil
-        do {
-            let idx = try await repository.loadLineIndex(forceRefresh: force)
+        async let idxTask = try? repository.loadLineIndex(forceRefresh: force)
+        async let devTask = repository.loadDeviationsSummary(forceRefresh: force)
+        async let stopsTask = try? repository.loadStopIndex(forceRefresh: force)
+
+        if let idx = await idxTask {
             self.lines = idx.lines
             self.dataUpdatedAt = idx.generatedAt
-        } catch {
+        } else if self.lines.isEmpty {
             self.indexError = "Impossibile caricare l'elenco linee GTT."
         }
-        if let dev = await repository.loadDeviationsSummary(forceRefresh: force) {
+        if let dev = await devTask {
             self.deviationsSummary = dev
         }
-        if let stops = try? await repository.loadStopIndex(forceRefresh: force) {
+        if let stops = await stopsTask {
             self.stopIndex = stops
         }
         isLoadingIndex = false
@@ -306,7 +378,7 @@ final class AppStore {
         }
     }
 
-    // MARK: - Line Inspection & Live Vehicles
+    // MARK: - Line Inspection & Multi-Line Live Vehicles
 
     func selectLineOnMap(_ line: TransitLine) async {
         if let status = try? await repository.loadLineStatus(line: line) {
@@ -330,23 +402,28 @@ final class AppStore {
     func toggleLiveVehicles(for line: TransitLine) {
         showLiveVehicles.toggle()
         if showLiveVehicles {
-            startVehiclePolling(routeId: line.routeId)
+            startVehiclePolling(routeIds: [line.routeId])
         } else {
             stopVehiclePolling()
             liveVehicles = []
         }
     }
 
-    func startVehiclePolling(routeId: String) {
+    /// Polls ALL routes in `routeIds` simultaneously every 15 seconds (e.g. all bus/tram lines in an itinerary).
+    func startVehiclePolling(routeIds: Set<String>) {
         stopVehiclePolling()
+        guard !routeIds.isEmpty else {
+            liveVehicles = []
+            return
+        }
         vehiclePollingTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
-                if let snapshot = try? await self.liveClient.fetchVehicles(routeId: routeId) {
+                if let snapshot = try? await self.liveClient.fetchVehicles(routeIds: routeIds) {
                     self.liveVehicles = snapshot.matching
                     self.liveFeedOff = snapshot.feedIsOff
                 }
-                try? await Task.sleep(for: .seconds(20))
+                try? await Task.sleep(for: .seconds(15))
             }
         }
     }
@@ -400,28 +477,270 @@ final class AppStore {
         activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: nil)
     }
 
-    func openOriginSearch() {
-        activeModal = .unifiedSearch(pickingOrigin: true, savingFavoritePreset: nil)
-    }
-
     func openSearchToAddFavorite(presetLabel: String? = nil) {
         activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: presetLabel ?? "Preferito")
     }
 
-    func applyPlaceSelection(_ place: PlaceSelection, pickingOrigin: Bool) {
+    func applyPlaceSelection(_ place: PlaceSelection, pickingOrigin: Bool, openPlanner: Bool = true) {
         recordRecentPlace(place)
         if pickingOrigin {
             originPlace = place
-            activeModal = .tripPlanner
-            Task { await computeTrips() }
         } else {
             destinationPlace = place
+        }
+        if openPlanner && activeModal != .tripPlanner {
             activeModal = .tripPlanner
+        }
+        if destinationPlace != nil {
             Task { await computeTrips() }
         }
     }
 
-    // MARK: - Favorite Addresses & Single-Place Search History
+    func computeTrips() async {
+        guard let dest = destinationPlace else { return }
+        let originCoord = originPlace?.coordinate ?? userCoordinate
+        let originName = originPlace?.name ?? (hasLiveLocation ? "La tua posizione" : "Torino Centro")
+
+        let requestId = UUID()
+        activePlanningRequestId = requestId
+        isPlanningTrips = true
+        let results = await planner.planTrips(
+            from: originCoord,
+            originName: originName,
+            to: dest.coordinate,
+            destinationName: dest.name,
+            at: Date(),
+            preferLessWalking: preferLessWalking,
+            includeScheduledTrips: includeScheduledTrips
+        )
+        guard activePlanningRequestId == requestId else { return }
+        plannedOptions = results
+        isPlanningTrips = false
+
+        if let first = results.first {
+            selectTripOption(first)
+        }
+    }
+
+    func selectTripOption(_ option: TripOption) {
+        selectedTripOption = option
+        rebuildPrecomputedTripLines(for: option)
+        focusMap(on: option.legs.flatMap(\.points))
+
+        // Poll ALL non-metro bus/tram lines in this trip so every bus you need is visible live!
+        let liveRouteIds = Set(option.transitLegs.compactMap { leg -> String? in
+            guard let line = leg.line, !line.isMetro else { return nil }
+            return line.routeId
+        })
+        startVehiclePolling(routeIds: liveRouteIds)
+
+        Task {
+            await loadFullRouteBackgroundShapes(for: option)
+            await resolveWalkingRoutes(for: option)
+        }
+    }
+
+    /// Precomputes active segment polylines & per-line colors once (zero work in Map `body`).
+    private func rebuildPrecomputedTripLines(for option: TripOption) {
+        var segs: [PrecomputedMapLine] = []
+        var colorMap: [String: Color] = [:]
+        var transitIdx = 0
+
+        for leg in option.legs {
+            if leg.type == .walk {
+                let coords = walkingPolylinesByLegId[leg.id] ?? leg.points.map(\.clCoordinate)
+                if coords.count >= 2 {
+                    segs.append(
+                        PrecomputedMapLine(
+                            id: "seg-\(leg.id)",
+                            coordinates: coords,
+                            color: DeviaToTheme.walkSlate,
+                            lineWidth: 4,
+                            opacity: 0.9,
+                            isDashed: true
+                        )
+                    )
+                }
+            } else if leg.points.count >= 2 {
+                let c = DeviaToTheme.tripLegColor(transitIndex: transitIdx, line: leg.line, hasDeviation: leg.hasDeviation).color
+                if let key = leg.line?.normalizedKey {
+                    colorMap[key] = c
+                }
+                segs.append(
+                    PrecomputedMapLine(
+                        id: "seg-\(leg.id)",
+                        coordinates: leg.points.map(\.clCoordinate),
+                        color: c,
+                        lineWidth: 6.5,
+                        opacity: 1.0,
+                        isDashed: false
+                    )
+                )
+                transitIdx += 1
+            }
+        }
+        activeTripSegmentLines = segs
+        tripRouteColorsByNormalizedKey = colorMap
+    }
+
+    /// Loads the FULL end-to-end bus route shapes for every transit leg in `option`
+    /// and stores them with subtle opacity (0.24) so the user sees where approaching buses come from.
+    private func loadFullRouteBackgroundShapes(for option: TripOption) async {
+        let transitLegs = option.transitLegs
+        let repo = repository
+        let loaded: [PrecomputedMapLine] = await withTaskGroup(of: PrecomputedMapLine?.self) { group in
+            for (idx, leg) in transitLegs.enumerated() {
+                guard let line = leg.line else { continue }
+                let color = DeviaToTheme.tripLegColor(transitIndex: idx, line: line, hasDeviation: leg.hasDeviation).color
+                let dir = leg.directionId
+                group.addTask {
+                    guard let shapes = try? await repo.loadShapes(routeId: line.routeId) else { return nil }
+                    let chosen = shapes.first(where: { dir != nil && $0.directionId == dir })
+                        ?? shapes.max(by: { $0.tripCount < $1.tripCount })
+                    guard let chosen, chosen.points.count >= 2 else { return nil }
+                    return PrecomputedMapLine(
+                        id: "full-\(line.routeId)-\(idx)",
+                        coordinates: chosen.points.map(\.clCoordinate),
+                        color: color,
+                        lineWidth: 3.5,
+                        opacity: 0.24,
+                        isDashed: false
+                    )
+                }
+            }
+            var out: [PrecomputedMapLine] = []
+            for await item in group {
+                if let item { out.append(item) }
+            }
+            return out
+        }
+        // Only apply if this option is still active.
+        if (guidance?.option.id ?? selectedTripOption?.id) == option.id {
+            fullRouteBackgroundLines = loaded
+        }
+    }
+
+    /// Computes all walking legs in parallel via Apple `MKDirections(.walking)`.
+    func resolveWalkingRoutes(for option: TripOption) async {
+        let walkLegs = option.legs.filter { leg in
+            leg.type == .walk &&
+            walkingPolylinesByLegId[leg.id] == nil &&
+            leg.points.count >= 2 &&
+            (leg.points.first?.distance(to: leg.points.last!) ?? 0) > 25
+        }
+        guard !walkLegs.isEmpty else { return }
+
+        let resolved: [(String, [CLLocationCoordinate2D])] = await withTaskGroup(of: (String, [CLLocationCoordinate2D])?.self) { group in
+            for leg in walkLegs {
+                guard let start = leg.points.first, let end = leg.points.last else { continue }
+                let legId = leg.id
+                group.addTask {
+                    let req = MKDirections.Request()
+                    req.source = MKMapItem(placemark: MKPlacemark(coordinate: start.clCoordinate))
+                    req.destination = MKMapItem(placemark: MKPlacemark(coordinate: end.clCoordinate))
+                    req.transportType = .walking
+                    let directions = MKDirections(request: req)
+                    guard let response = try? await directions.calculate(),
+                          let route = response.routes.first else { return nil }
+                    let count = route.polyline.pointCount
+                    var coords = Array(repeating: kCLLocationCoordinate2DInvalid, count: count)
+                    route.polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
+                    return (legId, coords)
+                }
+            }
+            var out: [(String, [CLLocationCoordinate2D])] = []
+            for await pair in group {
+                if let pair { out.append(pair) }
+            }
+            return out
+        }
+
+        for (id, coords) in resolved {
+            walkingPolylinesByLegId[id] = coords
+        }
+        if let active = guidance?.option ?? selectedTripOption, active.id == option.id {
+            rebuildPrecomputedTripLines(for: active)
+        }
+    }
+
+    // MARK: - Active Persistent Guidance (Silent Live Activity + Multi-Line Live Vehicles)
+
+    func startGuidance(with option: TripOption) {
+        notifiedTransferStopIds.removeAll()
+        selectedTripOption = option
+        selectedLineStatus = nil
+        guidance = ActiveGuidanceState(option: option, currentStepIndex: 0, isCollapsed: false)
+        activeModal = nil
+        rebuildPrecomputedTripLines(for: option)
+        GuidanceLiveActivityManager.start(option: option, stepIndex: 0)
+        focusCurrentGuidanceLeg()
+
+        let liveRouteIds = Set(option.transitLegs.compactMap { leg -> String? in
+            guard let line = leg.line, !line.isMetro else { return nil }
+            return line.routeId
+        })
+        startVehiclePolling(routeIds: liveRouteIds)
+
+        Task {
+            await loadFullRouteBackgroundShapes(for: option)
+            await resolveWalkingRoutes(for: option)
+        }
+    }
+
+    func nextGuidanceStep() {
+        guard var state = guidance, state.canGoNext else { return }
+        state.currentStepIndex += 1
+        guidance = state
+        GuidanceLiveActivityManager.update(option: state.option, stepIndex: state.currentStepIndex)
+        focusCurrentGuidanceLeg()
+    }
+
+    func previousGuidanceStep() {
+        guard var state = guidance, state.canGoBack else { return }
+        state.currentStepIndex -= 1
+        guidance = state
+        GuidanceLiveActivityManager.update(option: state.option, stepIndex: state.currentStepIndex)
+        focusCurrentGuidanceLeg()
+    }
+
+    func selectGuidanceStep(_ index: Int) {
+        guard var state = guidance, index >= 0, index < state.option.legs.count else { return }
+        state.currentStepIndex = index
+        guidance = state
+        GuidanceLiveActivityManager.update(option: state.option, stepIndex: index)
+        focusCurrentGuidanceLeg()
+    }
+
+    func toggleGuidanceCollapse() {
+        guidance?.isCollapsed.toggle()
+    }
+
+    func expandGuidance() {
+        guidance?.isCollapsed = false
+        activeModal = nil
+        focusCurrentGuidanceLeg()
+    }
+
+    func stopGuidance() {
+        guidance = nil
+        selectedTripOption = nil
+        fullRouteBackgroundLines = []
+        activeTripSegmentLines = []
+        tripRouteColorsByNormalizedKey = [:]
+        notifiedTransferStopIds.removeAll()
+        GuidanceLiveActivityManager.end()
+        stopVehiclePolling()
+        liveVehicles = []
+    }
+
+    private func focusCurrentGuidanceLeg() {
+        guard let leg = guidance?.currentLeg else { return }
+        if !leg.points.isEmpty {
+            focusMap(on: leg.points)
+        }
+    }
+
+    // MARK: - Favorite Addresses, Single-Place History, Stops & Widget
 
     func saveFavoritePlace(_ place: PlaceSelection, label: String, icon: String) {
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -435,7 +754,6 @@ final class AppStore {
             stopCode: place.stop?.code,
             stopId: place.stop?.id
         )
-        // Replace existing entry with same label (e.g. updating "Casa" or "Lavoro").
         favoritePlaces.removeAll { $0.label.caseInsensitiveCompare(finalLabel) == .orderedSame }
         favoritePlaces.insert(item, at: 0)
         persistFavoritePlaces()
@@ -475,152 +793,6 @@ final class AppStore {
         recentPlaces.removeAll()
         persistRecentPlaces()
     }
-
-    func openSavedJourney(_ journey: SavedJourney) {
-        originPlace = PlaceSelection(
-            id: "orig-\(journey.id)",
-            name: journey.originName,
-            subtitle: nil,
-            coordinate: journey.originCoordinate,
-            stop: nil
-        )
-        destinationPlace = PlaceSelection(
-            id: "dest-\(journey.id)",
-            name: journey.destinationName,
-            subtitle: nil,
-            coordinate: journey.destinationCoordinate,
-            stop: nil
-        )
-        activeModal = .tripPlanner
-        Task { await computeTrips() }
-    }
-
-    func computeTrips() async {
-        guard let dest = destinationPlace else { return }
-        let originCoord = originPlace?.coordinate ?? userCoordinate
-        let originName = originPlace?.name ?? (hasLiveLocation ? "La tua posizione" : "Torino Centro")
-
-        let requestId = UUID()
-        activePlanningRequestId = requestId
-        isPlanningTrips = true
-        let results = await planner.planTrips(
-            from: originCoord,
-            originName: originName,
-            to: dest.coordinate,
-            destinationName: dest.name,
-            at: Date(),
-            preferLessWalking: preferLessWalking,
-            includeScheduledTrips: includeScheduledTrips
-        )
-        // Discard stale results if a newer trip request was launched while awaiting.
-        guard activePlanningRequestId == requestId else { return }
-        plannedOptions = results
-        selectedTripOption = results.first
-        isPlanningTrips = false
-
-        if let first = results.first {
-            focusMap(on: first.legs.flatMap(\.points))
-            await resolveWalkingRoutes(for: first)
-        }
-    }
-
-    func selectTripOption(_ option: TripOption) {
-        selectedTripOption = option
-        focusMap(on: option.legs.flatMap(\.points))
-        Task { await resolveWalkingRoutes(for: option) }
-    }
-
-    /// Uses Apple `MKDirections(.walking)` so walk legs follow real sidewalks and streets.
-    func resolveWalkingRoutes(for option: TripOption) async {
-        for leg in option.legs where leg.type == .walk {
-            guard walkingPolylinesByLegId[leg.id] == nil,
-                  let start = leg.points.first,
-                  let end = leg.points.last,
-                  start.distance(to: end) > 25 else {
-                continue
-            }
-
-            let req = MKDirections.Request()
-            req.source = MKMapItem(placemark: MKPlacemark(coordinate: start.clCoordinate))
-            req.destination = MKMapItem(placemark: MKPlacemark(coordinate: end.clCoordinate))
-            req.transportType = .walking
-
-            let directions = MKDirections(request: req)
-            if let response = try? await directions.calculate(),
-               let route = response.routes.first {
-                let count = route.polyline.pointCount
-                var coords = Array(repeating: kCLLocationCoordinate2DInvalid, count: count)
-                route.polyline.getCoordinates(&coords, range: NSRange(location: 0, length: count))
-                walkingPolylinesByLegId[leg.id] = coords
-            }
-        }
-    }
-
-    // MARK: - Active Persistent Guidance
-
-    func startGuidance(with option: TripOption) {
-        selectedTripOption = option
-        selectedLineStatus = nil
-        guidance = ActiveGuidanceState(option: option, currentStepIndex: 0, isCollapsed: false)
-        activeModal = nil
-        GuidanceNotificationManager.update(option: option, stepIndex: 0)
-        focusCurrentGuidanceLeg()
-        Task { await resolveWalkingRoutes(for: option) }
-    }
-
-    func nextGuidanceStep() {
-        guard var state = guidance, state.canGoNext else { return }
-        state.currentStepIndex += 1
-        guidance = state
-        GuidanceNotificationManager.update(option: state.option, stepIndex: state.currentStepIndex)
-        focusCurrentGuidanceLeg()
-    }
-
-    func previousGuidanceStep() {
-        guard var state = guidance, state.canGoBack else { return }
-        state.currentStepIndex -= 1
-        guidance = state
-        GuidanceNotificationManager.update(option: state.option, stepIndex: state.currentStepIndex)
-        focusCurrentGuidanceLeg()
-    }
-
-    func selectGuidanceStep(_ index: Int) {
-        guard var state = guidance, index >= 0, index < state.option.legs.count else { return }
-        state.currentStepIndex = index
-        guidance = state
-        GuidanceNotificationManager.update(option: state.option, stepIndex: index)
-        focusCurrentGuidanceLeg()
-    }
-
-    func toggleGuidanceCollapse() {
-        guidance?.isCollapsed.toggle()
-    }
-
-    func expandGuidance() {
-        guidance?.isCollapsed = false
-        activeModal = nil
-        focusCurrentGuidanceLeg()
-    }
-
-    func stopGuidance() {
-        guidance = nil
-        selectedTripOption = nil
-        GuidanceNotificationManager.clear()
-        stopVehiclePolling()
-        liveVehicles = []
-    }
-
-    private func focusCurrentGuidanceLeg() {
-        guard let leg = guidance?.currentLeg else { return }
-        if !leg.points.isEmpty {
-            focusMap(on: leg.points)
-        }
-        if leg.type == .transit, let line = leg.line, !line.isMetro {
-            startVehiclePolling(routeId: line.routeId)
-        }
-    }
-
-    // MARK: - Favorites, Journeys & WidgetKit App Group
 
     var savedLines: [TransitLine] {
         lines.filter { savedLineIds.contains($0.routeId) }
@@ -704,31 +876,6 @@ final class AppStore {
         #endif
     }
 
-    func saveCurrentJourney() {
-        guard let dest = destinationPlace else { return }
-        let originName = originPlace?.name ?? "La tua posizione"
-        let originCoord = originPlace?.coordinate ?? userCoordinate
-        let journey = SavedJourney(
-            title: "\(originName) → \(dest.name)",
-            originName: originName,
-            originCoordinate: originCoord,
-            destinationName: dest.name,
-            destinationCoordinate: dest.coordinate
-        )
-        savedJourneys.removeAll { $0.title == journey.title }
-        savedJourneys.insert(journey, at: 0)
-        if let data = try? JSONEncoder().encode(savedJourneys) {
-            UserDefaults.standard.set(data, forKey: savedJourneysKey)
-        }
-    }
-
-    func removeSavedJourney(_ id: String) {
-        savedJourneys.removeAll { $0.id == id }
-        if let data = try? JSONEncoder().encode(savedJourneys) {
-            UserDefaults.standard.set(data, forKey: savedJourneysKey)
-        }
-    }
-
     func focusMap(on coordinates: [GeoCoordinate]) {
         guard !coordinates.isEmpty else { return }
         cameraFocusRequest = (coordinates: coordinates, id: UUID())
@@ -764,10 +911,6 @@ final class AppStore {
         if let data = d.data(forKey: recentPlacesKey),
            let decoded = try? JSONDecoder().decode([SavedPlace].self, from: data) {
             recentPlaces = decoded
-        }
-        if let data = d.data(forKey: savedJourneysKey),
-           let decoded = try? JSONDecoder().decode([SavedJourney].self, from: data) {
-            savedJourneys = decoded
         }
     }
 

@@ -122,6 +122,20 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         return Self.parseVehiclePositionsProtobuf(data, routeId: routeId, now: Date())
     }
 
+    /// Fetches live vehicles for MULTIPLE routes in a single network request (e.g. all legs of an itinerary).
+    public func fetchVehicles(routeIds: Set<String>) async throws -> VehicleSnapshot {
+        var request = URLRequest(url: GTTConfig.vehiclesURL, timeoutInterval: 12)
+        request.setValue(GTTConfig.userAgent, forHTTPHeaderField: "User-Agent")
+        let (data, _) = try await session.data(for: request)
+        let all = Self.parseVehiclePositionsProtobuf(data, routeId: nil, now: Date())
+        guard !routeIds.isEmpty else { return all }
+        let normalizedTargets = Set(routeIds.map { RouteKeyNormalizer.normalize($0) })
+        let filtered = all.matching.filter { obs in
+            normalizedTargets.contains(RouteKeyNormalizer.normalize(obs.routeId))
+        }
+        return VehicleSnapshot(matching: filtered, totalInFeed: all.totalInFeed)
+    }
+
     /// Minimal pure-Swift wire-format Protobuf parser for GTFS-RT `FeedMessage` -> `VehiclePosition`.
     /// Filters Null Island coordinates outside the Turin bounding box and normalizes GTT route codes.
     public static func parseVehiclePositionsProtobuf(
