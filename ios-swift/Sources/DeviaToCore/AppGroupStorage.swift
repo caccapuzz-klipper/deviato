@@ -27,6 +27,14 @@ public enum AppGroupStorage {
         return ids
     }
 
+    public static var isSharedContainerAvailable: Bool {
+        resolvedContainerURL() != nil
+    }
+
+    public static var resolvedGroupId: String? {
+        resolvedContainerURL()?.groupId
+    }
+
     public static func resolvedContainerURL() -> (groupId: String, url: URL)? {
         #if canImport(Darwin)
         for gid in candidateGroupIds {

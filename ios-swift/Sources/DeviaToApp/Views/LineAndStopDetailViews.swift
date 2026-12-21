@@ -350,9 +350,20 @@ struct StopDetailSheet: View {
             List {
                 if showWidgetToast {
                     Section {
-                        Label("Fermata salvata nel Widget Home!", systemImage: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                        if AppGroupStorage.isSharedContainerAvailable {
+                            Label("Fermata salvata nel Widget Home!", systemImage: "checkmark.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                        } else {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label("Salvata nell'app, ma Widget bloccato da firma gratuita", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DeviaToTheme.brandAccent)
+                                Text("Sideloadly con Apple ID gratuito rimuove gli App Group: iOS impedisce al widget di leggere la fermata scelta.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
 
@@ -402,6 +413,23 @@ struct StopDetailSheet: View {
                         .foregroundStyle(isActiveInWidget ? DeviaToTheme.statusLiveGreen : .primary)
                     }
                     .sensoryFeedback(.success, trigger: widgetFeedback)
+
+                    NavigationLink {
+                        PlaceSearchListView(
+                            pickingOrigin: false,
+                            savingFavoritePreset: "WIDGET",
+                            onPicked: { selection in
+                                if let chosen = selection.stop {
+                                    store.setWidgetStop(chosen, arrivals: nil)
+                                }
+                                dismiss()
+                            }
+                        )
+                    } label: {
+                        Label("Cambia fermata del Widget", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(DeviaToTheme.brandAccent)
+                    }
                 }
 
                 Section("Prossimi passaggi") {

@@ -253,6 +253,12 @@ struct MenuAndSettingsSheet: View {
                     }
                 } header: {
                     Text("Mappa e Widget")
+                } footer: {
+                    if AppGroupStorage.isSharedContainerAvailable {
+                        Text("Condivisione Widget attiva (\(AppGroupStorage.resolvedGroupId ?? GTTConfig.appGroupId)).")
+                    } else {
+                        Text("Avviso: con Sideloadly Free (Apple ID gratuito) iOS disabilita gli App Group, quindi il Widget Home non può leggere la fermata scelta dall'app.")
+                    }
                 }
             }
             .deviatoSoftScrollEdge()

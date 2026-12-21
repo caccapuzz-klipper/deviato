@@ -9,27 +9,35 @@ import WidgetKit
 struct DeviatoWidgetEntry: TimelineEntry {
     let date: Date
     let stop: WidgetStopPayload
+    let isConfigured: Bool
 }
 
 struct DeviatoWidgetProvider: TimelineProvider {
     private let liveClient = GTTLiveClient()
 
     func placeholder(in context: Context) -> DeviatoWidgetEntry {
-        DeviatoWidgetEntry(date: .now, stop: Self.samplePayload)
+        DeviatoWidgetEntry(date: .now, stop: Self.samplePayload, isConfigured: true)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (DeviatoWidgetEntry) -> Void) {
         if context.isPreview {
-            completion(DeviatoWidgetEntry(date: .now, stop: Self.samplePayload))
+            completion(DeviatoWidgetEntry(date: .now, stop: Self.samplePayload, isConfigured: true))
             return
         }
-        let cached = loadAppGroupStop()
-        let stop = (cached?.arrivals.isEmpty == false ? cached : nil) ?? Self.samplePayload
-        completion(DeviatoWidgetEntry(date: .now, stop: stop))
+        if let cached = loadAppGroupStop() {
+            completion(DeviatoWidgetEntry(date: .now, stop: cached, isConfigured: true))
+        } else {
+            completion(DeviatoWidgetEntry(date: .now, stop: Self.unconfiguredPlaceholder, isConfigured: false))
+        }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<DeviatoWidgetEntry>) -> Void) {
-        let target = loadAppGroupStop() ?? Self.defaultTurinStop
+        guard let target = loadAppGroupStop() else {
+            let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: .now) ?? .now
+            let entry = DeviatoWidgetEntry(date: .now, stop: Self.unconfiguredPlaceholder, isConfigured: false)
+            completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
+            return
+        }
         let palina = (target.code?.isEmpty == false ? target.code : nil) ?? target.id
         nonisolated(unsafe) let finish = completion
 
@@ -61,7 +69,7 @@ struct DeviatoWidgetProvider: TimelineProvider {
             }
 
             let nextRefresh = Calendar.current.date(byAdding: .minute, value: 5, to: .now) ?? .now
-            let entry = DeviatoWidgetEntry(date: .now, stop: finalPayload)
+            let entry = DeviatoWidgetEntry(date: .now, stop: finalPayload, isConfigured: true)
             finish(Timeline(entries: [entry], policy: .after(nextRefresh)))
         }
     }
@@ -70,11 +78,11 @@ struct DeviatoWidgetProvider: TimelineProvider {
         AppGroupStorage.loadWidgetPayload()
     }
 
-    private static let defaultTurinStop = WidgetStopPayload(
-        id: "40",
-        name: "Porta Nuova",
-        code: "40",
-        lines: ["4", "15"],
+    private static let unconfiguredPlaceholder = WidgetStopPayload(
+        id: "",
+        name: "Scegli una fermata",
+        code: nil,
+        lines: [],
         updatedAt: nil,
         arrivals: []
     )
@@ -133,6 +141,9 @@ struct DeviatoWidgetView: View {
     }
 
     private var deepLinkURL: URL? {
+        guard entry.isConfigured else {
+            return URL(string: "deviato://widget-setup")
+        }
         let code = entry.stop.code ?? entry.stop.id
         return URL(string: "deviato://stop?code=\(code)&name=\(entry.stop.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")")
     }
@@ -165,6 +176,12 @@ struct DeviatoWidgetView: View {
                             .foregroundStyle(item.isRealtime ? WidgetPalette.liveGreen : .primary)
                     }
                 }
+            } else if !entry.isConfigured {
+                Spacer()
+                Text("Tocca qui per scegliere la tua fermata GTT")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
             } else {
                 Spacer()
                 Text("Palina \(entry.stop.code ?? entry.stop.id) · Tocca per aprire")
@@ -233,6 +250,16 @@ struct DeviatoWidgetView: View {
                         }
                     }
                 }
+            } else if !entry.isConfigured {
+                HStack(spacing: 8) {
+                    Image(systemName: "hand.tap.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(WidgetPalette.brandYellow)
+                    Text("Tocca questo widget per scegliere la palina GTT da mostrare qui.")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
             } else {
                 Text("Nessun passaggio imminente · Tocca per aggiornare nell'app")
                     .font(.caption)
@@ -259,6 +286,10 @@ struct DeviatoWidgetView: View {
                             .monospacedDigit()
                     }
                 }
+            } else if !entry.isConfigured {
+                Text("Tocca per impostare")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             } else {
                 Text("Palina \(entry.stop.code ?? entry.stop.id)")
                     .font(.caption2)

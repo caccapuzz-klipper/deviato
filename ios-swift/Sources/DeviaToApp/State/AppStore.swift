@@ -395,6 +395,8 @@ final class AppStore {
         switch url.host {
         case "guidance":
             expandGuidance()
+        case "widget-setup":
+            activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: "WIDGET")
         case "stop":
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let code = comps?.queryItems?.first(where: { $0.name == "code" })?.value
