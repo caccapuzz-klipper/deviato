@@ -67,12 +67,7 @@ struct DeviatoWidgetProvider: TimelineProvider {
     }
 
     private func loadAppGroupStop() -> WidgetStopPayload? {
-        guard let defaults = UserDefaults(suiteName: GTTConfig.appGroupId),
-              let data = defaults.data(forKey: GTTConfig.widgetPayloadKey),
-              let payload = try? JSONDecoder().decode(WidgetStopPayload.self, from: data) else {
-            return nil
-        }
-        return payload
+        AppGroupStorage.loadWidgetPayload()
     }
 
     private static let defaultTurinStop = WidgetStopPayload(

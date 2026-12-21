@@ -952,10 +952,7 @@ final class AppStore {
             arrivals: items
         )
 
-        if let defaults = UserDefaults(suiteName: GTTConfig.appGroupId),
-           let data = try? JSONEncoder().encode(payload) {
-            defaults.set(data, forKey: GTTConfig.widgetPayloadKey)
-        }
+        AppGroupStorage.saveWidgetPayload(payload)
 
         #if canImport(WidgetKit)
         WidgetCenter.shared.reloadAllTimelines()

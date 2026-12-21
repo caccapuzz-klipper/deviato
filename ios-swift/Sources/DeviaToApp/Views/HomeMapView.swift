@@ -556,38 +556,75 @@ private struct HomeDraggableSheetView: View {
                 Spacer(minLength: 0)
 
                 VStack(spacing: 0) {
-                    // Drag handle
-                    VStack(spacing: 0) {
-                        Capsule()
-                            .fill(Color.secondary.opacity(0.4))
-                            .frame(width: 40, height: 5)
-                            .padding(.top, 9)
-                            .padding(.bottom, 8)
+                    // Full top header is effortlessly draggable (handle + search bar + tab bar!)
+                    VStack(spacing: 10) {
+                        // Generous tap/drag handle pill (tap toggles collapsed <-> medium!)
+                        VStack(spacing: 0) {
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.45))
+                                .frame(width: 44, height: 5)
+                                .padding(.top, 10)
+                                .padding(.bottom, 6)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
+                                sheetSnap = (sheetSnap == .collapsed) ? .medium : .collapsed
+                            }
+                        }
+
+                        sheetHeaderBar
                     }
-                    .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 4)
+                    .simultaneousGesture(
+                        DragGesture(minimumDistance: 3)
                             .updating($sheetDragY) { value, state, _ in
                                 state = value.translation.height
                             }
                             .onEnded { value in
-                                let projected = baseH - value.predictedEndTranslation.height
+                                let dy = value.translation.height
+                                let pred = value.predictedEndTranslation.height
                                 let target: SheetSnap
-                                if projected < (collapsedH + mediumH) / 2 {
-                                    target = .collapsed
-                                } else if projected < (mediumH + expandedH) / 2 {
-                                    target = .medium
+                                // Effortless directional flick: a short 40pt swipe immediately steps up/down!
+                                if dy > 40 || pred > 85 {
+                                    switch sheetSnap {
+                                    case .expanded: target = (dy > 220 || pred > 320) ? .collapsed : .medium
+                                    case .medium, .collapsed: target = .collapsed
+                                    }
+                                } else if dy < -40 || pred < -85 {
+                                    switch sheetSnap {
+                                    case .collapsed: target = (dy < -220 || pred < -320) ? .expanded : .medium
+                                    case .medium, .expanded: target = .expanded
+                                    }
                                 } else {
-                                    target = .expanded
+                                    let projected = baseH - pred
+                                    if projected < (collapsedH + mediumH) / 2 {
+                                        target = .collapsed
+                                    } else if projected < (mediumH + expandedH) / 2 {
+                                        target = .medium
+                                    } else {
+                                        target = .expanded
+                                    }
                                 }
-                                withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
+                                withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
                                     sheetSnap = target
                                 }
                             }
                     )
 
-                    sheetContent(bottomInset: bottomInset)
+                    if sheetSnap != .collapsed {
+                        ScrollView {
+                            if selectedTab == .favorites {
+                                favoritesSection(bottomInset: bottomInset)
+                            } else {
+                                allLinesSection(bottomInset: bottomInset)
+                            }
+                        }
+                        .transaction { $0.animation = nil }
+                        .deviatoSoftScrollEdge()
+                        .padding(.top, 6)
+                    }
                 }
                 .frame(height: currentH, alignment: .top)
                 .frame(maxWidth: .infinity)
@@ -626,9 +663,9 @@ private struct HomeDraggableSheetView: View {
         }
     }
 
-    private func sheetContent(bottomInset: CGFloat) -> some View {
+    private var sheetHeaderBar: some View {
         VStack(spacing: 10) {
-            // Spacious Search Bar ("Dove vai?") + Compact "Direzioni" CTA (no duplicate left filter icon!)
+            // Spacious Search Bar ("Dove vai?") + Compact "Direzioni" CTA
             HStack(spacing: 10) {
                 Button {
                     store.openDestinationSearch()
@@ -698,16 +735,6 @@ private struct HomeDraggableSheetView: View {
                 .padding(4)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                 .padding(.horizontal, 16)
-
-                ScrollView {
-                    if selectedTab == .favorites {
-                        favoritesSection(bottomInset: bottomInset)
-                    } else {
-                        allLinesSection(bottomInset: bottomInset)
-                    }
-                }
-                .transaction { $0.animation = nil }
-                .deviatoSoftScrollEdge()
             }
         }
     }

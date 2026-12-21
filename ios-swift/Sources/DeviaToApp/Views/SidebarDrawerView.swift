@@ -2,10 +2,16 @@
 import DeviaToCore
 import SwiftUI
 
+private enum SettingsNavRoute: Hashable {
+    case pickWidgetStop
+    case pickFavorite(String)
+}
+
 /// Dedicated Menu & Settings sheet opened from the top-left button.
 struct MenuAndSettingsSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @State private var navPath: [SettingsNavRoute] = []
 
     private var deviatedCount: Int {
         store.totalDeviatedLinesCount
@@ -25,7 +31,7 @@ struct MenuAndSettingsSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             List {
                 // Brand & unified live network status
                 Section {
@@ -123,7 +129,7 @@ struct MenuAndSettingsSheet: View {
 
                     if !hasCasa {
                         Button {
-                            store.openSearchToAddFavorite(presetLabel: "Casa")
+                            navPath.append(.pickFavorite("Casa"))
                         } label: {
                             Label("Imposta indirizzo di Casa", systemImage: "house.fill")
                                 .foregroundStyle(.primary)
@@ -132,7 +138,7 @@ struct MenuAndSettingsSheet: View {
 
                     if !hasLavoro {
                         Button {
-                            store.openSearchToAddFavorite(presetLabel: "Lavoro")
+                            navPath.append(.pickFavorite("Lavoro"))
                         } label: {
                             Label("Imposta indirizzo di Lavoro", systemImage: "briefcase.fill")
                                 .foregroundStyle(.primary)
@@ -140,7 +146,7 @@ struct MenuAndSettingsSheet: View {
                     }
 
                     Button {
-                        store.openSearchToAddFavorite(presetLabel: "Preferito")
+                        navPath.append(.pickFavorite("Preferito"))
                     } label: {
                         Label("Aggiungi altro indirizzo preferito", systemImage: "plus.circle.fill")
                             .foregroundStyle(DeviaToTheme.brandAccent)
@@ -214,7 +220,7 @@ struct MenuAndSettingsSheet: View {
                     }
 
                     Button {
-                        store.openSearchToAddFavorite(presetLabel: "WIDGET")
+                        navPath.append(.pickWidgetStop)
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "square.grid.2x2.fill")
@@ -256,6 +262,24 @@ struct MenuAndSettingsSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Fine") { dismiss() }
                         .fontWeight(.semibold)
+                }
+            }
+            .navigationDestination(for: SettingsNavRoute.self) { route in
+                switch route {
+                case .pickWidgetStop:
+                    PlaceSearchListView(pickingOrigin: false, savingFavoritePreset: "WIDGET") { selection in
+                        if let stop = selection.stop {
+                            store.setWidgetStop(stop, arrivals: nil)
+                        }
+                        navPath.removeAll()
+                    }
+                case .pickFavorite(let preset):
+                    PlaceSearchListView(pickingOrigin: false, savingFavoritePreset: preset) { selection in
+                        let icon = preset == "Casa" ? "house.fill" : (preset == "Lavoro" ? "briefcase.fill" : "star.fill")
+                        let label = preset == "Preferito" ? selection.name : preset
+                        store.saveFavoritePlace(selection, label: label, icon: icon)
+                        navPath.removeAll()
+                    }
                 }
             }
         }
