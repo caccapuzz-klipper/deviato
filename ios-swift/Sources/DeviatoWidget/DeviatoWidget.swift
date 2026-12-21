@@ -19,7 +19,12 @@ struct DeviatoWidgetProvider: TimelineProvider {
     }
 
     func getSnapshot(in context: Context, completion: @escaping (DeviatoWidgetEntry) -> Void) {
-        let stop = loadAppGroupStop() ?? Self.samplePayload
+        if context.isPreview {
+            completion(DeviatoWidgetEntry(date: .now, stop: Self.samplePayload))
+            return
+        }
+        let cached = loadAppGroupStop()
+        let stop = (cached?.arrivals.isEmpty == false ? cached : nil) ?? Self.samplePayload
         completion(DeviatoWidgetEntry(date: .now, stop: stop))
     }
 
@@ -128,13 +133,13 @@ struct DeviatoWidgetView: View {
         }
         .widgetURL(deepLinkURL)
         .containerBackground(for: .widget) {
-            Color(.systemBackground)
+            Color(.secondarySystemBackground)
         }
     }
 
     private var deepLinkURL: URL? {
         let code = entry.stop.code ?? entry.stop.id
-        return URL(string: "deviato://stop?code=\(code)")
+        return URL(string: "deviato://stop?code=\(code)&name=\(entry.stop.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")")
     }
 
     private var smallView: some View {

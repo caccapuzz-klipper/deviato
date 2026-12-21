@@ -266,11 +266,49 @@ struct StatusPillView: View {
             }
             Text(label)
                 .font(.caption2.weight(.semibold))
+                .lineLimit(1)
         }
+        .fixedSize(horizontal: true, vertical: false)
         .foregroundStyle(color)
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .background(color.opacity(0.14), in: Capsule())
+    }
+}
+
+/// Shimmer skeleton card shown while trips are being calculated.
+struct SkeletonRouteCardView: View {
+    @State private var shimmer = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(Color.secondary.opacity(0.22))
+                    .frame(width: 72, height: 22)
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color.secondary.opacity(0.16))
+                    .frame(width: 84, height: 18)
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color.secondary.opacity(0.22))
+                    .frame(width: 44, height: 24)
+                RoundedRectangle(cornerRadius: 7)
+                    .fill(Color.secondary.opacity(0.18))
+                    .frame(width: 44, height: 24)
+                Spacer()
+            }
+            RoundedRectangle(cornerRadius: 5)
+                .fill(Color.secondary.opacity(0.16))
+                .frame(height: 14)
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .opacity(shimmer ? 0.55 : 1.0)
+        .animation(.easeInOut(duration: 0.75).repeatForever(autoreverses: true), value: shimmer)
+        .onAppear { shimmer = true }
     }
 }
 #endif

@@ -42,14 +42,39 @@ struct HomeMapView: View {
             }
             .zIndex(2)
 
-            // Isolated 120Hz draggable bottom sheet (dragging NEVER re-renders Map!)
-            HomeDraggableSheetView()
+            // During active guidance: clean bottom trip summary bar + accessible GPS recenter button!
+            // Outside guidance: isolated 120Hz draggable bottom sheet.
+            if let guidance = store.guidance {
+                VStack(spacing: 10) {
+                    HStack {
+                        Spacer()
+                        Button {
+                            store.requestLocationRecenter()
+                        } label: {
+                            Image(systemName: store.hasLiveLocation ? "location.fill" : "location")
+                                .font(.system(size: 16, weight: .semibold))
+                                .frame(width: 44, height: 44)
+                                .deviatoGlassCircle(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Ricentra sulla mia posizione")
+                    }
+                    .padding(.horizontal, 14)
+
+                    guidanceBottomSummaryBar(guidance)
+                        .padding(.horizontal, 14)
+                        .padding(.bottom, 8)
+                }
                 .zIndex(3)
+            } else {
+                HomeDraggableSheetView()
+                    .zIndex(3)
+            }
         }
         .onChange(of: store.cameraFocusRequest?.id) { _, _ in
             guard let coords = store.cameraFocusRequest?.coordinates, !coords.isEmpty else { return }
             withAnimation(.easeInOut(duration: 0.28)) {
-                cameraPosition = regionFitting(coords)
+                cameraPosition = regionFitting(coords, forGuidance: store.guidance != nil)
             }
         }
         .sheet(item: Binding(
@@ -91,34 +116,105 @@ struct HomeMapView: View {
         }
     }
 
-    private var brandPill: some View {
-        HStack(spacing: 8) {
-            DeviaToLogoView(size: 30)
-            VStack(alignment: .leading, spacing: 0) {
-                Text("DeviaTo")
-                    .font(.subheadline.weight(.bold))
-                Text(store.lines.isEmpty ? "Caricamento rete…" : "Torino · GTT")
-                    .font(.caption2)
+    private func guidanceBottomSummaryBar(_ guidance: ActiveGuidanceState) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    if let arr = guidance.option.arrivalTime {
+                        Text("Arrivo \(TimeFormatterUtil.hhmm(arr))")
+                            .font(.subheadline.weight(.bold))
+                            .monospacedDigit()
+                    }
+                    Text("· \(guidance.option.totalMinutes) min")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Text(guidance.option.legs.last?.toStop?.cleanName ?? guidance.option.legs.last?.toName ?? "Destinazione")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            if store.selectedLineStatus != nil {
+
+            Spacer()
+
+            Button {
+                store.activeModal = .tripPlanner
+            } label: {
+                Text("Alternative")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color.secondary.opacity(0.18), in: Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                withAnimation(.smooth(duration: 0.22)) {
+                    store.stopGuidance()
+                }
+            } label: {
+                Text("Termina")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(DeviaToTheme.statusAlertRed, in: Capsule())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .deviatoGlassCapsule(interactive: true)
+    }
+
+    private var brandPill: some View {
+        let devCount = store.totalDeviatedLinesCount
+        let hasMapOverlay = store.selectedLineStatus != nil || store.selectedTripOption != nil
+        return HStack(spacing: 8) {
+            DeviaToLogoView(size: 30)
+            Button {
+                if devCount > 0 {
+                    store.requestDeviatedLinesFilterTrigger += 1
+                } else {
+                    store.requestLocationRecenter()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("DeviaTo")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.primary)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(devCount > 0 ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusLiveGreen)
+                            .frame(width: 6, height: 6)
+                        Text(devCount > 0 ? "\(devCount) deviazioni" : "Rete regolare")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(devCount > 0 ? DeviaToTheme.statusAlertRed : .secondary)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+
+            if hasMapOverlay {
                 Button {
                     withAnimation(.snappy(duration: 0.22)) {
-                        store.clearSelectedLine()
+                        store.clearMapSelection()
                     }
                 } label: {
                     Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
+                .buttonStyle(.plain)
                 .padding(.leading, 4)
+                .accessibilityLabel("Pulisci percorso dalla mappa")
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .deviatoGlassCapsule(interactive: true)
-        .onTapGesture(count: 2) {
-            store.requestLocationRecenter()
-        }
     }
 
     @ViewBuilder
@@ -281,10 +377,28 @@ struct HomeMapView: View {
         .mapControls {
             MapCompass()
         }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 12).onChanged { _ in
+                if store.guidance == nil {
+                    store.collapseSheetTrigger += 1
+                }
+            }
+        )
     }
 
     @MapContentBuilder
     private func tripLegAnnotations(idx: Int, leg: TripLeg, totalLegs: Int) -> some MapContent {
+        // Origin pin on the first leg
+        if idx == 0, let origin = leg.points.first {
+            Annotation("Partenza", coordinate: origin.clCoordinate, anchor: .center) {
+                Circle()
+                    .fill(DeviaToTheme.routeOutboundBlue)
+                    .frame(width: 14, height: 14)
+                    .overlay(Circle().stroke(.white, lineWidth: 2.5))
+                    .shadow(radius: 3)
+            }
+            .annotationTitles(.hidden)
+        }
         if leg.type == .transit, let from = leg.fromStop {
             Annotation(from.name, coordinate: from.coordinate.clCoordinate, anchor: .center) {
                 Circle()
@@ -369,7 +483,7 @@ struct HomeMapView: View {
         }
     }
 
-    private func regionFitting(_ coords: [GeoCoordinate]) -> MapCameraPosition {
+    private func regionFitting(_ coords: [GeoCoordinate], forGuidance: Bool = false) -> MapCameraPosition {
         if coords.count == 1 {
             return .region(
                 MKCoordinateRegion(
@@ -388,9 +502,15 @@ struct HomeMapView: View {
             minLon = min(minLon, c.longitude)
             maxLon = max(maxLon, c.longitude)
         }
-        let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2.0, longitude: (minLon + maxLon) / 2.0)
-        let latDelta = max(0.012, (maxLat - minLat) * 1.45)
-        let lonDelta = max(0.012, (maxLon - minLon) * 1.45)
+        let rawLatDelta = max(0.008, maxLat - minLat)
+        let rawLonDelta = max(0.008, maxLon - minLon)
+        let latMultiplier = forGuidance ? 2.15 : 1.55
+        let lonMultiplier = forGuidance ? 1.75 : 1.45
+        let latDelta = max(0.014, rawLatDelta * latMultiplier)
+        let lonDelta = max(0.014, rawLonDelta * lonMultiplier)
+        // Shift center slightly north so route badges stay below the top guidance overlay!
+        let centerLat = (minLat + maxLat) / 2.0 + (forGuidance ? latDelta * 0.14 : 0)
+        let center = CLLocationCoordinate2D(latitude: centerLat, longitude: (minLon + maxLon) / 2.0)
         return .region(MKCoordinateRegion(center: center, span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)))
     }
 }
@@ -508,33 +628,21 @@ private struct HomeDraggableSheetView: View {
 
     private func sheetContent(bottomInset: CGFloat) -> some View {
         VStack(spacing: 10) {
-            // Search Bar + Direct "Direzioni" CTA + Settings button
-            HStack(spacing: 8) {
-                Button {
-                    store.activeModal = .settings
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 42, height: 42)
-                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Menu e Impostazioni")
-
+            // Spacious Search Bar ("Dove vai?") + Compact "Direzioni" CTA (no duplicate left filter icon!)
+            HStack(spacing: 10) {
                 Button {
                     store.openDestinationSearch()
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
-                        Text("Dove vuoi andare?")
+                        Text("Dove vai?")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 12)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
@@ -550,7 +658,7 @@ private struct HomeDraggableSheetView: View {
                             .font(.subheadline.weight(.bold))
                     }
                     .foregroundStyle(DeviaToTheme.brandInk)
-                    .padding(.horizontal, 12)
+                    .padding(.horizontal, 14)
                     .padding(.vertical, 12)
                     .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
@@ -559,13 +667,16 @@ private struct HomeDraggableSheetView: View {
             .padding(.horizontal, 16)
 
             if sheetSnap != .collapsed {
-                // Fast matchedGeometryEffect tab bar
+                // Fast matchedGeometryEffect tab bar (auto-expands sheet on "Tutte le linee"!)
                 HStack(spacing: 6) {
                     ForEach(HomeTab.allCases, id: \.self) { tab in
                         let isSelected = selectedTab == tab
                         Button {
                             withAnimation(.snappy(duration: 0.22)) {
                                 selectedTab = tab
+                                if tab == .allLines && sheetSnap == .medium {
+                                    sheetSnap = .expanded
+                                }
                             }
                         } label: {
                             Text(tab.rawValue)
@@ -595,6 +706,7 @@ private struct HomeDraggableSheetView: View {
                         allLinesSection(bottomInset: bottomInset)
                     }
                 }
+                .transaction { $0.animation = nil }
                 .deviatoSoftScrollEdge()
             }
         }
@@ -858,7 +970,7 @@ private struct HomeDraggableSheetView: View {
     private var filteredLines: [TransitLine] {
         var base = store.lines
         if onlyDeviatedLines {
-            base = base.filter { store.deviationsSummary?.hasDeviation(routeId: $0.routeId) ?? false }
+            base = base.filter { store.hasActiveDeviation(routeId: $0.routeId) }
         }
         let q = lineFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return base }
@@ -869,7 +981,7 @@ private struct HomeDraggableSheetView: View {
     }
 
     private func lineRow(_ line: TransitLine) -> some View {
-        let hasDev = store.deviationsSummary?.hasDeviation(routeId: line.routeId) ?? false
+        let hasDev = store.hasActiveDeviation(routeId: line.routeId)
         let isLiveOn = store.isLiveTracking(line: line)
 
         return HStack(spacing: 10) {
@@ -914,7 +1026,7 @@ private struct HomeDraggableSheetView: View {
             if !line.isMetro {
                 Button {
                     withAnimation(.snappy(duration: 0.2)) {
-                        store.toggleLiveVehicles(for: line)
+                        _ = store.toggleLiveVehicles(for: line)
                     }
                 } label: {
                     HStack(spacing: 4) {

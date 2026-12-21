@@ -208,6 +208,7 @@ final class AppStore {
     var lines: [TransitLine] = []
     var stopIndex = StopIndex()
     var deviationsSummary: NetworkDeviationsSummary?
+    var discoveredDeviatedRouteIds: Set<String> = []
     var dataUpdatedAt: Date?
     var isLoadingIndex = false
     var indexError: String?
@@ -361,6 +362,34 @@ final class AppStore {
         isLoadingIndex = false
     }
 
+    func hasActiveDeviation(routeId: String) -> Bool {
+        if deviationsSummary?.hasDeviation(routeId: routeId) == true { return true }
+        return discoveredDeviatedRouteIds.contains(routeId)
+    }
+
+    var totalDeviatedLinesCount: Int {
+        var ids = discoveredDeviatedRouteIds
+        if let byRoute = deviationsSummary?.byRoute {
+            for (k, v) in byRoute where v.hasActiveDeviation {
+                ids.insert(k)
+            }
+        }
+        return ids.count
+    }
+
+    func clearMapSelection() {
+        selectedLineStatus = nil
+        selectedLineDirectionFilter = nil
+        selectedTripOption = nil
+        fullRouteBackgroundLines = []
+        activeTripSegmentLines = []
+        tripRouteColorsByNormalizedKey = [:]
+        showLiveVehicles = false
+        liveTrackedLineRouteId = nil
+        stopVehiclePolling()
+        liveVehicles = []
+    }
+
     func handleDeepLink(_ url: URL) {
         guard url.scheme == "deviato" else { return }
         switch url.host {
@@ -368,12 +397,44 @@ final class AppStore {
             expandGuidance()
         case "stop":
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            if let code = comps?.queryItems?.first(where: { $0.name == "code" || $0.name == "id" })?.value {
-                if let match = stopIndex.stops.first(where: { $0.stop.code == code || $0.stop.id == code }) {
-                    activeModal = .stop(match.stop)
-                } else if let fav = favoriteStops.first(where: { $0.code == code || $0.id == code }) {
-                    activeModal = .stop(TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate))
-                }
+            let code = comps?.queryItems?.first(where: { $0.name == "code" })?.value
+            let idParam = comps?.queryItems?.first(where: { $0.name == "id" })?.value
+            let nameParam = comps?.queryItems?.first(where: { $0.name == "name" })?.value?.removingPercentEncoding
+
+            // Clear stale route overlays when jumping to a specific stop from Widget.
+            if guidance == nil {
+                clearMapSelection()
+            }
+
+            // Priority 1: Exact palina CODE match (prevents code "40" matching stop id "40" = Pianezza!).
+            if let code, !code.isEmpty,
+               let byCode = stopIndex.stops.first(where: { $0.stop.code == code }) {
+                focusMap(on: [byCode.stop.coordinate])
+                activeModal = .stop(byCode.stop)
+                return
+            }
+            if let code, !code.isEmpty,
+               let fav = favoriteStops.first(where: { $0.code == code }) {
+                let s = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
+                focusMap(on: [s.coordinate])
+                activeModal = .stop(s)
+                return
+            }
+            if let idParam, !idParam.isEmpty,
+               let byId = stopIndex.stops.first(where: { $0.stop.id == idParam }) {
+                focusMap(on: [byId.stop.coordinate])
+                activeModal = .stop(byId.stop)
+                return
+            }
+            if let code, !code.isEmpty {
+                // Cold-start fallback before fermate.json finishes loading
+                let fallbackStop = TransitStop(
+                    id: idParam ?? code,
+                    code: code,
+                    name: (nameParam?.isEmpty == false ? nameParam! : "Palina \(code)"),
+                    coordinate: .turinCenter
+                )
+                activeModal = .stop(fallbackStop)
             }
         default:
             activeModal = nil
@@ -384,6 +445,9 @@ final class AppStore {
 
     func selectLineOnMap(_ line: TransitLine) async {
         if let status = try? await repository.loadLineStatus(line: line) {
+            if status.hasActiveDeviation {
+                discoveredDeviatedRouteIds.insert(line.routeId)
+            }
             selectedLineStatus = status
             selectedLineDirectionFilter = nil
             let pts = status.shapes.flatMap(\.points)
@@ -529,6 +593,13 @@ final class AppStore {
             includeScheduledTrips: includeScheduledTrips
         )
         guard activePlanningRequestId == requestId else { return }
+        for opt in results {
+            for leg in opt.transitLegs where leg.hasDeviation {
+                if let rid = leg.line?.routeId {
+                    discoveredDeviatedRouteIds.insert(rid)
+                }
+            }
+        }
         plannedOptions = results
         isPlanningTrips = false
 

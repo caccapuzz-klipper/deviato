@@ -3,7 +3,7 @@ import DeviaToCore
 @preconcurrency import MapKit
 import SwiftUI
 
-// MARK: - Unified Search View (reusable standalone sheet OR pushed inside TripPlannerSheet!)
+// MARK: - Unified Search Sheet (standalone or pushed inside TripPlannerSheet)
 
 struct UnifiedSearchSheet: View {
     @Environment(AppStore.self) private var store
@@ -18,10 +18,17 @@ struct UnifiedSearchSheet: View {
                 savingFavoritePreset: savingFavoritePreset,
                 onPicked: { selection in
                     if let preset = savingFavoritePreset {
-                        let icon = preset == "Casa" ? "house.fill" : (preset == "Lavoro" ? "briefcase.fill" : "star.fill")
-                        let label = preset == "Preferito" ? selection.name : preset
-                        store.saveFavoritePlace(selection, label: label, icon: icon)
-                        dismiss()
+                        if preset == "WIDGET" {
+                            if let stop = selection.stop {
+                                store.setWidgetStop(stop, arrivals: nil)
+                            }
+                            dismiss()
+                        } else {
+                            let icon = preset == "Casa" ? "house.fill" : (preset == "Lavoro" ? "briefcase.fill" : "star.fill")
+                            let label = preset == "Preferito" ? selection.name : preset
+                            store.saveFavoritePlace(selection, label: label, icon: icon)
+                            dismiss()
+                        }
                     } else {
                         store.applyPlaceSelection(selection, pickingOrigin: pickingOrigin, openPlanner: true)
                     }
@@ -36,6 +43,8 @@ struct UnifiedSearchSheet: View {
     }
 }
 
+/// Zero-friction search view with a FIXED custom TextField (never gets stuck like `.searchable`),
+/// auto-focus on open, strict Turin bounding-box filtering, POI support, and urban-first GTT stops.
 struct PlaceSearchListView: View {
     @Environment(AppStore.self) private var store
     let pickingOrigin: Bool
@@ -47,6 +56,9 @@ struct PlaceSearchListView: View {
     @State private var isSearchingPlaces = false
     @State private var searchTask: Task<Void, Never>?
     @State private var savedToastText: String?
+    @FocusState private var isSearchFocused: Bool
+
+    private var isWidgetMode: Bool { savingFavoritePreset == "WIDGET" }
 
     private var isQueryEmpty: Bool {
         query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -54,243 +66,309 @@ struct PlaceSearchListView: View {
 
     private var matchingStops: [SearchableStop] {
         guard !isQueryEmpty else { return [] }
-        return store.stopIndex.search(query: query, limit: 8)
+        return store.stopIndex.search(query: query, near: store.userCoordinate, limit: 10)
     }
 
     var body: some View {
-        List {
-            if let toast = savedToastText {
-                Section {
-                    Label(toast, systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(DeviaToTheme.statusLiveGreen)
+        VStack(spacing: 0) {
+            // Always-visible custom search bar (never hidden in scroll, never gets stuck!)
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField(
+                    isWidgetMode ? "Cerca fermata o n° palina (es. 40, Porta Nuova)" : "Indirizzo, piazza, luogo o fermata",
+                    text: $query
+                )
+                .focused($isSearchFocused)
+                .submitLabel(.search)
+                .autocorrectionDisabled()
+                if !query.isEmpty {
+                    Button {
+                        query = ""
+                        placeResults = []
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(Color(.systemGroupedBackground))
 
-            if pickingOrigin && savingFavoritePreset == nil {
-                Button {
-                    let current = PlaceSelection(
-                        id: "current-location",
-                        name: "La tua posizione",
-                        subtitle: nil,
-                        coordinate: store.userCoordinate,
-                        stop: nil
-                    )
-                    onPicked(current)
-                } label: {
-                    Label("Usa la posizione attuale", systemImage: "location.fill")
-                        .foregroundStyle(.primary)
+            List {
+                if let toast = savedToastText {
+                    Section {
+                        Label(toast, systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                    }
                 }
-            }
 
-            if isQueryEmpty && savingFavoritePreset == nil && store.showFavoritePlacesInSearch && !store.favoritePlaces.isEmpty {
-                Section("Indirizzi preferiti") {
-                    ForEach(store.favoritePlaces) { place in
+                // Immediate "Posizione attuale" chip when picking origin
+                if pickingOrigin && savingFavoritePreset == nil {
+                    Section {
                         Button {
-                            let sel = PlaceSelection(
-                                id: place.id,
-                                name: place.label,
-                                subtitle: place.address,
-                                coordinate: place.coordinate,
-                                stop: place.stopId.map {
-                                    TransitStop(id: $0, code: place.stopCode, name: place.label, coordinate: place.coordinate)
-                                }
+                            pickAndDismissKeyboard(
+                                PlaceSelection(
+                                    id: "current-location",
+                                    name: "La tua posizione",
+                                    subtitle: "GPS attuale",
+                                    coordinate: store.userCoordinate,
+                                    stop: nil
+                                )
                             )
-                            onPicked(sel)
                         } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: place.icon)
-                                    .foregroundStyle(DeviaToTheme.brandAccent)
-                                    .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(place.label)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    if let addr = place.address, addr != place.label {
-                                        Text(addr)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
+                            HStack(spacing: 10) {
+                                Image(systemName: "location.fill")
+                                    .foregroundStyle(DeviaToTheme.routeOutboundBlue)
+                                Text("Posizione attuale")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                if store.originPlace == nil || store.originPlace?.id == "current-location" {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(DeviaToTheme.routeOutboundBlue)
                                 }
-                            }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                store.removeFavoritePlace(place.id)
-                            } label: {
-                                Label("Elimina", systemImage: "trash")
                             }
                         }
                     }
                 }
-            }
 
-            if isQueryEmpty && savingFavoritePreset == nil && store.showSearchHistory && !store.recentPlaces.isEmpty {
-                Section("Cronologia ricerche") {
-                    ForEach(store.recentPlaces) { place in
-                        Button {
-                            let sel = PlaceSelection(
-                                id: place.id,
-                                name: place.label,
-                                subtitle: place.address,
-                                coordinate: place.coordinate,
-                                stop: place.stopId.map {
-                                    TransitStop(id: $0, code: place.stopCode, name: place.label, coordinate: place.coordinate)
-                                }
-                            )
-                            onPicked(sel)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: place.icon)
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 24)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(place.label)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    if let addr = place.address, addr != place.label {
-                                        Text(addr)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                            }
-                        }
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                store.removeRecentPlace(place.id)
-                            } label: {
-                                Label("Rimuovi", systemImage: "trash")
-                            }
-                        }
-                    }
-                }
-            }
-
-            if isQueryEmpty && savingFavoritePreset != nil {
-                Section {
-                    Text("Cerca l'indirizzo (es. Corso Regina Margherita 191) e toccalo per salvarlo come «\(savingFavoritePreset ?? "Preferito")».")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            if !placeResults.isEmpty {
-                Section("Luoghi e indirizzi") {
-                    ForEach(placeResults, id: \.self) { item in
-                        let coord = item.placemark.coordinate
-                        let selection = PlaceSelection(
-                            id: "\(coord.latitude),\(coord.longitude)-\(item.name ?? "")",
-                            name: item.name ?? item.placemark.title ?? "Indirizzo",
-                            subtitle: item.placemark.title,
-                            coordinate: GeoCoordinate(latitude: coord.latitude, longitude: coord.longitude),
-                            stop: nil
-                        )
-                        HStack(spacing: 10) {
+                if isQueryEmpty && savingFavoritePreset == nil && store.showFavoritePlacesInSearch && !store.favoritePlaces.isEmpty {
+                    Section("Indirizzi preferiti") {
+                        ForEach(store.favoritePlaces) { place in
                             Button {
-                                onPicked(selection)
+                                let sel = PlaceSelection(
+                                    id: place.id,
+                                    name: place.label,
+                                    subtitle: place.address,
+                                    coordinate: place.coordinate,
+                                    stop: place.stopId.map {
+                                        TransitStop(id: $0, code: place.stopCode, name: place.label, coordinate: place.coordinate)
+                                    }
+                                )
+                                pickAndDismissKeyboard(sel)
                             } label: {
                                 HStack(spacing: 12) {
-                                    Image(systemName: "mappin.and.ellipse")
+                                    Image(systemName: place.icon)
                                         .foregroundStyle(DeviaToTheme.brandAccent)
                                         .frame(width: 24)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(selection.name)
+                                        Text(place.label)
                                             .font(.subheadline.weight(.semibold))
                                             .foregroundStyle(.primary)
-                                        if let sub = selection.subtitle {
-                                            Text(sub)
+                                        if let addr = place.address, addr != place.label {
+                                            Text(addr)
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                                 .lineLimit(1)
                                         }
                                     }
-                                    Spacer()
                                 }
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-
-                            if savingFavoritePreset == nil {
-                                saveAsFavoriteMenu(for: selection)
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    store.removeFavoritePlace(place.id)
+                                } label: {
+                                    Label("Elimina", systemImage: "trash")
+                                }
                             }
                         }
                     }
                 }
-            } else if isSearchingPlaces {
-                Section("Luoghi e indirizzi") {
-                    HStack {
-                        ProgressView()
-                        Text("Ricerca indirizzi a Torino…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
 
-            if !matchingStops.isEmpty {
-                Section("Fermate GTT") {
-                    ForEach(matchingStops) { item in
-                        let selection = PlaceSelection(
-                            id: "stop-\(item.stop.id)",
-                            name: item.stop.name,
-                            subtitle: item.stop.code.map { "Palina \($0)" },
-                            coordinate: item.stop.coordinate,
-                            stop: item.stop
-                        )
-                        HStack(spacing: 10) {
+                if isQueryEmpty && savingFavoritePreset == nil && store.showSearchHistory && !store.recentPlaces.isEmpty {
+                    Section("Cronologia ricerche") {
+                        ForEach(store.recentPlaces) { place in
                             Button {
-                                onPicked(selection)
+                                let sel = PlaceSelection(
+                                    id: place.id,
+                                    name: place.label,
+                                    subtitle: place.address,
+                                    coordinate: place.coordinate,
+                                    stop: place.stopId.map {
+                                        TransitStop(id: $0, code: place.stopCode, name: place.label, coordinate: place.coordinate)
+                                    }
+                                )
+                                pickAndDismissKeyboard(sel)
                             } label: {
                                 HStack(spacing: 12) {
-                                    Image(systemName: "bus.fill")
+                                    Image(systemName: place.icon)
                                         .foregroundStyle(.secondary)
                                         .frame(width: 24)
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.stop.name)
-                                            .font(.subheadline.weight(.semibold))
+                                        Text(place.label)
+                                            .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
-                                        HStack(spacing: 6) {
-                                            if let code = item.stop.code {
-                                                Text("Palina \(code)")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            let previewLines = Array(Set(item.passages.map(\.routeId))).prefix(4)
-                                            if !previewLines.isEmpty {
-                                                Text("· \(previewLines.joined(separator: ", "))")
+                                        if let addr = place.address, addr != place.label {
+                                            Text(addr)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                            }
+                            .swipeActions(edge: .trailing) {
+                                Button(role: .destructive) {
+                                    store.removeRecentPlace(place.id)
+                                } label: {
+                                    Label("Rimuovi", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if isQueryEmpty && savingFavoritePreset != nil {
+                    Section {
+                        Text(isWidgetMode
+                             ? "Cerca una fermata GTT (per nome o numero palina) e toccala per mostrarla nel Widget Home."
+                             : "Cerca l'indirizzo (es. Corso Regina Margherita 191) e toccalo per salvarlo come «\(savingFavoritePreset ?? "Preferito")».")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                // Places & addresses (strictly filtered inside Turin metro area!)
+                if !isWidgetMode && !placeResults.isEmpty {
+                    Section("Luoghi e indirizzi a Torino") {
+                        ForEach(placeResults, id: \.self) { item in
+                            let coord = item.placemark.coordinate
+                            let selection = PlaceSelection(
+                                id: "\(coord.latitude),\(coord.longitude)-\(item.name ?? "")",
+                                name: item.name ?? item.placemark.title ?? "Indirizzo",
+                                subtitle: item.placemark.title,
+                                coordinate: GeoCoordinate(latitude: coord.latitude, longitude: coord.longitude),
+                                stop: nil
+                            )
+                            HStack(spacing: 10) {
+                                Button {
+                                    pickAndDismissKeyboard(selection)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "mappin.and.ellipse")
+                                            .foregroundStyle(DeviaToTheme.brandAccent)
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(selection.name)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            if let sub = selection.subtitle {
+                                                Text(sub)
                                                     .font(.caption)
                                                     .foregroundStyle(.secondary)
                                                     .lineLimit(1)
                                             }
                                         }
+                                        Spacer()
                                     }
-                                    Spacer()
+                                    .contentShape(Rectangle())
                                 }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                                .buttonStyle(.plain)
 
-                            if savingFavoritePreset == nil {
-                                saveAsFavoriteMenu(for: selection)
+                                if savingFavoritePreset == nil {
+                                    saveAsFavoriteMenu(for: selection)
+                                }
+                            }
+                        }
+                    }
+                } else if !isWidgetMode && isSearchingPlaces {
+                    Section("Luoghi e indirizzi a Torino") {
+                        HStack {
+                            ProgressView()
+                            Text("Ricerca a Torino…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                // GTT Stops (urban-first & cleanName!)
+                if !matchingStops.isEmpty {
+                    Section("Fermate GTT") {
+                        ForEach(matchingStops) { item in
+                            let clean = item.stop.cleanName
+                            let selection = PlaceSelection(
+                                id: "stop-\(item.stop.id)",
+                                name: clean,
+                                subtitle: item.stop.code.map { "Palina \($0)" },
+                                coordinate: item.stop.coordinate,
+                                stop: item.stop
+                            )
+                            HStack(spacing: 10) {
+                                Button {
+                                    pickAndDismissKeyboard(selection)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "bus.fill")
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(clean)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            HStack(spacing: 6) {
+                                                if let code = item.stop.code {
+                                                    Text("Palina \(code)")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                let previewLines = Array(Set(item.passages.map(\.routeId))).prefix(4)
+                                                if !previewLines.isEmpty {
+                                                    Text("· \(previewLines.joined(separator: ", "))")
+                                                        .font(.caption)
+                                                        .foregroundStyle(.secondary)
+                                                        .lineLimit(1)
+                                                }
+                                            }
+                                        }
+                                        Spacer()
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                if savingFavoritePreset == nil {
+                                    saveAsFavoriteMenu(for: selection)
+                                }
                             }
                         }
                     }
                 }
             }
+            .listStyle(.insetGrouped)
+            .scrollDismissesKeyboard(.interactively)
         }
-        .deviatoSoftScrollEdge()
+        .background(Color(.systemGroupedBackground))
         .navigationTitle(navigationTitleText)
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Indirizzo, piazza, luogo o fermata")
+        .onAppear {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(120))
+                isSearchFocused = true
+            }
+        }
         .onChange(of: query) { _, newValue in
-            scheduleLocalSearch(query: newValue)
+            if !isWidgetMode {
+                scheduleLocalSearch(query: newValue)
+            }
         }
     }
 
+    private func pickAndDismissKeyboard(_ selection: PlaceSelection) {
+        isSearchFocused = false
+        onPicked(selection)
+    }
+
     private var navigationTitleText: String {
+        if isWidgetMode { return "Fermata Widget Home" }
         if let preset = savingFavoritePreset { return "Salva \(preset)" }
         return pickingOrigin ? "Da dove parti?" : "Dove vuoi andare?"
     }
@@ -323,10 +401,11 @@ struct PlaceSearchListView: View {
         }
     }
 
+    /// Searches Apple MapKit strictly filtering to Turin & first-belt metro area (never Poli RM!).
     private func scheduleLocalSearch(query: String) {
         searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 3 else {
+        guard trimmed.count >= 2 else {
             placeResults = []
             isSearchingPlaces = false
             return
@@ -336,22 +415,35 @@ struct PlaceSearchListView: View {
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled else { return }
 
-            let request = MKLocalSearch.Request()
-            request.naturalLanguageQuery = trimmed
-            request.region = MKCoordinateRegion(
+            let turinRegion = MKCoordinateRegion(
                 center: GeoCoordinate.turinCenter.clCoordinate,
-                span: MKCoordinateSpan(latitudeDelta: 0.28, longitudeDelta: 0.28)
+                span: MKCoordinateSpan(latitudeDelta: 0.22, longitudeDelta: 0.22)
             )
-            let search = MKLocalSearch(request: request)
-            if let response = try? await search.start(), !Task.isCancelled {
-                placeResults = Array(response.mapItems.prefix(6))
+
+            func runSearch(_ q: String) async -> [MKMapItem] {
+                let req = MKLocalSearch.Request()
+                req.naturalLanguageQuery = q
+                req.region = turinRegion
+                req.resultTypes = [.address, .pointOfInterest]
+                guard let response = try? await MKLocalSearch(request: req).start() else { return [] }
+                return response.mapItems.filter { item in
+                    let c = item.placemark.coordinate
+                    return GeoCoordinate(latitude: c.latitude, longitude: c.longitude).isInTurinSearchArea
+                }
             }
+
+            var items = await runSearch(trimmed)
+            if items.isEmpty && !trimmed.lowercased().contains("torino") {
+                items = await runSearch("\(trimmed) Torino")
+            }
+            guard !Task.isCancelled else { return }
+            placeResults = Array(items.prefix(6))
             isSearchingPlaces = false
         }
     }
 }
 
-// MARK: - Single-NavigationStack Directions Sheet (Zero bounce / close-reopen!)
+// MARK: - Single-NavigationStack Directions Sheet (62% detent showing live map above!)
 
 private enum PlannerNavRoute: Hashable {
     case pickOrigin
@@ -364,6 +456,12 @@ struct TripPlannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var navPath: [PlannerNavRoute] = []
     @State private var swapCount = 0
+
+    private var isOutOfTurinArea: Bool {
+        if let o = store.originPlace, !o.coordinate.isInTurinSearchArea { return true }
+        if let d = store.destinationPlace, !d.coordinate.isInTurinSearchArea { return true }
+        return false
+    }
 
     var body: some View {
         NavigationStack(path: $navPath) {
@@ -412,33 +510,32 @@ struct TripPlannerSheet: View {
                         emptyDestinationPrompt
                     } else if store.isPlanningTrips {
                         VStack(spacing: 12) {
-                            ProgressView()
-                            Text("Calcolo percorsi reali (live e programmati)…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                            SkeletonRouteCardView()
+                            SkeletonRouteCardView()
+                            SkeletonRouteCardView()
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 48)
+                        .padding(.horizontal, 16)
                     } else if store.plannedOptions.isEmpty {
                         VStack(spacing: 10) {
-                            Image(systemName: "map")
+                            Image(systemName: isOutOfTurinArea ? "location.slash" : "map")
                                 .font(.largeTitle)
                                 .foregroundStyle(.secondary)
-                            Text("Nessun percorso trovato")
+                            Text(isOutOfTurinArea ? "Località fuori dalla rete GTT" : "Nessun percorso trovato")
                                 .font(.headline)
-                            Text("Prova ad attivare «Programmati» o cambiare origine e destinazione.")
+                            Text(emptyResultsSubtitle)
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
                         }
-                        .padding(36)
+                        .padding(32)
                     } else {
                         LazyVStack(spacing: 12) {
                             ForEach(store.plannedOptions) { option in
                                 TripOptionCardView(
                                     option: option,
                                     isSelected: store.selectedTripOption?.id == option.id,
-                                    onSelect: {
+                                    onSelect: { store.selectTripOption(option) },
+                                    onDetails: {
                                         store.selectTripOption(option)
                                         navPath.append(.tripDetail(option.id))
                                     },
@@ -493,6 +590,19 @@ struct TripPlannerSheet: View {
                 }
             }
         }
+        .presentationDetents([.fraction(0.62), .large])
+        .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.62)))
+        .presentationDragIndicator(.visible)
+    }
+
+    private var emptyResultsSubtitle: String {
+        if isOutOfTurinArea {
+            return "Seleziona un indirizzo o una fermata nell'area di Torino e provincia."
+        }
+        if !store.includeScheduledTrips {
+            return "Nessun passaggio live imminente: attiva «Programmati» per vedere anche gli orari da tabella."
+        }
+        return "Prova a cambiare origine, destinazione o disattivare «Meno a piedi»."
     }
 
     private var routeInputsCard: some View {
@@ -502,9 +612,9 @@ struct TripPlannerSheet: View {
                     navPath.append(.pickOrigin)
                 } label: {
                     HStack(spacing: 10) {
-                        Circle()
-                            .fill(DeviaToTheme.routeOutboundBlue)
-                            .frame(width: 9, height: 9)
+                        Image(systemName: store.originPlace == nil || store.originPlace?.id == "current-location" ? "location.fill" : "circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(DeviaToTheme.routeOutboundBlue)
                         Text(store.originPlace?.name ?? "La tua posizione")
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.primary)
@@ -603,7 +713,7 @@ struct TripPlannerSheet: View {
                 .foregroundStyle(DeviaToTheme.brandAccent)
             Text("Scegli dove andare")
                 .font(.headline)
-            Text("Tocca «Scegli destinazione…» per cercare un indirizzo, un luogo o una fermata GTT. Vedrai sia i percorsi live sia quelli programmati.")
+            Text("Tocca «Scegli destinazione…» per cercare un indirizzo, un luogo o una fermata GTT a Torino.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -623,7 +733,6 @@ struct TripDetailGoogleMapsView: View {
         VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    // Header summary (e.g. "41 min · Arrivo 22:42 · 10 > 72")
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .firstTextBaseline) {
                             Text("\(option.totalMinutes) min")
@@ -662,18 +771,15 @@ struct TripDetailGoogleMapsView: View {
 
                     Divider()
 
-                    // Vertical Google Maps-style transit rail
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(option.legs.enumerated()), id: \.element.id) { idx, leg in
                             if leg.type == .walk {
                                 walkRow(leg)
                             } else {
-                                let tIdx = transitIndex(forLegIndex: idx)
-                                transitRow(leg, transitIndex: tIdx)
+                                transitRow(leg, transitIndex: transitIndex(forLegIndex: idx))
                             }
                         }
 
-                        // Final destination pin row
                         if let last = option.legs.last {
                             HStack(spacing: 14) {
                                 Image(systemName: "mappin.circle.fill")
@@ -681,7 +787,7 @@ struct TripDetailGoogleMapsView: View {
                                     .foregroundStyle(DeviaToTheme.statusAlertRed)
                                     .frame(width: 28)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(last.toName)
+                                    Text(last.toStop?.cleanName ?? last.toName)
                                         .font(.headline)
                                     Text("Destinazione")
                                         .font(.caption)
@@ -704,7 +810,6 @@ struct TripDetailGoogleMapsView: View {
 
             Divider()
 
-            // Prominent bottom Start Guidance CTA
             Button {
                 startFeedback += 1
                 onStartGuidance()
@@ -753,7 +858,7 @@ struct TripDetailGoogleMapsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Cammina \(leg.durationMinutes) min (\(Int(leg.distanceMeters.rounded())) m)")
                     .font(.subheadline.weight(.medium))
-                Text("verso \(leg.toName)")
+                Text("verso \(leg.toStop?.cleanName ?? leg.toName)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -765,8 +870,9 @@ struct TripDetailGoogleMapsView: View {
 
     private func transitRow(_ leg: TripLeg, transitIndex: Int) -> some View {
         let color = DeviaToTheme.tripLegColor(transitIndex: transitIndex, line: leg.line, hasDeviation: leg.hasDeviation).color
+        let fromClean = leg.fromStop?.cleanName ?? leg.fromName
+        let toClean = leg.toStop?.cleanName ?? leg.toName
         return HStack(alignment: .top, spacing: 14) {
-            // Thick colored vertical rail like Google Maps
             VStack(spacing: 0) {
                 ZStack {
                     Circle()
@@ -789,10 +895,9 @@ struct TripDetailGoogleMapsView: View {
             .frame(width: 28)
 
             VStack(alignment: .leading, spacing: 8) {
-                // Boarding stop + time
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 1) {
-                        Text(leg.fromName)
+                        Text(fromClean)
                             .font(.headline)
                         if let code = leg.fromStop?.code {
                             Text("Palina \(code)")
@@ -809,7 +914,6 @@ struct TripDetailGoogleMapsView: View {
                     }
                 }
 
-                // Line pill + Headsign
                 HStack(spacing: 8) {
                     Text(leg.line?.shortName ?? "?")
                         .font(.subheadline.weight(.heavy))
@@ -822,7 +926,6 @@ struct TripDetailGoogleMapsView: View {
                         .lineLimit(2)
                 }
 
-                // Live vs Programmato + stop count
                 HStack(spacing: 6) {
                     if leg.isRealtime && !leg.isMetroStatic {
                         LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 5)
@@ -863,9 +966,8 @@ struct TripDetailGoogleMapsView: View {
                     .foregroundStyle(c)
                 }
 
-                // Alighting stop + arrival time
                 HStack(alignment: .firstTextBaseline) {
-                    Text(leg.toName)
+                    Text(toClean)
                         .font(.subheadline.weight(.semibold))
                     Spacer()
                     if let arr = leg.scheduledArrival {
@@ -887,6 +989,7 @@ private struct TripOptionCardView: View {
     let option: TripOption
     let isSelected: Bool
     let onSelect: () -> Void
+    let onDetails: () -> Void
     let onStart: () -> Void
 
     @State private var startFeedback = 0
@@ -895,39 +998,44 @@ private struct TripOptionCardView: View {
         option.transitLegs.contains { $0.isRealtime && !$0.isMetroStatic }
     }
 
+    private func countdownText(for leg: TripLeg) -> String {
+        guard let dep = leg.scheduledDeparture else { return "" }
+        let mins = Int(ceil(dep.timeIntervalSinceNow / 60.0))
+        if mins <= 0 { return " (adesso)" }
+        if mins == 1 { return " (tra 1 min)" }
+        if mins <= 45 { return " (tra \(mins) min)" }
+        return ""
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("\(option.totalMinutes) min")
-                            .font(.title3.weight(.bold))
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-                        if isLiveOption {
-                            StatusPillView(label: "Live", color: DeviaToTheme.statusLiveGreen, pulse: true)
-                        } else {
-                            StatusPillView(label: "Programmato", color: DeviaToTheme.routeOutboundBlue, icon: "clock")
-                        }
-                        if option.transfers > 0 {
-                            Text("· \(option.transfers) \(option.transfers == 1 ? "cambio" : "cambi")")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    if let dep = option.departureTime, let arr = option.arrivalTime {
-                        Text("\(TimeFormatterUtil.hhmm(dep)) → \(TimeFormatterUtil.hhmm(arr)) · \(Int(option.totalWalkMeters.rounded())) m a piedi")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+            // Top row: Duration + Live/Programmato pill (never wraps!)
+            HStack(alignment: .center, spacing: 6) {
+                Text("\(option.totalMinutes) min")
+                    .font(.title3.weight(.bold))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .lineLimit(1)
+                if isLiveOption {
+                    StatusPillView(label: "Live", color: DeviaToTheme.statusLiveGreen, pulse: true)
+                } else {
+                    StatusPillView(label: "Programmato", color: DeviaToTheme.routeOutboundBlue, icon: "clock")
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 if option.hasAnyDeviation {
                     StatusPillView(label: "Deviata", color: DeviaToTheme.statusAlertRed, icon: "exclamationmark.triangle.fill")
                 }
             }
 
-            // Route leg sequence badges colored to match the map!
+            if let dep = option.departureTime, let arr = option.arrivalTime {
+                let transfersText = option.transfers == 0 ? "Diretto" : "\(option.transfers) \(option.transfers == 1 ? "cambio" : "cambi")"
+                Text("\(TimeFormatterUtil.hhmm(dep)) → \(TimeFormatterUtil.hhmm(arr)) · \(transfersText) · \(Int(option.totalWalkMeters.rounded())) m a piedi")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            // Route leg sequence badges colored to match the map
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Array(option.transitLegs.enumerated()), id: \.element.id) { idx, leg in
@@ -951,7 +1059,11 @@ private struct TripOptionCardView: View {
                 }
             }
 
+            // Clean stop name + countdown (no redundant "Fermata 1732 - SACCARELLI (1732)")
             if let first = option.transitLegs.first {
+                let fromClean = first.fromStop?.cleanName ?? first.fromName
+                let codePart = first.fromStop?.code.map { " (\($0))" } ?? ""
+                let depPart = first.departureTimeLabel.map { " · \($0)\(countdownText(for: first))" } ?? ""
                 HStack(spacing: 6) {
                     if first.isRealtime && !first.isMetroStatic {
                         LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 6)
@@ -960,18 +1072,24 @@ private struct TripOptionCardView: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    Text(first.isMetroStatic
-                         ? "Metro \(first.line?.shortName ?? "M1") · Programmato \(first.departureTimeLabel ?? "")"
-                         : "Da \(first.fromName)\(first.fromStop?.code.map { " (\($0))" } ?? "") · \(first.departureTimeLabel ?? "Programmato")\(first.isRealtime ? " · Live" : "")")
+                    Text("Da \(fromClean)\(codePart)\(depPart)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
 
             HStack {
-                Label("Tocca per i dettagli", systemImage: "list.bullet")
-                    .font(.caption.weight(.medium))
+                Button(action: onDetails) {
+                    HStack(spacing: 3) {
+                        Text("Dettagli")
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.bold))
+                    }
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
 
                 Spacer()
 

@@ -23,6 +23,12 @@ public struct GeoCoordinate: Sendable, Codable, Equatable, Hashable {
         longitude <= GTTConfig.bboxMaxLon
     }
 
+    /// Tighter Turin & first-belt metro area bounding box for filtering out-of-area search results (e.g. Poli RM).
+    public var isInTurinSearchArea: Bool {
+        latitude >= 44.85 && latitude <= 45.28 &&
+        longitude >= 7.38 && longitude <= 7.98
+    }
+
     /// Great-circle Haversine distance in meters.
     public func distance(to other: GeoCoordinate) -> Double {
         let earthRadius = 6_371_000.0
@@ -165,6 +171,26 @@ public struct TransitStop: Sendable, Codable, Identifiable, Equatable, Hashable 
         if let code, !code.isEmpty { return code }
         return id
     }
+
+    /// Removes redundant GTT prefixes like "Fermata 1732 - SACCARELLI" -> "Saccarelli" (or clean title).
+    public var cleanName: String {
+        var s = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip leading "Fermata <digits> - " or "Fermata <digits> "
+        if s.lowercased().hasPrefix("fermata ") {
+            let afterPrefix = s.dropFirst("fermata ".count)
+            if let dashRange = afterPrefix.range(of: " - ") {
+                s = String(afterPrefix[dashRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let spaceIdx = afterPrefix.firstIndex(of: " "),
+                      afterPrefix[..<spaceIdx].allSatisfy(\.isNumber) {
+                s = String(afterPrefix[afterPrefix.index(after: spaceIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        // Convert ALL-CAPS GTT stop names into clean title case while preserving acronyms.
+        if !s.isEmpty && s == s.uppercased() && s.rangeOfCharacter(from: .lowercaseLetters) == nil {
+            s = s.localizedCapitalized
+        }
+        return s.isEmpty ? name : s
+    }
 }
 
 public struct RoutePassage: Sendable, Codable, Equatable, Hashable {
@@ -200,26 +226,40 @@ public struct StopIndex: Sendable {
         self.headsigns = headsigns
     }
 
-    public func search(query: String, limit: Int = 20) -> [SearchableStop] {
+    public func search(query: String, near reference: GeoCoordinate = .turinCenter, limit: Int = 20) -> [SearchableStop] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return Array(stops.prefix(limit)) }
 
-        var exactCode: [SearchableStop] = []
-        var prefixMatch: [SearchableStop] = []
-        var containsMatch: [SearchableStop] = []
+        var scored: [(item: SearchableStop, tier: Int, distance: Double)] = []
+        scored.reserveCapacity(64)
 
         for item in stops {
             let code = (item.stop.code ?? "").lowercased()
-            let name = item.stop.name.lowercased()
+            let clean = item.stop.cleanName.lowercased()
+            let raw = item.stop.name.lowercased()
+            let dist = reference.distance(to: item.stop.coordinate)
+            let isUrban = GeoCoordinate.turinCenter.distance(to: item.stop.coordinate) <= 13_000.0
+
+            let tier: Int?
             if code == q || item.stop.id.lowercased() == q {
-                exactCode.append(item)
-            } else if name.hasPrefix(q) || code.hasPrefix(q) {
-                prefixMatch.append(item)
-            } else if name.contains(q) {
-                containsMatch.append(item)
+                tier = 0
+            } else if clean.hasPrefix(q) || code.hasPrefix(q) {
+                tier = isUrban ? 1 : 3
+            } else if clean.contains(q) || raw.contains(q) {
+                tier = isUrban ? 2 : 4
+            } else {
+                tier = nil
+            }
+            if let tier {
+                scored.append((item, tier, dist))
             }
         }
-        return Array((exactCode + prefixMatch + containsMatch).prefix(limit))
+
+        scored.sort { a, b in
+            if a.tier != b.tier { return a.tier < b.tier }
+            return a.distance < b.distance
+        }
+        return Array(scored.prefix(limit).map(\.item))
     }
 }
 

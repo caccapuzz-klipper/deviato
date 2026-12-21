@@ -339,14 +339,27 @@ struct StopDetailSheet: View {
     @State private var isLoading = true
     @State private var widgetFeedback = 0
     @State private var starFeedback = 0
+    @State private var showWidgetToast = false
+
+    private var isActiveInWidget: Bool {
+        store.widgetStopId == stop.id || showWidgetToast
+    }
 
     var body: some View {
         NavigationStack {
             List {
+                if showWidgetToast {
+                    Section {
+                        Label("Fermata salvata nel Widget Home!", systemImage: "checkmark.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                    }
+                }
+
                 Section {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(stop.name)
+                            Text(stop.cleanName)
                                 .font(.headline)
                             Text("Palina \(stop.displayCode)")
                                 .font(.subheadline)
@@ -377,15 +390,16 @@ struct StopDetailSheet: View {
                     Button {
                         store.setWidgetStop(stop, arrivals: arrivals)
                         widgetFeedback += 1
+                        withAnimation(.snappy) { showWidgetToast = true }
                     } label: {
                         Label(
-                            store.widgetStopId == stop.id || widgetFeedback > 0
-                                ? "Attiva nel Widget Home (Palina \(stop.displayCode))"
+                            isActiveInWidget
+                                ? "Nel Widget Home (Palina \(stop.displayCode))"
                                 : "Mostra nel Widget Home",
-                            systemImage: "square.grid.2x2.fill"
+                            systemImage: isActiveInWidget ? "checkmark.circle.fill" : "square.grid.2x2.fill"
                         )
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(store.widgetStopId == stop.id || widgetFeedback > 0 ? DeviaToTheme.statusLiveGreen : .primary)
+                        .foregroundStyle(isActiveInWidget ? DeviaToTheme.statusLiveGreen : .primary)
                     }
                     .sensoryFeedback(.success, trigger: widgetFeedback)
                 }
@@ -460,9 +474,13 @@ struct StopDetailSheet: View {
                 }
             }
             .task {
+                store.focusMap(on: [stop.coordinate])
                 await loadArrivals()
             }
         }
+        .presentationDetents([.medium, .large])
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .presentationDragIndicator(.visible)
     }
 
     private func loadArrivals() async {

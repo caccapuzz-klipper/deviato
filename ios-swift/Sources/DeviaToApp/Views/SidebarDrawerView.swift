@@ -2,14 +2,21 @@
 import DeviaToCore
 import SwiftUI
 
-/// Dedicated Menu & Settings sheet opened from the top-left button (always presented
-/// cleanly above the bottom sheet so it is never obscured or unresponsive).
+/// Dedicated Menu & Settings sheet opened from the top-left button.
 struct MenuAndSettingsSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
     private var deviatedCount: Int {
-        store.deviationsSummary?.byRoute.values.filter(\.hasActiveDeviation).count ?? 0
+        store.totalDeviatedLinesCount
+    }
+
+    private var hasCasa: Bool {
+        store.favoritePlaces.contains { $0.label.caseInsensitiveCompare("Casa") == .orderedSame }
+    }
+
+    private var hasLavoro: Bool {
+        store.favoritePlaces.contains { $0.label.caseInsensitiveCompare("Lavoro") == .orderedSame }
     }
 
     private var activeWidgetStop: SavedFavoriteStop? {
@@ -20,7 +27,7 @@ struct MenuAndSettingsSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // Brand & live network status
+                // Brand & unified live network status
                 Section {
                     HStack(spacing: 14) {
                         DeviaToLogoView(size: 52)
@@ -35,31 +42,42 @@ struct MenuAndSettingsSheet: View {
                     }
                     .padding(.vertical, 4)
 
-                    Button {
-                        dismiss()
-                        store.requestDeviatedLinesFilterTrigger += 1
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: deviatedCount > 0 ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
-                                .foregroundStyle(deviatedCount > 0 ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusLiveGreen)
-                                .font(.title3)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(deviatedCount > 0 ? "\(deviatedCount) linee deviate oggi" : "Nessuna deviazione rilevata")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                Text("Mostra subito le linee deviate sulla lista")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                    if deviatedCount > 0 {
+                        Button {
+                            dismiss()
+                            store.requestDeviatedLinesFilterTrigger += 1
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(DeviaToTheme.statusAlertRed)
+                                    .font(.title3)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("\(deviatedCount) \(deviatedCount == 1 ? "linea deviata" : "linee deviate") oggi")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text("Tocca per filtrare subito le linee deviate")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                        }
+                    } else {
+                        HStack(spacing: 12) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                                .font(.title3)
+                            Text("Nessuna deviazione rilevata")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
                         }
                     }
                 }
 
-                // Favorite Addresses (Casa, Lavoro, custom)
+                // Favorite Addresses (Casa, Lavoro, custom — no duplicates!)
                 Section {
                     if store.favoritePlaces.isEmpty {
                         Text("Nessun indirizzo preferito salvato. Aggiungi Casa, Lavoro o qualsiasi indirizzo per raggiungerlo in un tocco.")
@@ -68,6 +86,8 @@ struct MenuAndSettingsSheet: View {
                     } else {
                         ForEach(store.favoritePlaces) { place in
                             Button {
+                                // Immediately close settings and jump straight to calculated directions!
+                                dismiss()
                                 store.startDirections(to: place)
                             } label: {
                                 HStack(spacing: 12) {
@@ -101,18 +121,22 @@ struct MenuAndSettingsSheet: View {
                         }
                     }
 
-                    Button {
-                        store.openSearchToAddFavorite(presetLabel: "Casa")
-                    } label: {
-                        Label("Imposta indirizzo di Casa", systemImage: "house.fill")
-                            .foregroundStyle(.primary)
+                    if !hasCasa {
+                        Button {
+                            store.openSearchToAddFavorite(presetLabel: "Casa")
+                        } label: {
+                            Label("Imposta indirizzo di Casa", systemImage: "house.fill")
+                                .foregroundStyle(.primary)
+                        }
                     }
 
-                    Button {
-                        store.openSearchToAddFavorite(presetLabel: "Lavoro")
-                    } label: {
-                        Label("Imposta indirizzo di Lavoro", systemImage: "briefcase.fill")
-                            .foregroundStyle(.primary)
+                    if !hasLavoro {
+                        Button {
+                            store.openSearchToAddFavorite(presetLabel: "Lavoro")
+                        } label: {
+                            Label("Imposta indirizzo di Lavoro", systemImage: "briefcase.fill")
+                                .foregroundStyle(.primary)
+                        }
                     }
 
                     Button {
@@ -189,15 +213,24 @@ struct MenuAndSettingsSheet: View {
                         Text("Ibrida (Satellite)").tag(MapStyleChoice.hybrid)
                     }
 
-                    HStack(spacing: 12) {
-                        Image(systemName: "square.grid.2x2.fill")
-                            .foregroundStyle(DeviaToTheme.brandAccent)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Widget Home")
-                                .font(.subheadline.weight(.medium))
-                            Text(activeWidgetStop.map { "\($0.name) (Palina \($0.code ?? $0.id))" } ?? "Tieni premuto il widget → Modifica Widget per scegliere la palina")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    Button {
+                        store.openSearchToAddFavorite(presetLabel: "WIDGET")
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "square.grid.2x2.fill")
+                                .foregroundStyle(DeviaToTheme.brandAccent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Fermata nel Widget Home")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text(activeWidgetStop.map { "\($0.name) (Palina \($0.code ?? $0.id)) · Tocca per cambiare" } ?? "Tocca per scegliere la fermata del Widget")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
                     }
 
