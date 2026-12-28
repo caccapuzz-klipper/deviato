@@ -1,0 +1,251 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-28T00:45:00Z",
+  "title": "Design System: DeviaTo",
+  "extensions": {
+    "colorMeta": {
+      "torino-yellow": {
+        "role": "primary",
+        "displayName": "Torino Yellow",
+        "canonical": "#f5b400",
+        "tonalRamp": [
+          "#332400",
+          "#5c4100",
+          "#8a6200",
+          "#b88400",
+          "#f5b400",
+          "#ffd60a",
+          "#ffe666",
+          "#fff7cc"
+        ]
+      },
+      "torino-blue": {
+        "role": "primary",
+        "displayName": "Torino Blue",
+        "canonical": "#0052a3",
+        "tonalRamp": [
+          "#001833",
+          "#002b59",
+          "#003f80",
+          "#0052a3",
+          "#1a75d2",
+          "#4da3ff",
+          "#99ccff",
+          "#e6f2ff"
+        ]
+      },
+      "live-green": {
+        "role": "secondary",
+        "displayName": "Live Green",
+        "canonical": "#188a38",
+        "tonalRamp": [
+          "#06240e",
+          "#0c451c",
+          "#12682a",
+          "#188a38",
+          "#30d158",
+          "#6ee08a",
+          "#b3f0c2",
+          "#e8faec"
+        ]
+      },
+      "tight-amber": {
+        "role": "secondary",
+        "displayName": "Tight Amber",
+        "canonical": "#b25e00",
+        "tonalRamp": [
+          "#331a00",
+          "#592f00",
+          "#854600",
+          "#b25e00",
+          "#e67e00",
+          "#ff9f0a",
+          "#ffc970",
+          "#fff0d6"
+        ]
+      },
+      "alert-red": {
+        "role": "secondary",
+        "displayName": "Alert Red",
+        "canonical": "#d7261e",
+        "tonalRamp": [
+          "#3d0907",
+          "#6b110d",
+          "#a11a14",
+          "#d7261e",
+          "#ff453a",
+          "#ff8078",
+          "#ffc2be",
+          "#ffeceb"
+        ]
+      },
+      "grouped-bg-light": {
+        "role": "neutral",
+        "displayName": "Grouped Canvas Light",
+        "canonical": "#f2f2f7",
+        "tonalRamp": [
+          "#1c1c1e",
+          "#3a3a3c",
+          "#636366",
+          "#8e8e93",
+          "#aeaeb2",
+          "#d1d1d6",
+          "#e5e5ea",
+          "#f2f2f7"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "title": {
+        "displayName": "Title",
+        "purpose": "Brand headings and primary route duration totals."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Stop names, empty-state headers, and modal titles."
+      },
+      "body": {
+        "displayName": "Body / Subheadline",
+        "purpose": "List rows, control labels, and step-by-step guidance instructions."
+      },
+      "label": {
+        "displayName": "Label / Caption",
+        "purpose": "Stop codes, status pills, section headers, and timestamps."
+      },
+      "line-badge": {
+        "displayName": "Line Badge",
+        "purpose": "High-contrast GTT Bus, Tram, and Metro line identifiers."
+      }
+    },
+    "shadows": [
+      {
+        "name": "glass-circle-fallback",
+        "value": "0 2px 6px rgba(0, 0, 0, 0.14)",
+        "purpose": "iOS 17-25 fallback depth for floating map buttons."
+      },
+      {
+        "name": "glass-capsule-fallback",
+        "value": "0 3px 8px rgba(0, 0, 0, 0.14)",
+        "purpose": "iOS 17-25 fallback depth for floating map pills."
+      },
+      {
+        "name": "glass-card-fallback",
+        "value": "0 5px 14px rgba(0, 0, 0, 0.18)",
+        "purpose": "iOS 17-25 fallback depth for ActiveGuidanceOverlay."
+      }
+    ],
+    "motion": [
+      {
+        "name": "snappy-spring",
+        "value": "snappy(duration: 0.24)",
+        "purpose": "Detents, tab pills, direction selection, and guidance collapse (disabled when Reduce Motion is on)."
+      },
+      {
+        "name": "live-pulse",
+        "value": "easeOut(1.2s) / easeIn(0.25s)",
+        "purpose": "PhaseAnimator pulse for live GPS arrivals and vehicle radar (static dot when Reduce Motion is on)."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "iphone-compact",
+        "value": "375pt"
+      },
+      {
+        "name": "iphone-standard",
+        "value": "393pt"
+      },
+      {
+        "name": "iphone-plus",
+        "value": "430pt"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Primary CTA Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "Single primary action per screen in Torino Yellow with near-black brand ink and 44 pt touch height.",
+      "html": "<button class=\"ds-btn-primary\">Avvia guida live</button>",
+      "css": ".ds-btn-primary { display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 16px; border:none; border-radius:9999px; background:#f5b400; color:#010101; font-family:-apple-system,system-ui,sans-serif; font-size:15px; font-weight:700; cursor:pointer; } .ds-btn-primary:hover { filter:brightness(0.96); } .ds-btn-primary:active { opacity:0.85; } .ds-btn-primary:focus-visible { outline:2px solid #0052a3; outline-offset:2px; }"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Neutral 44 pt secondary action paired beside primary CTA.",
+      "html": "<button class=\"ds-btn-secondary\">Cerca fermata</button>",
+      "css": ".ds-btn-secondary { display:inline-flex; align-items:center; justify-content:center; min-height:44px; padding:0 14px; border:none; border-radius:9999px; background:rgba(142,142,147,0.16); color:#010101; font-family:-apple-system,system-ui,sans-serif; font-size:15px; font-weight:600; cursor:pointer; } .ds-btn-secondary:hover { background:rgba(142,142,147,0.24); } .ds-btn-secondary:active { opacity:0.8; } .ds-btn-secondary:focus-visible { outline:2px solid #0052a3; outline-offset:2px; }"
+    },
+    {
+      "name": "Line Badge",
+      "kind": "chip",
+      "refersTo": "line-badge",
+      "description": "WCAG-contrasting GTT line badge using GTFS colors and SF Pro Rounded monospaced numerals.",
+      "html": "<span class=\"ds-line-badge\">15</span>",
+      "css": ".ds-line-badge { display:inline-flex; align-items:center; gap:4px; padding:4px 8px; border-radius:8px; background:#007a66; color:#ffffff; font-family:-apple-system,system-ui,sans-serif; font-size:13px; font-weight:800; font-variant-numeric:tabular-nums; }"
+    },
+    {
+      "name": "Status Pill",
+      "kind": "chip",
+      "refersTo": "status-pill",
+      "description": "Compact tinted capsule communicating Servita, Sospesa, Deviata, or Live GPS state.",
+      "html": "<span class=\"ds-status-pill\"><span class=\"ds-dot\"></span>Servita</span>",
+      "css": ".ds-status-pill { display:inline-flex; align-items:center; gap:5px; padding:3px 8px; border-radius:9999px; background:rgba(24,138,56,0.14); color:#188a38; font-family:-apple-system,system-ui,sans-serif; font-size:11px; font-weight:600; } .ds-dot { width:6px; height:6px; border-radius:9999px; background:#188a38; }"
+    },
+    {
+      "name": "Inset Grouped Surface",
+      "kind": "card",
+      "refersTo": "inset-card",
+      "description": "Native iOS inset-grouped surface separating content tonally without heavy borders or shadows.",
+      "html": "<div class=\"ds-inset-card\"><strong>Porta Nuova</strong><div class=\"ds-sub\">Palina 40 · Servita</div></div>",
+      "css": ".ds-inset-card { background:#ffffff; border-radius:16px; padding:14px; font-family:-apple-system,system-ui,sans-serif; color:#010101; } .ds-sub { margin-top:3px; font-size:13px; color:#636366; }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Segnaletica Torinese Nativa",
+    "overview": "DeviaTo combina il rigore funzionale della segnaletica di trasporto pubblico torinese con la leggerezza nativa di iOS (Apple Human Interface Guidelines e Liquid Glass su iOS 26+, con fallback `.regularMaterial` su iOS 17–25). Ogni schermo è progettato per l'uso operativo a una mano in strada, alla fermata o su un mezzo in movimento: la mappa resta protagonista, le deviazioni si leggono in un colpo d'occhio e l'app non urla mai allarmi decorativi.\n\nRifiutiamo esplicitamente pattern ereditati dal web o da Material Design: niente drawer laterali Android, niente card annidate con bordi pesanti, niente ombre dure o tabelle dense di codici tecnici esposti al pendolare.",
+    "keyCharacteristics": [
+      "Mappa Apple Maps mutata a tutto schermo con controlli flottanti Liquid Glass raggruppati in `GlassEffectContainer`.",
+      "Gerarchia cromatica rigorosa: Blu Torino adattivo per link e azioni interattive, Giallo Torino riservato ai soli CTA primari riempiti con inchiostro scuro (`brandInk`).",
+      "Ergonomia da strada con target toccabili garantiti ≥44×44 pt, Dynamic Type completo e pieno rispetto di Reduce Motion e VoiceOver."
+    ],
+    "rules": [
+      {
+        "name": "The Yellow-Never-As-Tint Rule",
+        "body": "Il Giallo Torino non va mai assegnato come `.tint` globale né come testo su sfondo chiaro: su superfici chiare scende sotto 1,5:1 e in Dark Mode rompe il contrasto dei pulsanti nativi `.borderedProminent`.",
+        "section": "colors"
+      },
+      {
+        "name": "The GTFS Luminance Rule",
+        "body": "I badge linea usano il colore GTFS ufficiale calcolando la luminanza relativa WCAG: testo bianco solo con contrasto ≥4,0:1, altrimenti `brandInk` con bordo hairline automatico se la luminanza supera 0,72 o scende sotto 0,04.",
+        "section": "colors"
+      },
+      {
+        "name": "The Single-Elevation Rule",
+        "body": "Un elemento usa o lo stacco tonale grouped o il materiale traslucido flottante, mai bordi spessi combinati con ombre pronunciate.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do garantire un'area toccabile minima di `44×44 pt` su ogni pulsante, chip, annotazione fermata e tasto chiusura (anche quando il visual interno è più compatto).",
+      "Do usare `DeviaToTheme.interactiveTint` (blu adattivo) per link e controlli di sistema, e `DeviaToPrimaryButtonStyle` (`torino-yellow` + `brand-ink`) per un solo CTA primario per viewport.",
+      "Do proteggere ogni animazione con `@Environment(\\.accessibilityReduceMotion)` e raggruppare le righe composite con `.accessibilityElement(children: .combine)`.",
+      "Do usare linguaggio italiano chiaro per i pendolari e dichiarare sempre distanze *«in linea d'aria»*, assenza GPS o stato offline senza fallire in silenzio.",
+      "Do preservare la navigazione push con swipe-back dentro lo stesso `NavigationStack` tra fermate e linee."
+    ],
+    "donts": [
+      "Don't impostare il Giallo Torino come `.tint` in Dark Mode né usare giallo come colore testo su sfondo chiaro.",
+      "Don't costruire bottom sheet manuali con altezze fisse in punti quando `.sheet` + `.presentationDetents` nativo offre Dynamic Type, fisica 120 Hz e scroll-handoff integrati.",
+      "Don't esporre sigle tecniche interne (`GTFS`, `Sideloadly`, `App Group`, bundle ID) nei messaggi primari all'utente.",
+      "Don't chiedere il permesso di localizzazione in `init()` all'avvio a freddo né mostrare «La tua posizione» quando il GPS è negato.",
+      "Don't terminare la guida live con un solo tocco non confermato a metà viaggio né duplicare il pulsante «Termina» sull'ultima tappa."
+    ]
+  },
+  "designMdFingerprint": {
+    "algorithm": "sha256",
+    "normalization": "lf-v1",
+    "digest": "6abd579db1ee58ab32986a4474e0319c00ee33bcd003ef76a19a0961e04e646e"
+  }
+}

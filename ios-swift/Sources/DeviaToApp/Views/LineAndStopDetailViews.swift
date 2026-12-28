@@ -2,18 +2,53 @@
 import DeviaToCore
 import SwiftUI
 
-// MARK: - Line Detail Sheet (Animated direction pills, Live Radar, Vertical Stop Timeline)
+enum DetailNavDestination: Hashable {
+    case line(TransitLine)
+    case stop(TransitStop)
+}
+
+// MARK: - Line Detail Sheet & Pushable Content (value-based NavigationStack, zero opaque recursion)
 
 struct LineDetailSheet: View {
-    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let line: TransitLine
+
+    var body: some View {
+        NavigationStack {
+            LineDetailContentView(line: line, onDismissSheet: { dismiss() })
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Chiudi") { dismiss() }
+                    }
+                }
+                .navigationDestination(for: DetailNavDestination.self) { dest in
+                    switch dest {
+                    case .line(let nextLine):
+                        LineDetailContentView(line: nextLine, onDismissSheet: { dismiss() })
+                    case .stop(let nextStop):
+                        StopDetailContentView(stop: nextStop, onDismissSheet: { dismiss() })
+                    }
+                }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .presentationDragIndicator(.visible)
+    }
+}
+
+struct LineDetailContentView: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let line: TransitLine
+    let onDismissSheet: () -> Void
 
     @State private var status: LineStatus?
     @State private var isLoading = true
     @State private var loadError: String?
     @State private var selectedDirection: Int = 0
     @State private var starBounceCount = 0
+    @State private var expandedReportIds: Set<String> = []
+    @State private var showStatusLegend = false
     @Namespace private var dirNS
 
     private var availableDirections: [RouteShape] {
@@ -28,89 +63,139 @@ struct LineDetailSheet: View {
         availableDirections.first(where: { $0.directionId == selectedDirection }) ?? availableDirections.first
     }
 
+    private func reportsForActiveDirection(_ status: LineStatus) -> [LineDeviationReport] {
+        guard let shapeId = activeShape?.shapeId else { return status.reports }
+        let scoped = status.reports(forShapeId: shapeId)
+        return scoped.isEmpty ? status.reports : scoped
+    }
+
+    private func skippedIdsForActiveDirection(_ status: LineStatus) -> Set<String> {
+        guard let shapeId = activeShape?.shapeId else { return status.allSkippedStopIds }
+        let scoped = status.skippedStopIds(forShapeId: shapeId)
+        let scopedReports = status.reports(forShapeId: shapeId)
+        return scopedReports.isEmpty ? status.allSkippedStopIds : scoped
+    }
+
     var body: some View {
-        NavigationStack {
-            Group {
-                if isLoading {
-                    VStack(spacing: 12) {
-                        ProgressView()
-                        Text("Caricamento percorsi e fermate…")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+        Group {
+            if isLoading {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Caricamento percorsi e fermate…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let loadError {
+                VStack(spacing: 12) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text(loadError)
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("Riprova") {
+                        Task { await load(forceRefresh: true) }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let loadError {
-                    VStack(spacing: 12) {
-                        Image(systemName: "wifi.exclamationmark")
-                            .font(.largeTitle)
-                            .foregroundStyle(.secondary)
-                        Text(loadError)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Button("Riprova") {
-                            Task { await load() }
+                    .buttonStyle(DeviaToPrimaryButtonStyle())
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let status {
+                let activeReports = reportsForActiveDirection(status)
+                let now = Date()
+                let ongoingReports = activeReports.filter { ($0.notice.validFrom ?? .distantPast) <= now }
+                let upcomingReports = activeReports.filter { ($0.notice.validFrom ?? .distantPast) > now }
+                let activeSkipped = skippedIdsForActiveDirection(status)
+                let segments = status.closureSegments(forShapeId: activeShape?.shapeId)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        headerControls(status)
+
+                        if !availableDirections.isEmpty {
+                            directionSelector
                         }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let status {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 16) {
-                            headerControls(status)
 
-                            if status.hasActiveDeviation {
-                                deviationsCard(status)
-                            }
-
-                            if !availableDirections.isEmpty {
-                                directionSelector
-                            }
-
-                            if let shape = activeShape {
-                                verticalStopsTimeline(shape: shape, skippedIds: status.allSkippedStopIds)
-                            } else {
-                                Text("Nessuna fermata disponibile per questa direzione.")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .padding()
-                            }
+                        if !ongoingReports.isEmpty {
+                            deviationsCard(
+                                title: "Avvisi e deviazioni",
+                                icon: "exclamationmark.triangle.fill",
+                                accent: DeviaToTheme.statusAlertRed,
+                                reports: ongoingReports,
+                                skippedCount: activeSkipped.count,
+                                segments: segments,
+                                isScheduledSection: false
+                            )
                         }
-                        .padding(16)
+
+                        if !upcomingReports.isEmpty {
+                            deviationsCard(
+                                title: "Deviazioni in programma",
+                                icon: "calendar.badge.clock",
+                                accent: DeviaToTheme.statusTightAmber,
+                                reports: upcomingReports,
+                                skippedCount: 0,
+                                segments: [],
+                                isScheduledSection: true
+                            )
+                        }
+
+                        if let shape = activeShape {
+                            verticalStopsTimeline(shape: shape, skippedIds: activeSkipped)
+                        } else {
+                            Text("Nessuna fermata disponibile per questa direzione.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .padding()
+                        }
                     }
-                    .deviatoSoftScrollEdge()
+                    .padding(16)
                 }
-            }
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("Linea \(line.shortName)")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Chiudi") { dismiss() }
+                .refreshable {
+                    await load(forceRefresh: true)
                 }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        store.toggleSaveLine(line)
-                        starBounceCount += 1
-                    } label: {
-                        Image(systemName: store.isLineSaved(line.routeId) ? "star.fill" : "star")
-                            .foregroundStyle(store.isLineSaved(line.routeId) ? DeviaToTheme.brandAccent : .primary)
-                            .symbolEffect(.bounce, value: starBounceCount)
-                    }
-                    .sensoryFeedback(.selection, trigger: starBounceCount)
+                .deviatoSoftScrollEdge()
+            }
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("Linea \(line.shortName)")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                let saved = store.isLineSaved(line.routeId)
+                Button {
+                    store.toggleSaveLine(line)
+                    starBounceCount += 1
+                } label: {
+                    Image(systemName: saved ? "star.fill" : "star")
+                        .foregroundStyle(saved ? DeviaToTheme.brandAccent : DeviaToTheme.interactiveTint)
+                        .symbolEffect(.bounce, value: starBounceCount)
                 }
+                .sensoryFeedback(.selection, trigger: starBounceCount)
+                .accessibilityLabel(saved ? "Rimuovi linea dai preferiti" : "Salva linea nei preferiti")
             }
-            .task {
-                await load()
-            }
+        }
+        .task(id: line.routeId) {
+            await load(forceRefresh: false)
         }
     }
 
-    private func load() async {
-        isLoading = true
+    private func load(forceRefresh: Bool) async {
+        if !forceRefresh {
+            isLoading = true
+        }
         loadError = nil
         do {
-            let loaded = try await store.repository.loadLineStatus(line: line)
+            let loaded = try await store.repository.loadLineStatus(line: line, forceRefresh: forceRefresh)
             status = loaded
+            if store.guidance == nil {
+                store.selectedTripOption = nil
+                store.fullRouteBackgroundLines = []
+                store.activeTripSegmentLines = []
+                store.tripRouteColorsByNormalizedKey = [:]
+            }
             store.selectedLineStatus = loaded
             if let firstDir = loaded.shapes.first?.directionId {
                 selectedDirection = firstDir
@@ -120,13 +205,14 @@ struct LineDetailSheet: View {
                 store.focusMap(on: pts)
             }
         } catch {
-            loadError = "Impossibile caricare i dettagli della linea."
+            loadError = "Impossibile caricare i dettagli della linea. Controlla la connessione."
         }
         isLoading = false
     }
 
     private func headerControls(_ status: LineStatus) -> some View {
-        HStack(spacing: 12) {
+        let isLiveOn = store.isLiveTracking(line: line)
+        return HStack(spacing: 12) {
             LineBadgeView(
                 text: line.shortName,
                 colorHex: line.colorHex,
@@ -139,11 +225,11 @@ struct LineDetailSheet: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(status.hasActiveDeviation ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusLiveGreen)
                 if line.isMetro {
-                    Text("Orario statico GTFS (no GPS)")
+                    Text("Orario programmato (senza GPS live)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text(store.showLiveVehicles ? "Mezzi live: \(store.liveVehicles.count)" : "Tocca per seguire i mezzi live")
+                    Text(isLiveOn ? "Mezzi live su mappa: \(store.liveVehicles.count)" : "Tocca per vedere i mezzi live sulla mappa")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .contentTransition(.numericText())
@@ -151,13 +237,12 @@ struct LineDetailSheet: View {
             }
             Spacer()
             if !line.isMetro {
-                let isLiveOn = store.isLiveTracking(line: line)
                 Button {
                     let turnedOn = store.toggleLiveVehicles(for: line)
                     if turnedOn {
-                        // From line detail card: jump straight to the map and collapse the bottom sheet!
+                        store.homeSheetDetent = .collapsed
                         store.collapseSheetTrigger += 1
-                        dismiss()
+                        onDismissSheet()
                     }
                 } label: {
                     HStack(spacing: 6) {
@@ -167,43 +252,169 @@ struct LineDetailSheet: View {
                             Image(systemName: "dot.radiowaves.left.and.right")
                                 .font(.caption.weight(.bold))
                         }
-                        Text(isLiveOn ? "Live ON" : "Mezzi live")
+                        Text(isLiveOn ? "Attivo" : "Mezzi live")
                             .font(.caption.weight(.bold))
                     }
                     .foregroundStyle(isLiveOn ? DeviaToTheme.brandInk : .primary)
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
-                    .background(isLiveOn ? DeviaToTheme.statusLiveGreen : Color(.secondarySystemGroupedBackground), in: Capsule())
+                    .background(isLiveOn ? DeviaToTheme.statusLiveFill : Color(.tertiarySystemGroupedBackground), in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Mezzi live linea \(line.shortName)")
+                .accessibilityValue(isLiveOn ? "Attivo" : "Disattivo")
             }
         }
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
-    private func deviationsCard(_ status: LineStatus) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label("Avvisi e deviazioni", systemImage: "exclamationmark.triangle.fill")
-                .font(.subheadline.weight(.bold))
-                .foregroundStyle(DeviaToTheme.statusAlertRed)
-            ForEach(status.reports.prefix(3)) { report in
-                VStack(alignment: .leading, spacing: 3) {
+    private func confidenceDisplay(_ raw: String) -> (label: String, color: Color) {
+        switch raw.lowercased() {
+        case "verificato", "verified", "high":
+            return ("Verificato", DeviaToTheme.statusLiveGreen)
+        case "daconfermare", "to_confirm", "medium":
+            return ("Da confermare", DeviaToTheme.statusTightAmber)
+        default:
+            return ("Avviso GTT", .secondary)
+        }
+    }
+
+    private func deviationsCard(
+        title: String,
+        icon: String,
+        accent: Color,
+        reports: [LineDeviationReport],
+        skippedCount: Int,
+        segments: [ClosureSegment],
+        isScheduledSection: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Label(title, systemImage: icon)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(accent)
+                Spacer()
+                if skippedCount > 0 {
+                    StatusPillView(
+                        label: "\(skippedCount) \(skippedCount == 1 ? "fermata sospesa" : "fermate sospese")",
+                        color: DeviaToTheme.statusAlertRed
+                    )
+                } else if isScheduledSection {
+                    StatusPillView(label: "In programma", color: DeviaToTheme.statusTightAmber, icon: "calendar")
+                }
+                Button {
+                    withAnimation(reduceMotion ? .none : .snappy(duration: 0.2)) {
+                        showStatusLegend.toggle()
+                    }
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.subheadline)
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Legenda stati affidabilità")
+            }
+
+            if showStatusLegend {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Verificato: percorso deviato calcolato e validato. Da confermare: percorso stimato, verifica il testo GTT. Avviso GTT: solo testo ufficiale.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            // Scannable contiguous closure summary ("where do I board instead?")
+            if !segments.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(segments) { seg in
+                        let first = seg.skippedStops.first?.cleanName ?? ""
+                        let last = seg.skippedStops.last?.cleanName ?? ""
+                        let rangeText = seg.skippedStops.count == 1
+                            ? "Fermata sospesa: \(first)"
+                            : "\(seg.skippedStops.count) fermate sospese di fila: da \(first) a \(last)"
+                        let openOptions = [seg.previousOpenStop, seg.nextOpenStop].compactMap { $0?.cleanName }
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(rangeText)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            if !openOptions.isEmpty {
+                                Text("Fermate aperte ai capi: \(openOptions.joined(separator: " · "))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+
+            ForEach(Array(reports.enumerated()), id: \.element.id) { idx, report in
+                let isExpanded = expandedReportIds.contains(report.id)
+                let conf = confidenceDisplay(report.confidence)
+                let validity = TimeFormatterUtil.shortValidityWindow(
+                    from: report.notice.validFrom,
+                    until: report.notice.validUntil
+                )
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if idx > 0 {
+                        Divider()
+                    }
+                    HStack(spacing: 6) {
+                        StatusPillView(label: conf.label, color: conf.color)
+                        if let validity {
+                            Text(validity)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
                     if let headline = report.notice.headline, !headline.isEmpty {
                         Text(headline)
                             .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
                     }
                     Text(report.notice.text)
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .lineLimit(4)
+                        .lineLimit(isExpanded ? nil : 3)
+
+                    Button {
+                        withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
+                            if isExpanded {
+                                expandedReportIds.remove(report.id)
+                            } else {
+                                expandedReportIds.insert(report.id)
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(isExpanded ? "Mostra meno" : "Leggi testo completo GTT")
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.top, 2)
             }
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(DeviaToTheme.statusAlertRed.opacity(0.1), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var directionSelector: some View {
@@ -212,7 +423,7 @@ struct LineDetailSheet: View {
                 ForEach(availableDirections) { shape in
                     let isSelected = shape.directionId == selectedDirection
                     Button {
-                        withAnimation(.snappy(duration: 0.26)) {
+                        withAnimation(reduceMotion ? .none : .snappy(duration: 0.26)) {
                             selectedDirection = shape.directionId
                             store.selectedLineDirectionFilter = shape.directionId
                         }
@@ -222,7 +433,7 @@ struct LineDetailSheet: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(isSelected ? DeviaToTheme.brandInk : .primary)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 9)
                             .background {
                                 if isSelected {
                                     Capsule()
@@ -233,8 +444,11 @@ struct LineDetailSheet: View {
                                         .fill(Color(.secondarySystemGroupedBackground))
                                 }
                             }
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
         }
@@ -269,45 +483,56 @@ struct LineDetailSheet: View {
                                 .frame(width: 11, height: 11)
                                 .overlay(Circle().stroke(isSkipped ? DeviaToTheme.statusAlertRed : dotColor, lineWidth: 2.5))
                         }
-                        .frame(width: 18, height: 48)
+                        .frame(width: 18, height: 52)
+                        .accessibilityHidden(true)
 
-                        Button {
-                            store.activeModal = .stop(stop)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(stop.name)
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(isSkipped ? DeviaToTheme.statusAlertRed : .primary)
-                                    .strikethrough(isSkipped)
-                                HStack(spacing: 6) {
-                                    if let code = stop.code {
-                                        Text("Palina \(code)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    if isSkipped {
-                                        Text("· Sospesa")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(DeviaToTheme.statusAlertRed)
+                        NavigationLink(value: DetailNavDestination.stop(stop)) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(stop.cleanName)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(isSkipped ? DeviaToTheme.statusAlertRed : .primary)
+                                        .strikethrough(isSkipped)
+                                    HStack(spacing: 6) {
+                                        if let code = stop.code {
+                                            Text("Palina \(code)")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if isSkipped {
+                                            Text("· Non servita")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(DeviaToTheme.statusAlertRed)
+                                        }
                                     }
                                 }
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
                             }
-                            Spacer()
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityElement(children: .combine)
 
                         Button {
                             store.toggleFavoriteStop(stop, lines: [line.shortName])
                         } label: {
                             Image(systemName: isFav ? "star.fill" : "star")
                                 .foregroundStyle(isFav ? DeviaToTheme.brandAccent : .secondary)
-                                .padding(6)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(isFav ? "Rimuovi \(stop.cleanName) dai preferiti" : "Salva \(stop.cleanName) nei preferiti")
                     }
                     .padding(.horizontal, 12)
                     .contextMenu {
                         Button {
+                            onDismissSheet()
                             store.startDirections(to: stop)
                         } label: {
                             Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
@@ -328,92 +553,241 @@ struct LineDetailSheet: View {
     }
 }
 
-// MARK: - Stop Detail Sheet (Live Arrivals + Widget Home + 1-Tap Directions)
+// MARK: - Stop Detail Sheet & Pushable Content (Live Arrivals + Suspension Alternatives + Swipe-Back)
 
 struct StopDetailSheet: View {
-    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     let stop: TransitStop
 
+    var body: some View {
+        NavigationStack {
+            StopDetailContentView(stop: stop, onDismissSheet: { dismiss() })
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Chiudi") { dismiss() }
+                    }
+                }
+                .navigationDestination(for: DetailNavDestination.self) { dest in
+                    switch dest {
+                    case .line(let nextLine):
+                        LineDetailContentView(line: nextLine, onDismissSheet: { dismiss() })
+                    case .stop(let nextStop):
+                        StopDetailContentView(stop: nextStop, onDismissSheet: { dismiss() })
+                    }
+                }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+        .presentationDragIndicator(.visible)
+    }
+}
+
+struct StopDetailContentView: View {
+    @Environment(AppStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let stop: TransitStop
+    let onDismissSheet: () -> Void
+
     @State private var arrivals: StopArrivalsResponse?
     @State private var isLoading = true
+    @State private var arrivalsError: String?
     @State private var widgetFeedback = 0
     @State private var starFeedback = 0
     @State private var showWidgetToast = false
+    @State private var suspensionAlternatives: [AlternativeStopSuggestion] = []
+    @State private var suspensionValidity: String?
+    @State private var isLoadingAlternatives = false
 
     private var isActiveInWidget: Bool {
         store.widgetStopId == stop.id || showWidgetToast
     }
 
+    private var serviceStatus: StopServiceStatus {
+        store.stopServiceStatus(stopId: stop.id, knownLines: arrivals?.lines.map(\.linea) ?? [])
+    }
+
     var body: some View {
-        NavigationStack {
-            List {
-                if showWidgetToast {
-                    Section {
-                        if AppGroupStorage.isSharedContainerAvailable {
-                            Label("Fermata salvata nel Widget Home!", systemImage: "checkmark.circle.fill")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(DeviaToTheme.statusLiveGreen)
-                        } else {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Label("Salvata nell'app, ma Widget bloccato da firma gratuita", systemImage: "exclamationmark.triangle.fill")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(DeviaToTheme.brandAccent)
-                                Text("Sideloadly con Apple ID gratuito rimuove gli App Group: iOS impedisce al widget di leggere la fermata scelta.")
+        List {
+            if case .suspended(let blockedLines) = serviceStatus {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(alignment: .top, spacing: 10) {
+                            Image(systemName: "exclamationmark.octagon.fill")
+                                .font(.title3)
+                                .foregroundStyle(DeviaToTheme.statusAlertRed)
+                                .accessibilityHidden(true)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Fermata non servita")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(DeviaToTheme.statusAlertRed)
+                                if let suspensionValidity {
+                                    Text(suspensionValidity)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                }
+                                Text("Sospesa o saltata da deviazione. Tocca una linea per vedere il percorso deviato.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
-                    }
-                }
 
+                        // Clickable affected line chips (always reachable even when arrivals list is empty!)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(blockedLines, id: \.self) { rawName in
+                                    if let matched = store.findLine(matching: rawName) {
+                                        NavigationLink(value: DetailNavDestination.line(matched)) {
+                                            HStack(spacing: 5) {
+                                                LineBadgeView(
+                                                    text: matched.shortName,
+                                                    colorHex: matched.colorHex,
+                                                    isMetro: matched.isMetro,
+                                                    isTram: matched.isTram,
+                                                    hasDeviation: true,
+                                                    compact: true
+                                                )
+                                                Text("Vedi mappa")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(DeviaToTheme.interactiveTint)
+                                                Image(systemName: "chevron.right")
+                                                    .font(.caption2.weight(.semibold))
+                                                    .foregroundStyle(.tertiary)
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Color(.tertiarySystemGroupedBackground), in: Capsule())
+                                            .frame(minHeight: 44)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    } else {
+                                        StatusPillView(label: "Linea \(rawName)", color: DeviaToTheme.statusAlertRed)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Nearest open alternative stop on the same line
+                        if isLoadingAlternatives && suspensionAlternatives.isEmpty {
+                            Divider()
+                            HStack(spacing: 8) {
+                                ProgressView().scaleEffect(0.8)
+                                Text("Ricerca fermata aperta più vicina…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.vertical, 4)
+                        } else if !suspensionAlternatives.isEmpty {
+                            Divider()
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Dove salire al suo posto")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(.primary)
+                                ForEach(suspensionAlternatives) { alt in
+                                    NavigationLink(value: DetailNavDestination.stop(alt.stop)) {
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "figure.walk.circle.fill")
+                                                .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text("Linea \(alt.lineShortName): \(alt.stop.cleanName)")
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundStyle(.primary)
+                                                Text("A circa \(Int(alt.distanceMeters.rounded())) m in linea d'aria\(alt.stop.code.map { " · Palina \($0)" } ?? "")")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .frame(minHeight: 44)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            } else if case .lineDeviated(let devLines) = serviceStatus {
                 Section {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(stop.cleanName)
-                                .font(.headline)
-                            Text("Palina \(stop.displayCode)")
-                                .font(.subheadline)
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.title3)
+                            .foregroundStyle(DeviaToTheme.statusTightAmber)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Deviazione attiva sulla linea")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(DeviaToTheme.statusTightAmber)
+                            Text("Questa palina risulta servita, ma sono presenti deviazioni su: \(devLines.joined(separator: ", ")).")
+                                .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        Button {
-                            store.toggleFavoriteStop(stop, lines: arrivals?.lines.map(\.linea) ?? [])
-                            starFeedback += 1
-                        } label: {
-                            Image(systemName: store.isStopFavorite(stop.id) ? "star.fill" : "star")
-                                .font(.title3)
-                                .foregroundStyle(store.isStopFavorite(stop.id) ? DeviaToTheme.brandAccent : .secondary)
-                                .symbolEffect(.bounce, value: starFeedback)
-                        }
-                        .buttonStyle(.plain)
-                        .sensoryFeedback(.selection, trigger: starFeedback)
                     }
+                    .padding(.vertical, 2)
+                }
+            }
 
-                    Button {
-                        store.startDirections(to: stop)
-                    } label: {
-                        Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+            if showWidgetToast {
+                Section {
+                    if AppGroupStorage.isSharedContainerAvailable {
+                        Label("Fermata salvata nel Widget Home!", systemImage: "checkmark.circle.fill")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(DeviaToTheme.brandAccent)
+                            .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                    } else {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Label("Salvata nell'app, ma Widget non sincronizzabile", systemImage: "exclamationmark.triangle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(DeviaToTheme.statusTightAmber)
+                            Text("Su questa installazione iOS non condivide i dati con il Widget Home. Trovi i dettagli nelle Impostazioni.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                }
+            }
 
+            Section {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(stop.cleanName)
+                            .font(.headline)
+                        Text("Palina \(stop.displayCode)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    let isFav = store.isStopFavorite(stop.id)
                     Button {
-                        store.setWidgetStop(stop, arrivals: arrivals)
-                        widgetFeedback += 1
-                        withAnimation(.snappy) { showWidgetToast = true }
+                        store.toggleFavoriteStop(stop, lines: arrivals?.lines.map(\.linea) ?? [])
+                        starFeedback += 1
                     } label: {
-                        Label(
-                            isActiveInWidget
-                                ? "Nel Widget Home (Palina \(stop.displayCode))"
-                                : "Mostra nel Widget Home",
-                            systemImage: isActiveInWidget ? "checkmark.circle.fill" : "square.grid.2x2.fill"
-                        )
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isActiveInWidget ? DeviaToTheme.statusLiveGreen : .primary)
+                        Image(systemName: isFav ? "star.fill" : "star")
+                            .font(.title3)
+                            .foregroundStyle(isFav ? DeviaToTheme.brandAccent : .secondary)
+                            .symbolEffect(.bounce, value: starFeedback)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
-                    .sensoryFeedback(.success, trigger: widgetFeedback)
+                    .buttonStyle(.plain)
+                    .sensoryFeedback(.selection, trigger: starFeedback)
+                    .accessibilityLabel(isFav ? "Rimuovi fermata dai preferiti" : "Salva fermata nei preferiti")
+                }
 
+                Button {
+                    onDismissSheet()
+                    store.startDirections(to: stop)
+                } label: {
+                    Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+
+                if isActiveInWidget {
                     NavigationLink {
                         PlaceSearchListView(
                             pickingOrigin: false,
@@ -422,99 +796,183 @@ struct StopDetailSheet: View {
                                 if let chosen = selection.stop {
                                     store.setWidgetStop(chosen, arrivals: nil)
                                 }
-                                dismiss()
+                                onDismissSheet()
                             }
                         )
                     } label: {
-                        Label("Cambia fermata del Widget", systemImage: "arrow.triangle.2.circlepath")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(DeviaToTheme.brandAccent)
-                    }
-                }
-
-                Section("Prossimi passaggi") {
-                    if isLoading {
-                        HStack {
-                            ProgressView()
-                            Text("Lettura palina GTT…")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else if let arrivals, !arrivals.lines.isEmpty {
-                        ForEach(arrivals.lines) { lineArr in
-                            let isMetro = RouteKeyNormalizer.normalize(lineArr.linea) == "M1"
-                            HStack(spacing: 12) {
-                                LineBadgeView(
-                                    text: lineArr.linea,
-                                    isMetro: isMetro,
-                                    hasDeviation: lineArr.avviso,
-                                    compact: true
-                                )
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(lineArr.direzioneBreve ?? lineArr.direzione)
-                                        .font(.subheadline.weight(.medium))
-                                        .lineLimit(1)
-                                    Text(lineArr.passaggi.prefix(3).map(\.orario).joined(separator: " · "))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                if let next = lineArr.nextArrival {
-                                    let isLive = isMetro ? false : next.isRealtime
-                                    VStack(alignment: .trailing, spacing: 2) {
-                                        HStack(spacing: 4) {
-                                            if isLive {
-                                                LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 5)
-                                            }
-                                            Text(next.etaLabel(from: Date()))
-                                                .font(.subheadline.weight(.bold))
-                                                .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .primary)
-                                                .monospacedDigit()
-                                                .contentTransition(.numericText())
-                                        }
-                                        Text(isMetro ? "Programmato" : (isLive ? "Live" : "Previsto"))
-                                            .font(.caption2)
-                                            .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .secondary)
-                                    }
-                                }
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text("Nel Widget Home")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                                Text("Tocca per scegliere un'altra fermata")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
-                    } else {
-                        Text("Nessun passaggio imminente rilevato per questa palina.")
+                        .frame(minHeight: 44)
+                    }
+                } else {
+                    Button {
+                        store.setWidgetStop(stop, arrivals: arrivals)
+                        widgetFeedback += 1
+                        withAnimation(reduceMotion ? .none : .snappy) { showWidgetToast = true }
+                    } label: {
+                        Label("Mostra nel Widget Home", systemImage: "square.grid.2x2.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    }
+                    .sensoryFeedback(.success, trigger: widgetFeedback)
+                }
+            }
+
+            Section("Prossimi passaggi") {
+                if isLoading {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Lettura palina GTT…")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                }
-            }
-            .deviatoSoftScrollEdge()
-            .navigationTitle("Fermata")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Chiudi") { dismiss() }
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        Task { await loadArrivals() }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
+                } else if let arrivalsError {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(arrivalsError, systemImage: "wifi.exclamationmark")
+                            .font(.subheadline)
+                            .foregroundStyle(DeviaToTheme.statusAlertRed)
+                        Button("Riprova") {
+                            Task { await loadArrivals() }
+                        }
+                        .buttonStyle(DeviaToPrimaryButtonStyle())
                     }
+                    .padding(.vertical, 4)
+                } else if let arrivals, !arrivals.lines.isEmpty {
+                    ForEach(arrivals.lines) { lineArr in
+                        let isMetro = RouteKeyNormalizer.normalize(lineArr.linea) == "M1"
+                        let matchedLine = store.findLine(matching: lineArr.linea)
+                        if let matchedLine {
+                            NavigationLink(value: DetailNavDestination.line(matchedLine)) {
+                                arrivalRowContent(lineArr: lineArr, matchedLine: matchedLine, isMetro: isMetro)
+                            }
+                        } else {
+                            arrivalRowContent(lineArr: lineArr, matchedLine: nil, isMetro: isMetro)
+                        }
+                    }
+                } else {
+                    Text("Nessun passaggio imminente rilevato per questa palina.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 }
-            }
-            .task {
-                store.focusMap(on: [stop.coordinate])
-                await loadArrivals()
             }
         }
-        .presentationDetents([.medium, .large])
-        .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-        .presentationDragIndicator(.visible)
+        .refreshable {
+            await loadArrivals()
+        }
+        .deviatoSoftScrollEdge()
+        .navigationTitle("Fermata")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    Task { await loadArrivals() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .accessibilityLabel("Aggiorna passaggi alla fermata")
+            }
+        }
+        .task(id: stop.id) {
+            store.focusMap(on: [stop.coordinate])
+            async let arrivalsTask: Void = loadArrivals()
+            async let suspensionTask: Void = loadSuspensionDetailsIfNeeded()
+            _ = await (arrivalsTask, suspensionTask)
+        }
+    }
+
+    private func arrivalRowContent(lineArr: LineArrivals, matchedLine: TransitLine?, isMetro: Bool) -> some View {
+        HStack(spacing: 12) {
+            LineBadgeView(
+                text: lineArr.linea,
+                colorHex: matchedLine?.colorHex,
+                isMetro: isMetro,
+                isTram: matchedLine?.isTram ?? false,
+                hasDeviation: lineArr.avviso || (matchedLine.map { store.hasActiveDeviation(routeId: $0.routeId) } ?? false),
+                compact: true
+            )
+            VStack(alignment: .leading, spacing: 2) {
+                Text(lineArr.direzioneBreve ?? lineArr.direzione)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(lineArr.passaggi.prefix(3).map(\.orario).joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let next = lineArr.nextArrival {
+                let isLive = isMetro ? false : next.isRealtime
+                VStack(alignment: .trailing, spacing: 2) {
+                    HStack(spacing: 4) {
+                        if isLive {
+                            LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 5)
+                        }
+                        Text(next.etaLabel(from: Date()))
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .primary)
+                            .monospacedDigit()
+                            .contentTransition(.numericText())
+                    }
+                    Text(isMetro ? "Programmato" : (isLive ? "Live" : "Previsto"))
+                        .font(.caption2)
+                        .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .secondary)
+                }
+            }
+        }
+        .frame(minHeight: 44)
+        .accessibilityElement(children: .combine)
     }
 
     private func loadArrivals() async {
         isLoading = true
-        arrivals = try? await store.liveClient.fetchStopArrivals(stopCode: stop.displayCode, stopId: stop.id)
+        arrivalsError = nil
+        do {
+            arrivals = try await store.liveClient.fetchStopArrivals(stopCode: stop.displayCode, stopId: stop.id)
+        } catch {
+            arrivalsError = "Impossibile leggere i passaggi GTT. Controlla la connessione."
+        }
         isLoading = false
+    }
+
+    private func loadSuspensionDetailsIfNeeded() async {
+        guard case .suspended(let blockedLines) = serviceStatus else {
+            suspensionAlternatives = []
+            suspensionValidity = nil
+            isLoadingAlternatives = false
+            return
+        }
+        isLoadingAlternatives = true
+        var foundAlternatives: [AlternativeStopSuggestion] = []
+        var foundValidity: String?
+        var seenStopIds = Set<String>()
+
+        for rawName in blockedLines.prefix(3) {
+            guard let matched = store.findLine(matching: rawName),
+                  let lineStatus = try? await store.repository.loadLineStatus(line: matched) else {
+                continue
+            }
+            if foundValidity == nil {
+                foundValidity = lineStatus.validityWindow(forStopId: stop.id)
+            }
+            if let alt = lineStatus.nearestOpenStop(from: stop),
+               seenStopIds.insert(alt.stop.id).inserted {
+                foundAlternatives.append(alt)
+            }
+        }
+        suspensionAlternatives = foundAlternatives
+        suspensionValidity = foundValidity
+        isLoadingAlternatives = false
     }
 }
 #endif

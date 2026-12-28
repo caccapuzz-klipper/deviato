@@ -12,6 +12,13 @@ struct MenuAndSettingsSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var navPath: [SettingsNavRoute] = []
+    @State private var refreshOutcome: RefreshOutcome?
+    @State private var showWidgetDiagnostics = false
+
+    private enum RefreshOutcome {
+        case success
+        case failed
+    }
 
     private var deviatedCount: Int {
         store.totalDeviatedLinesCount
@@ -42,7 +49,12 @@ struct MenuAndSettingsSheet: View {
                                 .font(.title3.weight(.bold))
                             Text(store.dataUpdatedAt.map { "Rete GTT aggiornata alle \(TimeFormatterUtil.hhmm($0))" } ?? "Torino · Rete GTT")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(store.isDataStale ? DeviaToTheme.statusTightAmber : .secondary)
+                            if store.isDataStale {
+                                Text("Dati non aggiornati da oltre 90 min")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(DeviaToTheme.statusTightAmber)
+                            }
                         }
                         Spacer()
                     }
@@ -57,6 +69,7 @@ struct MenuAndSettingsSheet: View {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .foregroundStyle(DeviaToTheme.statusAlertRed)
                                     .font(.title3)
+                                    .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("\(deviatedCount) \(deviatedCount == 1 ? "linea deviata" : "linee deviate") oggi")
                                         .font(.subheadline.weight(.semibold))
@@ -69,13 +82,16 @@ struct MenuAndSettingsSheet: View {
                                 Image(systemName: "chevron.right")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
                             }
+                            .frame(minHeight: 44)
                         }
                     } else {
                         HStack(spacing: 12) {
                             Image(systemName: "checkmark.seal.fill")
                                 .foregroundStyle(DeviaToTheme.statusLiveGreen)
                                 .font(.title3)
+                                .accessibilityHidden(true)
                             Text("Nessuna deviazione rilevata")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
@@ -92,13 +108,12 @@ struct MenuAndSettingsSheet: View {
                     } else {
                         ForEach(store.favoritePlaces) { place in
                             Button {
-                                // Immediately close settings and jump straight to calculated directions!
                                 dismiss()
                                 store.startDirections(to: place)
                             } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: place.icon)
-                                        .foregroundStyle(DeviaToTheme.brandAccent)
+                                        .foregroundStyle(DeviaToTheme.interactiveTint)
                                         .frame(width: 24)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(place.label)
@@ -114,8 +129,9 @@ struct MenuAndSettingsSheet: View {
                                     Spacer()
                                     Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
                                         .font(.caption)
-                                        .foregroundStyle(DeviaToTheme.brandAccent)
+                                        .foregroundStyle(DeviaToTheme.interactiveTint)
                                 }
+                                .frame(minHeight: 44)
                             }
                             .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
@@ -133,6 +149,7 @@ struct MenuAndSettingsSheet: View {
                         } label: {
                             Label("Imposta indirizzo di Casa", systemImage: "house.fill")
                                 .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
                     }
 
@@ -142,6 +159,7 @@ struct MenuAndSettingsSheet: View {
                         } label: {
                             Label("Imposta indirizzo di Lavoro", systemImage: "briefcase.fill")
                                 .foregroundStyle(.primary)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
                     }
 
@@ -149,7 +167,8 @@ struct MenuAndSettingsSheet: View {
                         navPath.append(.pickFavorite("Preferito"))
                     } label: {
                         Label("Aggiungi altro indirizzo preferito", systemImage: "plus.circle.fill")
-                            .foregroundStyle(DeviaToTheme.brandAccent)
+                            .foregroundStyle(DeviaToTheme.interactiveTint)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     }
                 } header: {
                     Text("Indirizzi preferiti")
@@ -169,7 +188,7 @@ struct MenuAndSettingsSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .tint(DeviaToTheme.brandAccent)
+                    .tint(DeviaToTheme.interactiveTint)
 
                     Toggle(isOn: Binding(
                         get: { store.showFavoritePlacesInSearch },
@@ -178,7 +197,7 @@ struct MenuAndSettingsSheet: View {
                         Text("Indirizzi preferiti nella ricerca")
                             .font(.subheadline)
                     }
-                    .tint(DeviaToTheme.brandAccent)
+                    .tint(DeviaToTheme.interactiveTint)
 
                     Toggle(isOn: Binding(
                         get: { store.showSearchHistory },
@@ -187,7 +206,7 @@ struct MenuAndSettingsSheet: View {
                         Text("Cronologia posti cercati")
                             .font(.subheadline)
                     }
-                    .tint(DeviaToTheme.brandAccent)
+                    .tint(DeviaToTheme.interactiveTint)
 
                     Toggle(isOn: Binding(
                         get: { store.preferLessWalking },
@@ -196,13 +215,14 @@ struct MenuAndSettingsSheet: View {
                         Text("Preferisci meno a piedi")
                             .font(.subheadline)
                     }
-                    .tint(DeviaToTheme.brandAccent)
+                    .tint(DeviaToTheme.interactiveTint)
 
                     if !store.recentPlaces.isEmpty {
                         Button(role: .destructive) {
                             store.clearRecentPlaces()
                         } label: {
                             Label("Svuota cronologia ricerche (\(store.recentPlaces.count))", systemImage: "trash")
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         }
                     }
                 } header: {
@@ -224,7 +244,7 @@ struct MenuAndSettingsSheet: View {
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "square.grid.2x2.fill")
-                                .foregroundStyle(DeviaToTheme.brandAccent)
+                                .foregroundStyle(DeviaToTheme.interactiveTint)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Fermata nel Widget Home")
                                     .font(.subheadline.weight(.medium))
@@ -238,27 +258,91 @@ struct MenuAndSettingsSheet: View {
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(.tertiary)
                         }
+                        .frame(minHeight: 44)
                     }
 
                     Button {
-                        Task { await store.refreshIndex(force: true) }
+                        Task {
+                            refreshOutcome = nil
+                            let ok = await store.refreshIndex(force: true)
+                            refreshOutcome = ok ? .success : .failed
+                        }
                     } label: {
                         HStack {
                             Label("Aggiorna dati rete GTT", systemImage: "arrow.clockwise")
                             Spacer()
                             if store.isLoadingIndex {
                                 ProgressView().scaleEffect(0.8)
+                            } else if refreshOutcome == .success {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                                    .accessibilityLabel("Aggiornamento riuscito")
+                            } else if refreshOutcome == .failed {
+                                Label("Offline", systemImage: "wifi.exclamationmark")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(DeviaToTheme.statusAlertRed)
                             }
                         }
+                        .frame(minHeight: 44)
                     }
+
+                    DisclosureGroup("Stato sincronizzazione Widget", isExpanded: $showWidgetDiagnostics) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if AppGroupStorage.isSharedContainerAvailable {
+                                Label("Sincronizzazione attiva", systemImage: "checkmark.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                                Text("Il Widget Home riceve automaticamente la fermata scelta nell'app.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Label("Sincronizzazione limitata su questa installazione", systemImage: "info.circle.fill")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(DeviaToTheme.statusTightAmber)
+                                Text("Le firme con Apple ID gratuito disabilitano la condivisione tra app e Widget Home.")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                    .font(.subheadline)
                 } header: {
                     Text("Mappa e Widget")
-                } footer: {
-                    if AppGroupStorage.isSharedContainerAvailable {
-                        Text("Condivisione Widget attiva (\(AppGroupStorage.resolvedGroupId ?? GTTConfig.appGroupId)).")
-                    } else {
-                        Text("Avviso: con Sideloadly Free (Apple ID gratuito) iOS disabilita gli App Group, quindi il Widget Home non può leggere la fermata scelta dall'app.")
+                }
+
+                // Legend, Privacy & Mandatory Open-Data Attribution
+                Section {
+                    VStack(alignment: .leading, spacing: 8) {
+                        legendRow(
+                            pill: "Verificato",
+                            color: DeviaToTheme.statusLiveGreen,
+                            description: "Percorso deviato ricostruito sulle vie e validato."
+                        )
+                        legendRow(
+                            pill: "Da confermare",
+                            color: DeviaToTheme.statusTightAmber,
+                            description: "Percorso stimato: verifica sempre il testo ufficiale GTT."
+                        )
+                        legendRow(
+                            pill: "Avviso GTT",
+                            color: .secondary,
+                            description: "Solo testo ufficiale, senza ricostruzione geometrica."
+                        )
                     }
+                    .padding(.vertical, 4)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Dati di trasporto: GTT S.p.A. – Gruppo Torinese Trasporti (dati aperti CC BY 4.0, solo uso non commerciale). Cartografia: Apple MapKit.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("DeviaTo è un progetto indipendente, non affiliato né approvato da GTT. Nessun account, nessuna pubblicità: la posizione non lascia il dispositivo.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("Legenda e attribuzioni")
                 }
             }
             .deviatoSoftScrollEdge()
@@ -288,6 +372,15 @@ struct MenuAndSettingsSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    private func legendRow(pill: String, color: Color, description: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            StatusPillView(label: pill, color: color)
+            Text(description)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

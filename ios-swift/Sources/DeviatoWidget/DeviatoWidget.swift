@@ -2,6 +2,7 @@
 import ActivityKit
 import DeviaToCore
 import SwiftUI
+import UIKit
 import WidgetKit
 
 // MARK: - StaticConfiguration Timeline Provider (works 100% with xtool — no AppIntents metadata needed!)
@@ -45,15 +46,23 @@ struct DeviatoWidgetProvider: TimelineProvider {
             var finalPayload = target
             if let response = try? await liveClient.fetchStopArrivals(stopCode: palina, stopId: target.id) {
                 let now = Date()
+                let existingByLine = Dictionary(
+                    target.arrivals.map { (RouteKeyNormalizer.normalize($0.line), $0) },
+                    uniquingKeysWith: { first, _ in first }
+                )
                 let liveItems: [WidgetArrivalItem] = response.lines.prefix(5).compactMap { lineArr in
                     guard let next = lineArr.nextArrival else { return nil }
-                    let isMetro = RouteKeyNormalizer.normalize(lineArr.linea) == "M1"
+                    let norm = RouteKeyNormalizer.normalize(lineArr.linea)
+                    let isMetro = norm == "M1"
+                    let prior = existingByLine[norm]
                     return WidgetArrivalItem(
                         line: lineArr.linea,
                         direction: lineArr.direzioneBreve ?? lineArr.direzione,
                         eta: next.etaLabel(from: now),
                         orario: next.orario,
-                        isRealtime: isMetro ? false : next.isRealtime
+                        isRealtime: isMetro ? false : next.isRealtime,
+                        colorHex: prior?.colorHex,
+                        isTram: prior?.isTram
                     )
                 }
                 if !liveItems.isEmpty {
@@ -103,10 +112,51 @@ struct DeviatoWidgetProvider: TimelineProvider {
 // MARK: - Stop Widget UI
 
 private enum WidgetPalette {
-    static let brandYellow = Color(red: 245.0 / 255.0, green: 180.0 / 255.0, blue: 0.0)
-    static let brandInk = Color(red: 0.05, green: 0.05, blue: 0.05)
-    static let liveGreen = Color(red: 52.0 / 255.0, green: 199.0 / 255.0, blue: 89.0 / 255.0)
+    static let brandYellow = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 245.0 / 255.0, green: 180.0 / 255.0, blue: 0.0, alpha: 1.0)
+    })
+    static let brandInk = Color(red: 1.0 / 255.0, green: 1.0 / 255.0, blue: 1.0 / 255.0)
+    static let liveGreen = Color(UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 48.0 / 255.0, green: 209.0 / 255.0, blue: 88.0 / 255.0, alpha: 1.0)
+            : UIColor(red: 24.0 / 255.0, green: 138.0 / 255.0, blue: 56.0 / 255.0, alpha: 1.0)
+    })
+    static let metroRed = Color(red: 211.0 / 255.0, green: 47.0 / 255.0, blue: 47.0 / 255.0)
+    static let tramTeal = Color(red: 0.0, green: 0.48, blue: 0.40)
+    static let busBlue = Color(red: 0.14, green: 0.35, blue: 0.68)
     static let progressBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0)
+
+    private static let turinTramLines: Set<String> = ["3", "4", "7", "9", "10", "13", "15", "16", "16CS", "16CD"]
+
+    static func lineBadgeColors(for item: WidgetArrivalItem) -> (background: Color, foreground: Color) {
+        let norm = RouteKeyNormalizer.normalize(item.line)
+        if norm == "M1" {
+            return (metroRed, .white)
+        }
+        if let hex = item.colorHex?.trimmingCharacters(in: CharacterSet(charactersIn: "# ")),
+           hex.count == 6,
+           let value = UInt64(hex, radix: 16) {
+            let r = Double((value >> 16) & 0xFF) / 255.0
+            let g = Double((value >> 8) & 0xFF) / 255.0
+            let b = Double(value & 0xFF) / 255.0
+            let lum = relativeLuminance(r: r, g: g, b: b)
+            let contrastWithWhite = (1.0 + 0.05) / (lum + 0.05)
+            return (Color(red: r, green: g, blue: b), contrastWithWhite >= 4.0 ? .white : brandInk)
+        }
+        if item.isTram == true || turinTramLines.contains(norm) {
+            return (tramTeal, .white)
+        }
+        return (busBlue, .white)
+    }
+
+    private static func relativeLuminance(r: Double, g: Double, b: Double) -> Double {
+        func linearize(_ c: Double) -> Double {
+            c <= 0.03928 ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+    }
 
     static func color(fromHex hex: String) -> Color {
         let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
@@ -158,17 +208,25 @@ struct DeviatoWidgetView: View {
                     .font(.caption.weight(.bold))
                     .lineLimit(1)
                 Spacer(minLength: 2)
+                if entry.isConfigured {
+                    Text(TimeFormatterUtil.hhmm(entry.date))
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if !entry.stop.arrivals.isEmpty {
                 ForEach(entry.stop.arrivals.prefix(3)) { item in
+                    let badge = WidgetPalette.lineBadgeColors(for: item)
                     HStack(spacing: 6) {
                         Text(item.line)
-                            .font(.system(size: 11, weight: .heavy, design: .rounded))
-                            .foregroundStyle(WidgetPalette.brandInk)
+                            .font(.caption2.weight(.heavy))
+                            .monospacedDigit()
+                            .foregroundStyle(badge.foreground)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
-                            .background(WidgetPalette.brandYellow, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .background(badge.background, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         Spacer(minLength: 2)
                         Text(item.eta)
                             .font(.caption.weight(.bold))
@@ -178,10 +236,15 @@ struct DeviatoWidgetView: View {
                 }
             } else if !entry.isConfigured {
                 Spacer()
-                Text("Tocca qui per scegliere la tua fermata GTT")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
+                VStack(alignment: .leading, spacing: 4) {
+                    Image(systemName: "hand.tap.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(WidgetPalette.progressBlue)
+                    Text("Tocca qui per scegliere la tua fermata GTT")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(3)
+                }
             } else {
                 Spacer()
                 Text("Palina \(entry.stop.code ?? entry.stop.id) · Tocca per aprire")
@@ -201,7 +264,7 @@ struct DeviatoWidgetView: View {
                     .frame(width: 24, height: 24)
                     .overlay(
                         Image(systemName: "bus.fill")
-                            .font(.system(size: 12, weight: .bold))
+                            .font(.caption2.weight(.bold))
                             .foregroundStyle(WidgetPalette.brandInk)
                     )
                 VStack(alignment: .leading, spacing: 0) {
@@ -224,14 +287,16 @@ struct DeviatoWidgetView: View {
             if !entry.stop.arrivals.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(entry.stop.arrivals.prefix(3)) { item in
+                        let badge = WidgetPalette.lineBadgeColors(for: item)
                         HStack(spacing: 8) {
                             Text(item.line)
-                                .font(.system(size: 12, weight: .heavy, design: .rounded))
-                                .foregroundStyle(WidgetPalette.brandInk)
+                                .font(.caption.weight(.heavy))
+                                .monospacedDigit()
+                                .foregroundStyle(badge.foreground)
                                 .frame(minWidth: 32)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(WidgetPalette.brandYellow, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .background(badge.background, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             Text(item.direction)
                                 .font(.caption.weight(.medium))
                                 .lineLimit(1)
@@ -254,7 +319,7 @@ struct DeviatoWidgetView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "hand.tap.fill")
                         .font(.subheadline)
-                        .foregroundStyle(WidgetPalette.brandYellow)
+                        .foregroundStyle(WidgetPalette.progressBlue)
                     Text("Tocca questo widget per scegliere la palina GTT da mostrare qui.")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
@@ -332,7 +397,7 @@ struct DeviatoGuidanceLiveActivity: Widget {
                     }
                     Spacer()
                     Text(context.state.lineShortName)
-                        .font(.system(size: 13, weight: .heavy, design: .rounded))
+                        .font(.caption.weight(.heavy))
                         .foregroundStyle(WidgetPalette.brandInk)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
@@ -355,7 +420,7 @@ struct DeviatoGuidanceLiveActivity: Widget {
                             .frame(width: 22, height: 22)
                             .overlay(
                                 Image(systemName: context.state.isWalk ? "figure.walk" : "location.north.fill")
-                                    .font(.system(size: 10, weight: .bold))
+                                    .font(.caption2.weight(.bold))
                                     .foregroundStyle(accent)
                                     .rotationEffect(.degrees(context.state.isWalk ? 0 : 90))
                             )
@@ -404,9 +469,16 @@ struct DeviatoGuidanceLiveActivity: Widget {
                     }
                 }
             } compactLeading: {
-                Text(context.state.lineShortName)
-                    .font(.caption2.weight(.heavy))
-                    .foregroundStyle(WidgetPalette.brandYellow)
+                if context.state.isWalk {
+                    Image(systemName: "figure.walk")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(WidgetPalette.brandYellow)
+                } else {
+                    Text(context.state.lineShortName)
+                        .font(.caption2.weight(.heavy))
+                        .foregroundStyle(WidgetPalette.brandYellow)
+                        .lineLimit(1)
+                }
             } compactTrailing: {
                 Text(context.state.arrivalTimeLabel)
                     .font(.caption2.weight(.semibold))

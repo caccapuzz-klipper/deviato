@@ -147,6 +147,8 @@ struct ActiveGuidanceState: Equatable {
 
 final class LocationDelegate: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
     var onUpdate: ((GeoCoordinate) -> Void)?
+    var onAuthorizationChange: ((CLAuthorizationStatus) -> Void)?
+    var onError: ((Error) -> Void)?
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let loc = locations.last else { return }
@@ -156,9 +158,19 @@ final class LocationDelegate: NSObject, CLLocationManagerDelegate, @unchecked Se
         }
     }
 
-    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        // Silent fallback to Turin center.
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        onAuthorizationChange?(manager.authorizationStatus)
     }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        onError?(error)
+    }
+}
+
+enum HomeSheetDetent: Equatable {
+    case collapsed
+    case medium
+    case expanded
 }
 
 // MARK: - Central App Store
@@ -194,6 +206,14 @@ struct PlaceSelection: Equatable, Identifiable, Hashable {
     let stop: TransitStop?
 }
 
+struct NearbyStopEntry: Equatable, Identifiable {
+    let stop: TransitStop
+    let routeIds: [String]
+    let distanceMeters: Double
+
+    var id: String { stop.id }
+}
+
 @MainActor
 @Observable
 final class AppStore {
@@ -210,14 +230,22 @@ final class AppStore {
     var deviationsSummary: NetworkDeviationsSummary?
     var discoveredDeviatedRouteIds: Set<String> = []
     var dataUpdatedAt: Date?
+    var lastIndexFetchAt: Date?
     var isLoadingIndex = false
     var indexError: String?
+    var lastRefreshFailed = false
+    var nearbyStops: [NearbyStopEntry] = []
+
+    private var stopRoutesByStopId: [String: [String]] = [:]
+    private var lineShortNameByRouteId: [String: String] = [:]
+    private var lastNearbyAnchor: GeoCoordinate?
 
     // Saved user data
     var savedLineIds: [String] = []
     var favoriteStops: [SavedFavoriteStop] = []
     var favoritePlaces: [SavedPlace] = []
     var recentPlaces: [SavedPlace] = []
+    var savedJourneys: [SavedJourney] = []
     var widgetStopId: String?
 
     // User-customizable Settings
@@ -234,6 +262,8 @@ final class AppStore {
     // Location & Map
     var userCoordinate: GeoCoordinate = .turinCenter
     var hasLiveLocation = false
+    var locationAuthStatus: CLAuthorizationStatus = .notDetermined
+    var locationStatusMessage: String?
     var mapStyleChoice: MapStyleChoice = .standard {
         didSet { UserDefaults.standard.set(mapStyleChoice.rawValue, forKey: mapStyleKey) }
     }
@@ -243,6 +273,7 @@ final class AppStore {
     var liveTrackedLineRouteId: String? = nil
     var liveVehicles: [VehicleObservation] = []
     var liveFeedOff = false
+    var liveVehiclesError: String? = nil
 
     // Precomputed map polylines for 120Hz smooth panning
     var fullRouteBackgroundLines: [PrecomputedMapLine] = []
@@ -252,6 +283,7 @@ final class AppStore {
     // Trip planning
     var originPlace: PlaceSelection?
     var destinationPlace: PlaceSelection?
+    var plannedDepartureDate: Date? = nil
     var preferLessWalking = false {
         didSet { UserDefaults.standard.set(preferLessWalking, forKey: preferLessWalkingKey) }
     }
@@ -264,8 +296,9 @@ final class AppStore {
     var guidance: ActiveGuidanceState?
     private var notifiedTransferStopIds: Set<String> = []
 
-    // Single clean root modal sheet
+    // Single clean root modal sheet & native Home sheet detent
     var activeModal: SelectedSheetRoute?
+    var homeSheetDetent: HomeSheetDetent = .medium
     var requestDeviatedLinesFilterTrigger = 0
     var collapseSheetTrigger = 0
     var cameraFocusRequest: (coordinates: [GeoCoordinate], id: UUID)?
@@ -279,6 +312,7 @@ final class AppStore {
     private let favoriteStopsKey = "deviato_favorite_stops_v2"
     private let favoritePlacesKey = "deviato_favorite_places_v2"
     private let recentPlacesKey = "deviato_recent_places_v2"
+    private let savedJourneysKey = "deviato_saved_journeys_v1"
     private let widgetStopIdKey = "deviato_widget_stop_id_v2"
     private let showFavPlacesKey = "deviato_setting_show_fav_places"
     private let showHistoryKey = "deviato_setting_show_history"
@@ -299,14 +333,81 @@ final class AppStore {
             Task { @MainActor in
                 guard let self else { return }
                 self.userCoordinate = coord
+                self.locationStatusMessage = nil
+                let wasLive = self.hasLiveLocation
                 self.hasLiveLocation = true
+                if !wasLive || (self.lastNearbyAnchor?.distance(to: coord) ?? .greatestFiniteMagnitude) > 40.0 {
+                    self.recomputeNearbyStops()
+                }
                 self.checkTransferProximity(userCoord: coord)
+            }
+        }
+        locationDelegate.onAuthorizationChange = { [weak self] status in
+            Task { @MainActor in
+                guard let self else { return }
+                self.locationAuthStatus = status
+                switch status {
+                case .authorizedWhenInUse, .authorizedAlways:
+                    self.locationStatusMessage = nil
+                    self.locationManager.startUpdatingLocation()
+                case .denied, .restricted:
+                    self.hasLiveLocation = false
+                    self.locationManager.stopUpdatingLocation()
+                default:
+                    break
+                }
+            }
+        }
+        locationDelegate.onError = { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if !self.hasLiveLocation {
+                    self.locationStatusMessage = "Impossibile rilevare la posizione GPS. Uso Torino Centro."
+                }
             }
         }
         locationManager.delegate = locationDelegate
         locationManager.desiredAccuracy = kCLLocationAccuracyBest
-        locationManager.requestWhenInUseAuthorization()
-        locationManager.startUpdatingLocation()
+        let status = locationManager.authorizationStatus
+        locationAuthStatus = status
+        // Privacy by default: only start GPS if already authorized; ask only on explicit user action.
+        if status == .authorizedWhenInUse || status == .authorizedAlways {
+            locationManager.startUpdatingLocation()
+        }
+    }
+
+    var isLocationDenied: Bool {
+        locationAuthStatus == .denied || locationAuthStatus == .restricted
+    }
+
+    var effectiveOriginLabel: String {
+        if let origin = originPlace, origin.id != "current-location" {
+            return origin.name
+        }
+        if hasLiveLocation {
+            return "La tua posizione"
+        }
+        if isLocationDenied {
+            return "Torino Centro (GPS disattivo)"
+        }
+        return "Torino Centro (attiva GPS)"
+    }
+
+    func requestLocationPermissionIfNeeded() {
+        let status = locationManager.authorizationStatus
+        locationAuthStatus = status
+        switch status {
+        case .notDetermined:
+            locationManager.requestWhenInUseAuthorization()
+        case .authorizedWhenInUse, .authorizedAlways:
+            locationStatusMessage = nil
+            locationManager.startUpdatingLocation()
+            locationManager.requestLocation()
+        case .denied, .restricted:
+            locationStatusMessage = "Posizione disattivata nelle Impostazioni iOS."
+        @unknown default:
+            break
+        }
     }
 
     private func checkTransferProximity(userCoord: GeoCoordinate) {
@@ -331,35 +432,139 @@ final class AppStore {
     }
 
     func requestLocationRecenter() {
-        locationManager.requestLocation()
-        focusMap(on: [userCoordinate])
+        requestLocationPermissionIfNeeded()
+        if hasLiveLocation {
+            focusMap(on: [userCoordinate])
+        } else if !isLocationDenied && locationAuthStatus != .notDetermined {
+            focusMap(on: [userCoordinate])
+        }
     }
 
     func bootstrap() async {
         guard lines.isEmpty else { return }
-        await refreshIndex(force: false)
+        _ = await refreshIndex(force: false)
     }
 
-    func refreshIndex(force: Bool) async {
+    func refreshIfStale(maxAge: TimeInterval = 180) async {
+        guard !isLoadingIndex else { return }
+        if lines.isEmpty || indexError != nil {
+            _ = await refreshIndex(force: true)
+            return
+        }
+        if let last = lastIndexFetchAt, Date().timeIntervalSince(last) < maxAge {
+            return
+        }
+        _ = await refreshIndex(force: true)
+    }
+
+    var isDataStale: Bool {
+        guard let updated = dataUpdatedAt else { return false }
+        return Date().timeIntervalSince(updated) > 90 * 60
+    }
+
+    @discardableResult
+    func refreshIndex(force: Bool) async -> Bool {
         isLoadingIndex = true
         indexError = nil
+        lastRefreshFailed = false
         async let idxTask = try? repository.loadLineIndex(forceRefresh: force)
         async let devTask = repository.loadDeviationsSummary(forceRefresh: force)
         async let stopsTask = try? repository.loadStopIndex(forceRefresh: force)
 
+        var succeeded = false
         if let idx = await idxTask {
             self.lines = idx.lines
+            self.lineShortNameByRouteId = Dictionary(uniqueKeysWithValues: idx.lines.map { ($0.routeId, $0.shortName) })
             self.dataUpdatedAt = idx.generatedAt
+            self.lastIndexFetchAt = Date()
+            succeeded = true
         } else if self.lines.isEmpty {
-            self.indexError = "Impossibile caricare l'elenco linee GTT."
+            self.indexError = "Impossibile caricare l'elenco linee GTT. Controlla la connessione."
+            self.lastRefreshFailed = true
+        } else {
+            self.lastRefreshFailed = true
         }
         if let dev = await devTask {
             self.deviationsSummary = dev
         }
         if let stops = await stopsTask {
             self.stopIndex = stops
+            var routeMap: [String: [String]] = [:]
+            routeMap.reserveCapacity(stops.stops.count)
+            for item in stops.stops {
+                var seen = Set<String>()
+                var uniqueRoutes: [String] = []
+                for p in item.passages where seen.insert(p.routeId).inserted {
+                    uniqueRoutes.append(p.routeId)
+                }
+                routeMap[item.stop.id] = uniqueRoutes
+            }
+            self.stopRoutesByStopId = routeMap
+            self.recomputeNearbyStops(force: true)
         }
         isLoadingIndex = false
+        return succeeded
+    }
+
+    private func recomputeNearbyStops(force: Bool = false) {
+        guard hasLiveLocation, !stopIndex.stops.isEmpty else {
+            if !nearbyStops.isEmpty { nearbyStops = [] }
+            return
+        }
+        if !force, let anchor = lastNearbyAnchor, anchor.distance(to: userCoordinate) <= 40.0, !nearbyStops.isEmpty {
+            return
+        }
+        lastNearbyAnchor = userCoordinate
+        let hits = stopIndex.nearbyStops(near: userCoordinate, maxDistanceMeters: 550.0, limit: 4)
+        nearbyStops = hits.map { hit in
+            var seen = Set<String>()
+            let rids = hit.item.passages.compactMap { seen.insert($0.routeId).inserted ? $0.routeId : nil }
+            return NearbyStopEntry(stop: hit.item.stop, routeIds: rids, distanceMeters: hit.distanceMeters)
+        }
+    }
+
+    func stopServiceStatus(stopId: String, knownLines: [String] = []) -> StopServiceStatus {
+        guard let summary = deviationsSummary else { return .regular }
+        var routeIds = stopRoutesByStopId[stopId] ?? []
+        if !knownLines.isEmpty {
+            var seen = Set(routeIds)
+            for l in knownLines where seen.insert(l).inserted {
+                routeIds.append(l)
+            }
+        }
+        guard !routeIds.isEmpty else { return .regular }
+        return summary.stopServiceStatus(
+            stopId: stopId,
+            servingRouteIds: routeIds,
+            lineDisplayName: { [lineShortNameByRouteId] rid in
+                lineShortNameByRouteId[rid] ?? RouteKeyNormalizer.normalize(rid)
+            }
+        )
+    }
+
+    func displayShortName(forRouteId routeId: String) -> String {
+        lineShortNameByRouteId[routeId] ?? RouteKeyNormalizer.normalize(routeId)
+    }
+
+    func findLine(matching rawName: String) -> TransitLine? {
+        if let exact = lines.first(where: { $0.routeId.caseInsensitiveCompare(rawName) == .orderedSame || $0.shortName.caseInsensitiveCompare(rawName) == .orderedSame }) {
+            return exact
+        }
+        return lines.first(where: { RouteKeyNormalizer.matches($0.shortName, rawName) || RouteKeyNormalizer.matches($0.routeId, rawName) })
+    }
+
+    var liveTrackedLineName: String? {
+        guard let rid = liveTrackedLineRouteId else { return nil }
+        return displayShortName(forRouteId: rid)
+    }
+
+    func stopAllLiveVehicles() {
+        showLiveVehicles = false
+        liveTrackedLineRouteId = nil
+        stopVehiclePolling()
+        liveVehicles = []
+        liveFeedOff = false
+        liveVehiclesError = nil
     }
 
     func hasActiveDeviation(routeId: String) -> Bool {
@@ -450,6 +655,12 @@ final class AppStore {
             if status.hasActiveDeviation {
                 discoveredDeviatedRouteIds.insert(line.routeId)
             }
+            if guidance == nil {
+                selectedTripOption = nil
+                fullRouteBackgroundLines = []
+                activeTripSegmentLines = []
+                tripRouteColorsByNormalizedKey = [:]
+            }
             selectedLineStatus = status
             selectedLineDirectionFilter = nil
             let pts = status.shapes.flatMap(\.points)
@@ -493,6 +704,7 @@ final class AppStore {
     /// Polls ALL routes in `routeIds` simultaneously every 15 seconds (e.g. all bus/tram lines in an itinerary).
     func startVehiclePolling(routeIds: Set<String>) {
         stopVehiclePolling()
+        liveVehiclesError = nil
         guard !routeIds.isEmpty else {
             liveVehicles = []
             return
@@ -500,12 +712,28 @@ final class AppStore {
         vehiclePollingTask = Task { [weak self] in
             guard let self else { return }
             while !Task.isCancelled {
-                if let snapshot = try? await self.liveClient.fetchVehicles(routeIds: routeIds) {
+                do {
+                    let snapshot = try await self.liveClient.fetchVehicles(routeIds: routeIds)
                     self.liveVehicles = snapshot.matching
                     self.liveFeedOff = snapshot.feedIsOff
+                    self.liveVehiclesError = nil
+                } catch {
+                    self.liveVehiclesError = "Connessione assente"
                 }
                 try? await Task.sleep(for: .seconds(15))
             }
+        }
+    }
+
+    func retryLiveVehiclePolling() {
+        if let rid = liveTrackedLineRouteId {
+            startVehiclePolling(routeIds: [rid])
+        } else if let option = guidance?.option ?? selectedTripOption {
+            let liveRouteIds = Set(option.transitLegs.compactMap { leg -> String? in
+                guard let line = leg.line, !line.isMetro else { return nil }
+                return line.routeId
+            })
+            startVehiclePolling(routeIds: liveRouteIds)
         }
     }
 
@@ -590,7 +818,7 @@ final class AppStore {
             originName: originName,
             to: dest.coordinate,
             destinationName: dest.name,
-            at: Date(),
+            at: plannedDepartureDate ?? Date(),
             preferLessWalking: preferLessWalking,
             includeScheduledTrips: includeScheduledTrips
         )
@@ -882,6 +1110,61 @@ final class AppStore {
         persistRecentPlaces()
     }
 
+    func isJourneySaved(originName: String, destinationName: String) -> Bool {
+        savedJourneys.contains {
+            $0.originName.caseInsensitiveCompare(originName) == .orderedSame &&
+            $0.destinationName.caseInsensitiveCompare(destinationName) == .orderedSame
+        }
+    }
+
+    func toggleSavedJourney(
+        originName: String,
+        originCoordinate: GeoCoordinate,
+        destinationName: String,
+        destinationCoordinate: GeoCoordinate
+    ) {
+        if let idx = savedJourneys.firstIndex(where: {
+            $0.originName.caseInsensitiveCompare(originName) == .orderedSame &&
+            $0.destinationName.caseInsensitiveCompare(destinationName) == .orderedSame
+        }) {
+            savedJourneys.remove(at: idx)
+        } else {
+            let journey = SavedJourney(
+                title: "\(originName) → \(destinationName)",
+                originName: originName,
+                originCoordinate: originCoordinate,
+                destinationName: destinationName,
+                destinationCoordinate: destinationCoordinate
+            )
+            savedJourneys.insert(journey, at: 0)
+        }
+        persistSavedJourneys()
+    }
+
+    func removeSavedJourney(_ id: String) {
+        savedJourneys.removeAll { $0.id == id }
+        persistSavedJourneys()
+    }
+
+    func startSavedJourney(_ journey: SavedJourney) {
+        originPlace = PlaceSelection(
+            id: "journey-origin-\(journey.id)",
+            name: journey.originName,
+            subtitle: nil,
+            coordinate: journey.originCoordinate,
+            stop: nil
+        )
+        destinationPlace = PlaceSelection(
+            id: "journey-dest-\(journey.id)",
+            name: journey.destinationName,
+            subtitle: nil,
+            coordinate: journey.destinationCoordinate,
+            stop: nil
+        )
+        activeModal = .tripPlanner
+        Task { await computeTrips() }
+    }
+
     var savedLines: [TransitLine] {
         lines.filter { savedLineIds.contains($0.routeId) }
     }
@@ -936,12 +1219,15 @@ final class AppStore {
         let items: [WidgetArrivalItem] = (arrivals?.lines ?? []).prefix(6).compactMap { lineArr in
             guard let next = lineArr.nextArrival else { return nil }
             let isMetro = RouteKeyNormalizer.normalize(lineArr.linea) == "M1"
+            let matchedLine = findLine(matching: lineArr.linea)
             return WidgetArrivalItem(
                 line: lineArr.linea,
                 direction: lineArr.direzioneBreve ?? lineArr.direzione,
                 eta: next.etaLabel(from: now),
                 orario: next.orario,
-                isRealtime: isMetro ? false : next.isRealtime
+                isRealtime: isMetro ? false : next.isRealtime,
+                colorHex: matchedLine?.colorHex,
+                isTram: matchedLine?.isTram
             )
         }
 
@@ -997,6 +1283,10 @@ final class AppStore {
            let decoded = try? JSONDecoder().decode([SavedPlace].self, from: data) {
             recentPlaces = decoded
         }
+        if let data = d.data(forKey: savedJourneysKey),
+           let decoded = try? JSONDecoder().decode([SavedJourney].self, from: data) {
+            savedJourneys = decoded
+        }
     }
 
     private func persistFavoriteStops() {
@@ -1014,6 +1304,12 @@ final class AppStore {
     private func persistRecentPlaces() {
         if let data = try? JSONEncoder().encode(recentPlaces) {
             UserDefaults.standard.set(data, forKey: recentPlacesKey)
+        }
+    }
+
+    private func persistSavedJourneys() {
+        if let data = try? JSONEncoder().encode(savedJourneys) {
+            UserDefaults.standard.set(data, forKey: savedJourneysKey)
         }
     }
 }

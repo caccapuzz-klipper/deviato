@@ -2,6 +2,7 @@
 import DeviaToCore
 @preconcurrency import MapKit
 import SwiftUI
+import UIKit
 
 // MARK: - Unified Search Sheet (standalone or pushed inside TripPlannerSheet)
 
@@ -53,8 +54,10 @@ struct PlaceSearchListView: View {
 
     @State private var query = ""
     @State private var placeResults: [MKMapItem] = []
+    @State private var matchingStops: [SearchableStop] = []
     @State private var isSearchingPlaces = false
     @State private var searchTask: Task<Void, Never>?
+    @State private var stopSearchTask: Task<Void, Never>?
     @State private var savedToastText: String?
     @FocusState private var isSearchFocused: Bool
 
@@ -62,11 +65,6 @@ struct PlaceSearchListView: View {
 
     private var isQueryEmpty: Bool {
         query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-
-    private var matchingStops: [SearchableStop] {
-        guard !isQueryEmpty else { return [] }
-        return store.stopIndex.search(query: query, near: store.userCoordinate, limit: 10)
     }
 
     var body: some View {
@@ -86,15 +84,19 @@ struct PlaceSearchListView: View {
                     Button {
                         query = ""
                         placeResults = []
+                        matchingStops = []
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Cancella testo ricerca")
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .frame(minHeight: 44)
             .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -113,6 +115,7 @@ struct PlaceSearchListView: View {
                 if pickingOrigin && savingFavoritePreset == nil {
                     Section {
                         Button {
+                            store.requestLocationPermissionIfNeeded()
                             pickAndDismissKeyboard(
                                 PlaceSelection(
                                     id: "current-location",
@@ -157,7 +160,7 @@ struct PlaceSearchListView: View {
                             } label: {
                                 HStack(spacing: 12) {
                                     Image(systemName: place.icon)
-                                        .foregroundStyle(DeviaToTheme.brandAccent)
+                                        .foregroundStyle(DeviaToTheme.interactiveTint)
                                         .frame(width: 24)
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(place.label)
@@ -254,7 +257,7 @@ struct PlaceSearchListView: View {
                                 } label: {
                                     HStack(spacing: 12) {
                                         Image(systemName: "mappin.and.ellipse")
-                                            .foregroundStyle(DeviaToTheme.brandAccent)
+                                            .foregroundStyle(DeviaToTheme.interactiveTint)
                                             .frame(width: 24)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(selection.name)
@@ -342,6 +345,27 @@ struct PlaceSearchListView: View {
                         }
                     }
                 }
+                if !isQueryEmpty && !isSearchingPlaces && placeResults.isEmpty && matchingStops.isEmpty {
+                    Section {
+                        VStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                            Text("Nessun risultato a Torino per «\(query.trimmingCharacters(in: .whitespacesAndNewlines))»")
+                                .font(.subheadline.weight(.semibold))
+                                .multilineTextAlignment(.center)
+                            Text(isWidgetMode
+                                 ? "Prova con il numero di palina (es. 40) o il nome della fermata."
+                                 : "Prova con un altro indirizzo torinese, una piazza o un numero di palina GTT.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    }
+                }
             }
             .listStyle(.insetGrouped)
             .scrollDismissesKeyboard(.interactively)
@@ -356,9 +380,30 @@ struct PlaceSearchListView: View {
             }
         }
         .onChange(of: query) { _, newValue in
+            scheduleStopSearch(query: newValue)
             if !isWidgetMode {
                 scheduleLocalSearch(query: newValue)
             }
+        }
+    }
+
+    private func scheduleStopSearch(query: String) {
+        stopSearchTask?.cancel()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            matchingStops = []
+            return
+        }
+        let index = store.stopIndex
+        let coord = store.userCoordinate
+        stopSearchTask = Task {
+            try? await Task.sleep(for: .milliseconds(110))
+            guard !Task.isCancelled else { return }
+            let results = await Task.detached(priority: .userInitiated) {
+                index.search(query: trimmed, near: coord, limit: 10)
+            }.value
+            guard !Task.isCancelled else { return }
+            matchingStops = results
         }
     }
 
@@ -396,9 +441,11 @@ struct PlaceSearchListView: View {
         } label: {
             Image(systemName: "star.circle")
                 .font(.title3)
-                .foregroundStyle(DeviaToTheme.brandAccent)
-                .padding(.leading, 4)
+                .foregroundStyle(DeviaToTheme.interactiveTint)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
+        .accessibilityLabel("Salva \(selection.name) nei preferiti")
     }
 
     /// Searches Apple MapKit strictly filtering to Turin & first-belt metro area (never Poli RM!).
@@ -454,13 +501,32 @@ private enum PlannerNavRoute: Hashable {
 struct TripPlannerSheet: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
     @State private var navPath: [PlannerNavRoute] = []
     @State private var swapCount = 0
+    @State private var showDeparturePicker = false
+    @State private var draftDepartureDate = Date()
+    @State private var draftDepartureDayOffset = 0
 
     private var isOutOfTurinArea: Bool {
         if let o = store.originPlace, !o.coordinate.isInTurinSearchArea { return true }
         if let d = store.destinationPlace, !d.coordinate.isInTurinSearchArea { return true }
         return false
+    }
+
+    private var departureChipLabel: String {
+        guard let custom = store.plannedDepartureDate else { return "Parti ora" }
+        let cal = Calendar.current
+        if cal.isDateInTomorrow(custom) {
+            return "Domani \(TimeFormatterUtil.hhmm(custom))"
+        }
+        return "Parti \(TimeFormatterUtil.hhmm(custom))"
+    }
+
+    private var isPlanningFarFuture: Bool {
+        guard let custom = store.plannedDepartureDate else { return false }
+        return custom.timeIntervalSinceNow > 25 * 60
     }
 
     var body: some View {
@@ -470,39 +536,93 @@ struct TripPlannerSheet: View {
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
 
+                if store.isLocationDenied && (store.originPlace == nil || store.originPlace?.id == "current-location") {
+                    HStack(spacing: 10) {
+                        Image(systemName: "location.slash.fill")
+                            .foregroundStyle(DeviaToTheme.statusTightAmber)
+                        Text("GPS disattivato: partenza impostata su Torino Centro.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Button("Impostazioni") {
+                            if let url = URL(string: UIApplication.openSettingsURLString) {
+                                openURL(url)
+                            }
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .frame(minHeight: 44)
+                    }
+                    .padding(.horizontal, 12)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 16)
+                }
+
                 if store.destinationPlace == nil {
                     userPlacesStrip
                 } else {
-                    HStack(spacing: 10) {
-                        Toggle(isOn: Binding(
-                            get: { store.preferLessWalking },
-                            set: { newVal in
-                                store.preferLessWalking = newVal
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 2) {
+                                plannerFilterChip(
+                                    title: departureChipLabel,
+                                    icon: "calendar.badge.clock",
+                                    isSelected: store.plannedDepartureDate != nil
+                                ) {
+                                    let base = store.plannedDepartureDate ?? Date()
+                                    draftDepartureDate = base
+                                    draftDepartureDayOffset = Calendar.current.isDateInTomorrow(base) ? 1 : 0
+                                    showDeparturePicker = true
+                                }
+                                if store.plannedDepartureDate != nil {
+                                    Button {
+                                        store.plannedDepartureDate = nil
+                                        Task { await store.computeTrips() }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.subheadline)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 44, height: 44)
+                                            .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Ripristina partenza immediata")
+                                }
+                            }
+
+                            plannerFilterChip(
+                                title: "Meno a piedi",
+                                icon: "figure.walk",
+                                isSelected: store.preferLessWalking
+                            ) {
+                                store.preferLessWalking.toggle()
                                 Task { await store.computeTrips() }
                             }
-                        )) {
-                            Label("Meno a piedi", systemImage: "figure.walk")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .toggleStyle(.button)
-                        .tint(DeviaToTheme.brandAccent)
 
-                        Toggle(isOn: Binding(
-                            get: { store.includeScheduledTrips },
-                            set: { newVal in
-                                store.includeScheduledTrips = newVal
+                            plannerFilterChip(
+                                title: "Programmati",
+                                icon: "clock",
+                                isSelected: store.includeScheduledTrips
+                            ) {
+                                store.includeScheduledTrips.toggle()
                                 Task { await store.computeTrips() }
                             }
-                        )) {
-                            Label("Programmati", systemImage: "clock")
-                                .font(.caption.weight(.semibold))
                         }
-                        .toggleStyle(.button)
-                        .tint(DeviaToTheme.brandAccent)
-
-                        Spacer()
+                        .padding(.horizontal, 16)
                     }
-                    .padding(.horizontal, 16)
+
+                    if isPlanningFarFuture {
+                        HStack(spacing: 6) {
+                            Image(systemName: "clock.badge.checkmark")
+                                .font(.caption2)
+                                .foregroundStyle(DeviaToTheme.interactiveTint)
+                            Text("Orari programmati per \(departureChipLabel)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 18)
+                    }
                 }
 
                 ScrollView {
@@ -563,6 +683,7 @@ struct TripPlannerSheet: View {
                         } label: {
                             Image(systemName: "arrow.clockwise")
                         }
+                        .accessibilityLabel("Ricalcola percorsi")
                     }
                 }
             }
@@ -593,6 +714,77 @@ struct TripPlannerSheet: View {
         .presentationDetents([.fraction(0.62), .large])
         .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.62)))
         .presentationDragIndicator(.visible)
+        .sheet(isPresented: $showDeparturePicker) {
+            NavigationStack {
+                VStack(spacing: 16) {
+                    Picker("Giorno di partenza", selection: $draftDepartureDayOffset) {
+                        Text("Oggi").tag(0)
+                        Text("Domani").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+
+                    DatePicker(
+                        "Orario di partenza",
+                        selection: $draftDepartureDate,
+                        displayedComponents: [.hourAndMinute]
+                    )
+                    .datePickerStyle(.wheel)
+                    .labelsHidden()
+
+                    HStack(spacing: 10) {
+                        Button("Parti adesso") {
+                            store.plannedDepartureDate = nil
+                            showDeparturePicker = false
+                            Task { await store.computeTrips() }
+                        }
+                        .buttonStyle(DeviaToSecondaryButtonStyle(fullWidth: true))
+
+                        Button("Applica orario") {
+                            let cal = Calendar.current
+                            let hm = cal.dateComponents([.hour, .minute], from: draftDepartureDate)
+                            let targetDay = cal.date(byAdding: .day, value: draftDepartureDayOffset, to: Date()) ?? Date()
+                            var comps = cal.dateComponents([.year, .month, .day], from: targetDay)
+                            comps.hour = hm.hour
+                            comps.minute = hm.minute
+                            store.plannedDepartureDate = cal.date(from: comps) ?? draftDepartureDate
+                            showDeparturePicker = false
+                            Task { await store.computeTrips() }
+                        }
+                        .buttonStyle(DeviaToPrimaryButtonStyle(fullWidth: true))
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .padding(.vertical, 12)
+                .navigationTitle("Orario partenza")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Annulla") { showDeparturePicker = false }
+                    }
+                }
+            }
+            .presentationDetents([.height(380)])
+            .presentationDragIndicator(.visible)
+        }
+    }
+
+    private func plannerFilterChip(title: String, icon: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: icon)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(isSelected ? DeviaToTheme.brandInk : .primary)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    isSelected ? DeviaToTheme.brandAccent : Color(.secondarySystemGroupedBackground),
+                    in: Capsule()
+                )
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     private var emptyResultsSubtitle: String {
@@ -608,22 +800,41 @@ struct TripPlannerSheet: View {
     private var routeInputsCard: some View {
         HStack(spacing: 8) {
             VStack(spacing: 0) {
-                Button {
-                    navPath.append(.pickOrigin)
-                } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: store.originPlace == nil || store.originPlace?.id == "current-location" ? "location.fill" : "circle.fill")
-                            .font(.system(size: 11))
-                            .foregroundStyle(DeviaToTheme.routeOutboundBlue)
-                        Text(store.originPlace?.name ?? "La tua posizione")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Spacer()
+                HStack(spacing: 0) {
+                    Button {
+                        navPath.append(.pickOrigin)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: store.originPlace == nil || store.originPlace?.id == "current-location" ? (store.isLocationDenied ? "location.slash.fill" : "location.fill") : "circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(store.isLocationDenied && store.originPlace == nil ? DeviaToTheme.statusTightAmber : DeviaToTheme.routeOutboundBlue)
+                            Text(store.effectiveOriginLabel)
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.leading, 12)
+                        .padding(.trailing, 8)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                    .padding(12)
+                    .buttonStyle(.plain)
+
+                    if !store.hasLiveLocation && !store.isLocationDenied && (store.originPlace == nil || store.originPlace?.id == "current-location") {
+                        Button {
+                            store.requestLocationPermissionIfNeeded()
+                        } label: {
+                            Image(systemName: "location.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(DeviaToTheme.interactiveTint)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Attiva GPS per usare la tua posizione")
+                    }
                 }
-                .buttonStyle(.plain)
 
                 Divider().padding(.leading, 32)
 
@@ -632,8 +843,8 @@ struct TripPlannerSheet: View {
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "mappin.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(DeviaToTheme.brandAccent)
+                            .font(.footnote)
+                            .foregroundStyle(DeviaToTheme.statusAlertRed)
                         Text(store.destinationPlace?.name ?? "Scegli destinazione…")
                             .font(.subheadline.weight(store.destinationPlace == nil ? .regular : .semibold))
                             .foregroundStyle(store.destinationPlace == nil ? .secondary : .primary)
@@ -648,7 +859,7 @@ struct TripPlannerSheet: View {
 
             Button {
                 swapCount += 1
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
                     store.swapOriginAndDestination()
                 }
             } label: {
@@ -656,8 +867,9 @@ struct TripPlannerSheet: View {
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.primary)
                     .deviatoRotateEffect(value: swapCount)
-                    .frame(width: 42, height: 76)
+                    .frame(width: 44, height: 76)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.plain)
             .disabled(store.destinationPlace == nil)
@@ -680,10 +892,12 @@ struct TripPlannerSheet: View {
                         } label: {
                             Label(place.label, systemImage: place.icon)
                                 .font(.caption.weight(.semibold))
-                                .foregroundStyle(.primary)
+                                .foregroundStyle(DeviaToTheme.interactiveTint)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
-                                .background(DeviaToTheme.brandAccent.opacity(0.18), in: Capsule())
+                                .background(DeviaToTheme.interactiveTint.opacity(0.12), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -697,6 +911,8 @@ struct TripPlannerSheet: View {
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
                                 .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -709,8 +925,8 @@ struct TripPlannerSheet: View {
     private var emptyDestinationPrompt: some View {
         VStack(spacing: 12) {
             Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
-                .font(.system(size: 40))
-                .foregroundStyle(DeviaToTheme.brandAccent)
+                .font(.largeTitle)
+                .foregroundStyle(DeviaToTheme.interactiveTint)
             Text("Scegli dove andare")
                 .font(.headline)
             Text("Tocca «Scegli destinazione…» per cercare un indirizzo, un luogo o una fermata GTT a Torino.")
@@ -725,9 +941,31 @@ struct TripPlannerSheet: View {
 // MARK: - Google Maps-Style Vertical Step-by-Step Detail View
 
 struct TripDetailGoogleMapsView: View {
+    @Environment(AppStore.self) private var store
     let option: TripOption
     let onStartGuidance: () -> Void
     @State private var startFeedback = 0
+    @State private var bookmarkFeedback = 0
+
+    private var originLabel: String {
+        store.originPlace?.name ?? option.legs.first?.fromStop?.cleanName ?? option.legs.first?.fromName ?? "Partenza"
+    }
+
+    private var destinationLabel: String {
+        store.destinationPlace?.name ?? option.legs.last?.toStop?.cleanName ?? option.legs.last?.toName ?? "Destinazione"
+    }
+
+    private var originCoord: GeoCoordinate {
+        store.originPlace?.coordinate ?? option.legs.first?.points.first ?? store.userCoordinate
+    }
+
+    private var destinationCoord: GeoCoordinate {
+        store.destinationPlace?.coordinate ?? option.legs.last?.points.last ?? store.userCoordinate
+    }
+
+    private var isSavedJourney: Bool {
+        store.isJourneySaved(originName: originLabel, destinationName: destinationLabel)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -759,6 +997,12 @@ struct TripDetailGoogleMapsView: View {
                                         .font(.caption2.weight(.bold))
                                     Text(leg.line?.shortName ?? "?")
                                         .font(.caption.weight(.heavy))
+                                        .monospacedDigit()
+                                    if leg.hasDeviation {
+                                        Image(systemName: "exclamationmark.triangle.fill")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(DeviaToTheme.brandAccent)
+                                    }
                                 }
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 8)
@@ -833,6 +1077,25 @@ struct TripDetailGoogleMapsView: View {
         .background(Color(.systemBackground))
         .navigationTitle("Dettagli percorso")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    store.toggleSavedJourney(
+                        originName: originLabel,
+                        originCoordinate: originCoord,
+                        destinationName: destinationLabel,
+                        destinationCoordinate: destinationCoord
+                    )
+                    bookmarkFeedback += 1
+                } label: {
+                    Image(systemName: isSavedJourney ? "bookmark.fill" : "bookmark")
+                        .foregroundStyle(isSavedJourney ? DeviaToTheme.brandAccent : DeviaToTheme.interactiveTint)
+                        .symbolEffect(.bounce, value: bookmarkFeedback)
+                }
+                .sensoryFeedback(.selection, trigger: bookmarkFeedback)
+                .accessibilityLabel(isSavedJourney ? "Rimuovi dai percorsi salvati" : "Salva percorso nei preferiti")
+            }
+        }
     }
 
     private func transitIndex(forLegIndex legIndex: Int) -> Int {
@@ -854,6 +1117,7 @@ struct TripDetailGoogleMapsView: View {
                 Circle().fill(Color.secondary.opacity(0.45)).frame(width: 5, height: 5)
             }
             .frame(width: 28)
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Cammina \(leg.durationMinutes) min (\(Int(leg.distanceMeters.rounded())) m)")
@@ -880,7 +1144,7 @@ struct TripDetailGoogleMapsView: View {
                         .frame(width: 24, height: 24)
                         .overlay(Circle().stroke(color, lineWidth: 2.5))
                     Image(systemName: leg.line?.isMetro == true ? "tram.fill.tunnel" : (leg.line?.isTram == true ? "lightrail.fill" : "bus.fill"))
-                        .font(.system(size: 10, weight: .bold))
+                        .font(.caption2.weight(.bold))
                         .foregroundStyle(color)
                 }
                 Rectangle()
@@ -893,6 +1157,7 @@ struct TripDetailGoogleMapsView: View {
                     .overlay(Circle().stroke(color, lineWidth: 3.5))
             }
             .frame(width: 28)
+            .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(alignment: .firstTextBaseline) {
@@ -1022,6 +1287,9 @@ private struct TripOptionCardView: View {
                     StatusPillView(label: "Programmato", color: DeviaToTheme.routeOutboundBlue, icon: "clock")
                 }
                 Spacer(minLength: 4)
+                if isSelected {
+                    StatusPillView(label: "Sulla mappa", color: DeviaToTheme.interactiveTint, icon: "map.fill")
+                }
                 if option.hasAnyDeviation {
                     StatusPillView(label: "Deviata", color: DeviaToTheme.statusAlertRed, icon: "exclamationmark.triangle.fill")
                 }
@@ -1049,7 +1317,13 @@ private struct TripOptionCardView: View {
                             Image(systemName: leg.line?.isMetro == true ? "tram.fill.tunnel" : (leg.line?.isTram == true ? "lightrail.fill" : "bus.fill"))
                                 .font(.caption2.weight(.bold))
                             Text(leg.line?.shortName ?? "?")
-                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                .font(.footnote.weight(.heavy))
+                                .monospacedDigit()
+                            if leg.hasDeviation {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(DeviaToTheme.brandAccent)
+                            }
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
@@ -1081,13 +1355,15 @@ private struct TripOptionCardView: View {
 
             HStack {
                 Button(action: onDetails) {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 4) {
                         Text("Dettagli")
                         Image(systemName: "chevron.right")
                             .font(.caption2.weight(.bold))
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(DeviaToTheme.interactiveTint)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
@@ -1105,8 +1381,9 @@ private struct TripOptionCardView: View {
                     }
                     .foregroundStyle(DeviaToTheme.brandInk)
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
+                    .frame(minHeight: 44)
                     .background(DeviaToTheme.brandAccent, in: Capsule())
+                    .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
                 .sensoryFeedback(.impact(flexibility: .solid), trigger: startFeedback)
@@ -1116,10 +1393,13 @@ private struct TripOptionCardView: View {
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(isSelected ? DeviaToTheme.brandAccent : Color.clear, lineWidth: 2)
+                .strokeBorder(isSelected ? DeviaToTheme.interactiveTint : Color.clear, lineWidth: 2)
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
+        .accessibilityElement(children: .contain)
+        .accessibilityHint("Tocca per mostrare questo percorso sulla mappa")
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 #endif

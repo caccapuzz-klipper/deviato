@@ -261,6 +261,25 @@ public struct StopIndex: Sendable {
         }
         return Array(scored.prefix(limit).map(\.item))
     }
+
+    /// Returns the closest stops within `maxDistanceMeters` sorted by distance.
+    public func nearbyStops(
+        near reference: GeoCoordinate,
+        maxDistanceMeters: Double = 600.0,
+        limit: Int = 4
+    ) -> [(item: SearchableStop, distanceMeters: Double)] {
+        guard !stops.isEmpty, limit > 0 else { return [] }
+        var candidates: [(item: SearchableStop, distanceMeters: Double)] = []
+        candidates.reserveCapacity(32)
+        for item in stops {
+            let d = reference.distance(to: item.stop.coordinate)
+            if d <= maxDistanceMeters {
+                candidates.append((item, d))
+            }
+        }
+        candidates.sort { $0.distanceMeters < $1.distanceMeters }
+        return Array(candidates.prefix(limit))
+    }
 }
 
 public struct RouteShape: Sendable, Codable, Identifiable, Equatable {
@@ -372,10 +391,142 @@ public struct LineStatus: Sendable, Equatable {
         reports.reduce(into: Set<String>()) { $0.formUnion($1.skippedStopIds) }
     }
 
+    /// Reports scoped to a specific route shape (direction), falling back to all reports if none match by shapeId.
+    public func reports(forShapeId shapeId: String?) -> [LineDeviationReport] {
+        guard let shapeId, !shapeId.isEmpty else { return reports }
+        return reports.filter { $0.shapeId == shapeId }
+    }
+
+    /// Skipped stop IDs scoped to a specific route shape (direction).
+    public func skippedStopIds(forShapeId shapeId: String?) -> Set<String> {
+        reports(forShapeId: shapeId).reduce(into: Set<String>()) { $0.formUnion($1.skippedStopIds) }
+    }
+
     public func mainShape(directionId: Int) -> RouteShape? {
         shapes
             .filter { $0.directionId == directionId }
             .max(by: { $0.tripCount < $1.tripCount })
+    }
+
+    /// Groups contiguous skipped stops along a shape into scannable closure segments with open boundary stops.
+    public func closureSegments(forShapeId shapeId: String?) -> [ClosureSegment] {
+        guard let shape = shapes.first(where: { $0.shapeId == shapeId }) ?? shapes.first else {
+            return []
+        }
+        let scopedReports = reports(forShapeId: shape.shapeId)
+        let skipped = scopedReports.isEmpty ? allSkippedStopIds : skippedStopIds(forShapeId: shape.shapeId)
+        guard !skipped.isEmpty else { return [] }
+
+        var segments: [ClosureSegment] = []
+        var current: [TransitStop] = []
+        var openBefore: TransitStop? = nil
+
+        for (idx, stop) in shape.stops.enumerated() {
+            if skipped.contains(stop.id) {
+                if current.isEmpty, idx > 0 {
+                    openBefore = shape.stops[idx - 1]
+                }
+                current.append(stop)
+            } else if !current.isEmpty {
+                segments.append(
+                    ClosureSegment(
+                        skippedStops: current,
+                        previousOpenStop: openBefore,
+                        nextOpenStop: stop
+                    )
+                )
+                current = []
+                openBefore = nil
+            }
+        }
+        if !current.isEmpty {
+            segments.append(
+                ClosureSegment(
+                    skippedStops: current,
+                    previousOpenStop: openBefore,
+                    nextOpenStop: nil
+                )
+            )
+        }
+        return segments
+    }
+
+    /// Finds the closest still-served stop on the same line for a given suspended stop (straight-line distance).
+    public func nearestOpenStop(from stop: TransitStop, shapeId: String? = nil) -> AlternativeStopSuggestion? {
+        let candidateShapes: [RouteShape]
+        if let shapeId, let matched = shapes.first(where: { $0.shapeId == shapeId }) {
+            candidateShapes = [matched]
+        } else {
+            let containing = shapes.filter { s in s.stops.contains(where: { $0.id == stop.id }) }
+            candidateShapes = containing.isEmpty ? shapes : containing
+        }
+
+        var best: AlternativeStopSuggestion?
+        for shape in candidateShapes {
+            let scopedReports = reports(forShapeId: shape.shapeId)
+            let skipped = scopedReports.isEmpty ? allSkippedStopIds : skippedStopIds(forShapeId: shape.shapeId)
+            for candidate in shape.stops where candidate.id != stop.id && !skipped.contains(candidate.id) {
+                let d = stop.coordinate.distance(to: candidate.coordinate)
+                if d <= 1_200.0 && (best == nil || d < best!.distanceMeters) {
+                    best = AlternativeStopSuggestion(
+                        stop: candidate,
+                        distanceMeters: d,
+                        lineShortName: line.shortName
+                    )
+                }
+            }
+        }
+        return best
+    }
+
+    /// Earliest end date (or validity window) across active reports affecting a stop or direction.
+    public func validityWindow(forStopId stopId: String? = nil) -> String? {
+        let relevant: [LineDeviationReport]
+        if let stopId {
+            let matching = reports.filter { $0.skippedStopIds.contains(stopId) }
+            relevant = matching.isEmpty ? reports : matching
+        } else {
+            relevant = reports
+        }
+        for report in relevant {
+            if let window = TimeFormatterUtil.shortValidityWindow(
+                from: report.notice.validFrom,
+                until: report.notice.validUntil
+            ) {
+                return window
+            }
+        }
+        return nil
+    }
+}
+
+public struct ClosureSegment: Sendable, Identifiable, Equatable {
+    public let skippedStops: [TransitStop]
+    public let previousOpenStop: TransitStop?
+    public let nextOpenStop: TransitStop?
+
+    public var id: String {
+        "\(skippedStops.first?.id ?? "")-\(skippedStops.last?.id ?? "")-\(skippedStops.count)"
+    }
+
+    public init(skippedStops: [TransitStop], previousOpenStop: TransitStop?, nextOpenStop: TransitStop?) {
+        self.skippedStops = skippedStops
+        self.previousOpenStop = previousOpenStop
+        self.nextOpenStop = nextOpenStop
+    }
+}
+
+public struct AlternativeStopSuggestion: Sendable, Identifiable, Equatable {
+    public let stop: TransitStop
+    public let distanceMeters: Double
+    public let lineShortName: String
+
+    public var id: String { "\(lineShortName)-\(stop.id)" }
+
+    public init(stop: TransitStop, distanceMeters: Double, lineShortName: String) {
+        self.stop = stop
+        self.distanceMeters = distanceMeters
+        self.lineShortName = lineShortName
     }
 }
 
@@ -422,6 +573,59 @@ public struct NetworkDeviationsSummary: Sendable, Equatable {
 
     public func isStopBlocked(routeId: String, stopId: String) -> Bool {
         byRoute[routeId]?.isStopBlocked(stopId) ?? false
+    }
+
+    /// Resolves the concise service status for a specific stop across the routes serving it.
+    public func stopServiceStatus(
+        stopId: String,
+        servingRouteIds: [String],
+        lineDisplayName: (String) -> String = { RouteKeyNormalizer.normalize($0) }
+    ) -> StopServiceStatus {
+        var suspendedNames: [String] = []
+        var deviatedNames: [String] = []
+        var seenSuspended = Set<String>()
+        var seenDeviated = Set<String>()
+
+        for routeId in servingRouteIds {
+            guard let summary = summaryMatching(routeId: routeId) else { continue }
+            let label = lineDisplayName(routeId)
+            if summary.isStopBlocked(stopId) {
+                if seenSuspended.insert(label).inserted {
+                    suspendedNames.append(label)
+                }
+            } else if summary.hasActiveDeviation {
+                if seenDeviated.insert(label).inserted {
+                    deviatedNames.append(label)
+                }
+            }
+        }
+
+        if !suspendedNames.isEmpty {
+            return .suspended(lines: suspendedNames)
+        }
+        if !deviatedNames.isEmpty {
+            return .lineDeviated(lines: deviatedNames)
+        }
+        return .regular
+    }
+
+    private func summaryMatching(routeId: String) -> RouteDeviationSummary? {
+        if let direct = byRoute[routeId] { return direct }
+        let norm = RouteKeyNormalizer.normalize(routeId)
+        if let byNorm = byRoute[norm] { return byNorm }
+        return byRoute.values.first { RouteKeyNormalizer.matches($0.routeId, routeId) }
+    }
+}
+
+/// Calm, stop-level answer to DeviaTo's core question: "Is my stop still served?"
+public enum StopServiceStatus: Sendable, Equatable {
+    case regular
+    case suspended(lines: [String])
+    case lineDeviated(lines: [String])
+
+    public var isAlert: Bool {
+        if case .regular = self { return false }
+        return true
     }
 }
 
@@ -879,15 +1083,27 @@ public struct WidgetArrivalItem: Sendable, Codable, Equatable, Identifiable {
     public let eta: String
     public let orario: String?
     public let isRealtime: Bool
+    public let colorHex: String?
+    public let isTram: Bool?
 
     public var id: String { "\(line)|\(direction)|\(orario ?? eta)" }
 
-    public init(line: String, direction: String, eta: String, orario: String? = nil, isRealtime: Bool) {
+    public init(
+        line: String,
+        direction: String,
+        eta: String,
+        orario: String? = nil,
+        isRealtime: Bool,
+        colorHex: String? = nil,
+        isTram: Bool? = nil
+    ) {
         self.line = line
         self.direction = direction
         self.eta = eta
         self.orario = orario
         self.isRealtime = isRealtime
+        self.colorHex = colorHex
+        self.isTram = isTram
     }
 }
 
@@ -941,5 +1157,29 @@ public enum TimeFormatterUtil {
         let basic = ISO8601DateFormatter()
         basic.formatOptions = [.withInternetDateTime]
         return basic.date(from: value)
+    }
+
+    /// Formats a concise Italian validity window for GTT deviation notices.
+    public static func shortValidityWindow(from start: Date?, until end: Date?, calendar: Calendar = .current) -> String? {
+        func dayMonth(_ d: Date) -> String {
+            let comps = calendar.dateComponents([.day, .month], from: d)
+            let day = comps.day ?? 1
+            let months = ["gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"]
+            let mIdx = max(0, min(11, (comps.month ?? 1) - 1))
+            return "\(day) \(months[mIdx])"
+        }
+        switch (start, end) {
+        case let (s?, e?):
+            if calendar.isDate(s, inSameDayAs: e) {
+                return "\(dayMonth(s)) · \(hhmm(s, calendar: calendar))–\(hhmm(e, calendar: calendar))"
+            }
+            return "Dal \(dayMonth(s)) al \(dayMonth(e))"
+        case let (s?, nil):
+            return "Dal \(dayMonth(s))"
+        case let (nil, e?):
+            return "Fino al \(dayMonth(e))"
+        case (nil, nil):
+            return nil
+        }
     }
 }

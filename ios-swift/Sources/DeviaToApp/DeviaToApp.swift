@@ -25,6 +25,7 @@ final class GuidanceNotificationDelegate: NSObject, UNUserNotificationCenterDele
 
 @main
 struct DeviaToApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @State private var store = AppStore.shared
 
     init() {
@@ -35,9 +36,14 @@ struct DeviaToApp: App {
         WindowGroup {
             HomeMapView()
                 .environment(store)
-                .tint(DeviaToTheme.brandAccent)
+                .tint(DeviaToTheme.interactiveTint)
                 .task {
                     await store.bootstrap()
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .active {
+                        Task { await store.refreshIfStale() }
+                    }
                 }
                 .onOpenURL { url in
                     store.handleDeepLink(url)

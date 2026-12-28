@@ -2,9 +2,26 @@
 import DeviaToCore
 import MapKit
 import SwiftUI
+import UIKit
+
+private enum ActiveRootSheet: Identifiable, Equatable {
+    case home
+    case modal(SelectedSheetRoute)
+
+    var id: String {
+        switch self {
+        case .home: return "root-home"
+        case .modal(let route): return "root-modal-\(route.id)"
+        }
+    }
+}
 
 struct HomeMapView: View {
     @Environment(AppStore.self) private var store
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openURL) private var openURL
+    @Namespace private var mapScope
+
     @State private var cameraPosition: MapCameraPosition = .region(
         MKCoordinateRegion(
             center: GeoCoordinate.turinCenter.clCoordinate,
@@ -12,29 +29,93 @@ struct HomeMapView: View {
         )
     )
     @State private var refreshSpinCount = 0
+    @State private var showStopGuidanceConfirm = false
+    @State private var selectedSheetDetent: PresentationDetent = .medium
+    @ScaledMetric(relativeTo: .body) private var scaledCollapsedHeight: CGFloat = 104
+
+    private var collapsedDetent: PresentationDetent {
+        .height(min(156, max(100, scaledCollapsedHeight)))
+    }
+
+    /// Single non-stacking root sheet binding: modals replace the Home sheet directly over Apple Maps
+    /// so `.presentationBackgroundInteraction(.enabled)` always talks to the live map underneath!
+    private var activeRootSheetBinding: Binding<ActiveRootSheet?> {
+        Binding(
+            get: {
+                if let modal = store.activeModal {
+                    return .modal(modal)
+                }
+                return store.guidance == nil ? .home : nil
+            },
+            set: { newVal in
+                if newVal == nil && store.activeModal != nil {
+                    store.activeModal = nil
+                }
+            }
+        )
+    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             mapLayer
                 .ignoresSafeArea()
 
-            // Top floating controls & Active Guidance (always directly interactive)
+            // Top floating controls & Active Guidance
             VStack(spacing: 10) {
                 HStack(alignment: .top, spacing: 10) {
                     if let guidance = store.guidance {
                         ActiveGuidanceOverlay(guidance: guidance)
                     } else {
                         topBarControls
-                        Spacer()
+                        Spacer(minLength: 0)
                     }
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
 
                 if store.guidance == nil {
-                    HStack {
-                        Spacer()
+                    if let activeLine = store.selectedLineStatus {
+                        HStack {
+                            activeLineContextPill(activeLine)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 14)
+                    }
+
+                    if let locMsg = store.locationStatusMessage {
+                        statusAlertBanner(
+                            icon: "location.slash.fill",
+                            color: DeviaToTheme.statusTightAmber,
+                            message: locMsg,
+                            actionLabel: store.isLocationDenied ? "Impostazioni" : nil,
+                            onAction: {
+                                if let url = URL(string: UIApplication.openSettingsURLString) {
+                                    openURL(url)
+                                }
+                            },
+                            onDismiss: { store.locationStatusMessage = nil }
+                        )
+                        .padding(.horizontal, 14)
+                    } else if store.lastRefreshFailed {
+                        statusAlertBanner(
+                            icon: "wifi.exclamationmark",
+                            color: DeviaToTheme.statusAlertRed,
+                            message: "Aggiornamento non riuscito: stai vedendo i dati salvati.",
+                            actionLabel: "Riprova",
+                            onAction: { Task { _ = await store.refreshIndex(force: true) } },
+                            onDismiss: { store.lastRefreshFailed = false }
+                        )
+                        .padding(.horizontal, 14)
+                    }
+
+                    HStack(alignment: .top, spacing: 10) {
+                        if store.showLiveVehicles {
+                            liveTrackingHudPill
+                        }
+                        Spacer(minLength: 0)
                         floatingMapControls
+                            .opacity(selectedSheetDetent == .large ? 0 : 1)
+                            .allowsHitTesting(selectedSheetDetent != .large)
                     }
                     .padding(.horizontal, 14)
                 }
@@ -42,8 +123,7 @@ struct HomeMapView: View {
             }
             .zIndex(2)
 
-            // During active guidance: clean bottom trip summary bar + accessible GPS recenter button!
-            // Outside guidance: isolated 120Hz draggable bottom sheet.
+            // During active guidance: bottom trip summary bar + GPS recenter button
             if let guidance = store.guidance {
                 VStack(spacing: 10) {
                     HStack {
@@ -52,9 +132,10 @@ struct HomeMapView: View {
                             store.requestLocationRecenter()
                         } label: {
                             Image(systemName: store.hasLiveLocation ? "location.fill" : "location")
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.body.weight(.semibold))
                                 .frame(width: 44, height: 44)
                                 .deviatoGlassCircle(interactive: true)
+                                .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Ricentra sulla mia posizione")
@@ -66,29 +147,95 @@ struct HomeMapView: View {
                         .padding(.bottom, 8)
                 }
                 .zIndex(3)
-            } else {
-                HomeDraggableSheetView()
-                    .zIndex(3)
             }
         }
+        .mapScope(mapScope)
         .onChange(of: store.cameraFocusRequest?.id) { _, _ in
             guard let coords = store.cameraFocusRequest?.coordinates, !coords.isEmpty else { return }
-            withAnimation(.easeInOut(duration: 0.28)) {
+            withAnimation(reduceMotion ? .none : .easeInOut(duration: 0.28)) {
                 cameraPosition = regionFitting(coords, forGuidance: store.guidance != nil)
             }
         }
-        .sheet(item: Binding(
-            get: { store.activeModal },
-            set: { store.activeModal = $0 }
-        )) { route in
-            modalContent(for: route)
+        .onChange(of: store.homeSheetDetent) { _, newDetent in
+            let target = presentationDetent(for: newDetent)
+            if selectedSheetDetent != target {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
+                    selectedSheetDetent = target
+                }
+            }
         }
+        .onChange(of: store.collapseSheetTrigger) { _, _ in
+            store.homeSheetDetent = .collapsed
+            withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
+                selectedSheetDetent = collapsedDetent
+            }
+        }
+        .onChange(of: store.requestDeviatedLinesFilterTrigger) { _, _ in
+            store.homeSheetDetent = .expanded
+            withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
+                selectedSheetDetent = .large
+            }
+        }
+        .onChange(of: selectedSheetDetent) { _, newVal in
+            let mapped = homeDetent(for: newVal)
+            if store.homeSheetDetent != mapped {
+                store.homeSheetDetent = mapped
+            }
+        }
+        .confirmationDialog(
+            "Terminare la guida live?",
+            isPresented: $showStopGuidanceConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Termina guida", role: .destructive) {
+                withAnimation(reduceMotion ? .none : .smooth(duration: 0.22)) {
+                    store.stopGuidance()
+                }
+            }
+            Button("Continua viaggio", role: .cancel) {}
+        } message: {
+            Text("La guida passo passo e la Live Activity verranno chiuse.")
+        }
+        // Single non-stacking sheet over Apple Maps (Home sheet OR active detail/planner modal)
+        .sheet(item: activeRootSheetBinding) { sheet in
+            switch sheet {
+            case .home:
+                HomeSheetRootView(
+                    selectedDetent: $selectedSheetDetent,
+                    collapsedDetent: collapsedDetent
+                )
+                .environment(store)
+                .presentationDetents([collapsedDetent, .medium, .large], selection: $selectedSheetDetent)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                .presentationDragIndicator(.visible)
+                .presentationCornerRadius(26)
+                .interactiveDismissDisabled(true)
+            case .modal(let route):
+                HomeModalRouterView(route: route)
+                    .environment(store)
+            }
+        }
+    }
+
+    private func presentationDetent(for detent: HomeSheetDetent) -> PresentationDetent {
+        switch detent {
+        case .collapsed: collapsedDetent
+        case .medium: .medium
+        case .expanded: .large
+        }
+    }
+
+    private func homeDetent(for detent: PresentationDetent) -> HomeSheetDetent {
+        if detent == .large { return .expanded }
+        if detent == .medium { return .medium }
+        return .collapsed
     }
 
     // MARK: - Top Bar & Floating Controls (Liquid Glass grouped)
 
     @ViewBuilder
     private var topBarControls: some View {
+        #if compiler(>=6.2)
         if #available(iOS 26, *) {
             GlassEffectContainer(spacing: 12) {
                 topBarRow
@@ -96,15 +243,19 @@ struct HomeMapView: View {
         } else {
             topBarRow
         }
+        #else
+        topBarRow
+        #endif
     }
 
     private var topBarRow: some View {
-        HStack(spacing: 10) {
+        let hasTripOnlyOverlay = store.selectedTripOption != nil && store.selectedLineStatus == nil
+        return HStack(spacing: 10) {
             Button {
                 store.activeModal = .settings
             } label: {
                 Image(systemName: "line.3.horizontal")
-                    .font(.system(size: 16, weight: .bold))
+                    .font(.body.weight(.semibold))
                     .frame(width: 44, height: 44)
                     .deviatoGlassCircle(interactive: true)
                     .contentShape(Circle())
@@ -113,11 +264,233 @@ struct HomeMapView: View {
             .accessibilityLabel("Apri menu e impostazioni")
 
             brandPill
+
+            if hasTripOnlyOverlay {
+                Button {
+                    withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
+                        store.clearMapSelection()
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.bold))
+                        .frame(width: 44, height: 44)
+                        .deviatoGlassCircle(interactive: true)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Pulisci percorso dalla mappa")
+            }
         }
     }
 
+    /// Context chip identifying which line and direction are drawn on the map, with 1-tap reopen & clear.
+    private func activeLineContextPill(_ status: LineStatus) -> some View {
+        let shapes = availableDirectionShapes(status)
+        let activeDirLabel: String = {
+            if let dir = store.selectedLineDirectionFilter,
+               let match = shapes.first(where: { $0.directionId == dir }) {
+                return match.headsign.isEmpty ? "Dir. \(dir + 1)" : "verso \(match.headsign)"
+            }
+            return shapes.count > 1 ? "Entrambe le direzioni" : (shapes.first?.headsign ?? "Percorso")
+        }()
+
+        return HStack(spacing: 6) {
+            Button {
+                store.activeModal = .line(status.line)
+            } label: {
+                HStack(spacing: 8) {
+                    LineBadgeView(
+                        text: status.line.shortName,
+                        colorHex: status.line.colorHex,
+                        isMetro: status.line.isMetro,
+                        isTram: status.line.isTram,
+                        hasDeviation: status.hasActiveDeviation,
+                        compact: true
+                    )
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(activeDirLabel)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(status.hasActiveDeviation ? "Deviata · Tocca per dettagli" : "Regolare · Tocca per dettagli")
+                            .font(.caption2)
+                            .foregroundStyle(status.hasActiveDeviation ? DeviaToTheme.statusAlertRed : .secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.leading, 10)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Linea \(status.line.shortName) sulla mappa, \(activeDirLabel)")
+            .accessibilityHint("Tocca per riaprire i dettagli della linea")
+
+            if shapes.count > 1 {
+                Button {
+                    withAnimation(reduceMotion ? .none : .snappy(duration: 0.2)) {
+                        cycleDirectionFilter(shapes: shapes)
+                    }
+                } label: {
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Cambia direzione mostrata sulla mappa")
+            }
+
+            Button {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
+                    store.clearMapSelection()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Rimuovi linea dalla mappa")
+        }
+        .padding(.trailing, 2)
+        .deviatoGlassCapsule(interactive: false)
+    }
+
+    private func availableDirectionShapes(_ status: LineStatus) -> [RouteShape] {
+        var out: [RouteShape] = []
+        if let d0 = status.mainShape(directionId: 0) { out.append(d0) }
+        if let d1 = status.mainShape(directionId: 1) { out.append(d1) }
+        return out.isEmpty ? Array(status.shapes.prefix(2)) : out
+    }
+
+    private func cycleDirectionFilter(shapes: [RouteShape]) {
+        guard shapes.count >= 2 else { return }
+        switch store.selectedLineDirectionFilter {
+        case nil:
+            store.selectedLineDirectionFilter = shapes[0].directionId
+        case shapes[0].directionId:
+            store.selectedLineDirectionFilter = shapes[1].directionId
+        default:
+            store.selectedLineDirectionFilter = nil
+        }
+    }
+
+    private func statusAlertBanner(
+        icon: String,
+        color: Color,
+        message: String,
+        actionLabel: String?,
+        onAction: @escaping () -> Void,
+        onDismiss: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            if let actionLabel {
+                Button(actionLabel, action: onAction)
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(DeviaToTheme.interactiveTint)
+                    .frame(minHeight: 44)
+            }
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Chiudi avviso")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .deviatoGlassCard(cornerRadius: 16)
+    }
+
+    private var liveTrackingHudPill: some View {
+        HStack(spacing: 8) {
+            if store.liveVehiclesError != nil {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(DeviaToTheme.statusAlertRed)
+            } else if store.liveFeedOff {
+                Image(systemName: "moon.zzz.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(DeviaToTheme.statusTightAmber)
+            } else {
+                LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 6)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(store.liveTrackedLineName.map { "Linea \($0) live" } ?? "Mezzi live")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.primary)
+                Text(liveHudSubtitle)
+                    .font(.caption2)
+                    .foregroundStyle(liveHudSubtitleColor)
+                    .contentTransition(.numericText())
+            }
+
+            if store.liveVehiclesError != nil {
+                Button("Riprova") {
+                    store.retryLiveVehiclePolling()
+                }
+                .font(.caption.weight(.bold))
+                .foregroundStyle(DeviaToTheme.interactiveTint)
+                .frame(minHeight: 44)
+            }
+
+            Button {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.2)) {
+                    store.stopAllLiveVehicles()
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Interrompi osservazione mezzi live")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 4)
+        .deviatoGlassCapsule(interactive: false)
+    }
+
+    private var liveHudSubtitle: String {
+        if let err = store.liveVehiclesError {
+            return err
+        }
+        if store.liveFeedOff {
+            return "Feed GPS GTT spento (notturno)"
+        }
+        if store.liveVehicles.isEmpty {
+            return "Ricerca mezzi in corso…"
+        }
+        return "\(store.liveVehicles.count) \(store.liveVehicles.count == 1 ? "mezzo rilevato" : "mezzi rilevati")"
+    }
+
+    private var liveHudSubtitleColor: Color {
+        if store.liveVehiclesError != nil { return DeviaToTheme.statusAlertRed }
+        if store.liveFeedOff { return DeviaToTheme.statusTightAmber }
+        return .secondary
+    }
+
     private func guidanceBottomSummaryBar(_ guidance: ActiveGuidanceState) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     if let arr = guidance.option.arrivalTime {
@@ -136,7 +509,7 @@ struct HomeMapView: View {
                     .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             Button {
                 store.activeModal = .tripPlanner
@@ -144,81 +517,90 @@ struct HomeMapView: View {
                 Text("Alternative")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(Color.secondary.opacity(0.18), in: Capsule())
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                withAnimation(.smooth(duration: 0.22)) {
-                    store.stopGuidance()
-                }
-            } label: {
-                Text("Termina")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(.white)
                     .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(DeviaToTheme.statusAlertRed, in: Capsule())
+                    .frame(minHeight: 44)
+                    .background(Color.secondary.opacity(0.18), in: Capsule())
+                    .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Mostra percorsi alternativi")
+
+            // Hide duplicate red "Termina" on the final step where top card already shows green "Arrivato · Termina"
+            if guidance.canGoNext {
+                Button {
+                    showStopGuidanceConfirm = true
+                } label: {
+                    Text("Termina")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(DeviaToTheme.statusAlertRed, in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Termina guida live")
+            }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .deviatoGlassCapsule(interactive: true)
+        .padding(.vertical, 6)
+        .deviatoGlassCapsule(interactive: false)
     }
 
     private var brandPill: some View {
         let devCount = store.totalDeviatedLinesCount
-        let hasMapOverlay = store.selectedLineStatus != nil || store.selectedTripOption != nil
-        return HStack(spacing: 8) {
-            DeviaToLogoView(size: 30)
-            Button {
-                if devCount > 0 {
-                    store.requestDeviatedLinesFilterTrigger += 1
-                } else {
-                    store.requestLocationRecenter()
-                }
-            } label: {
+        let isStale = store.isDataStale
+        let statusDotColor: Color = isStale
+            ? DeviaToTheme.statusTightAmber
+            : (devCount > 0 ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusLiveGreen)
+        let statusText: String = {
+            if isStale {
+                return store.dataUpdatedAt.map { "Agg. \(TimeFormatterUtil.hhmm($0))" } ?? "Dati non recenti"
+            }
+            if devCount > 0 {
+                return "\(devCount) \(devCount == 1 ? "deviazione" : "deviazioni")"
+            }
+            return "Rete regolare"
+        }()
+
+        return Button {
+            if devCount > 0 {
+                store.requestDeviatedLinesFilterTrigger += 1
+            } else {
+                store.requestLocationRecenter()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                DeviaToLogoView(size: 30)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("DeviaTo")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.primary)
                     HStack(spacing: 4) {
                         Circle()
-                            .fill(devCount > 0 ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusLiveGreen)
+                            .fill(statusDotColor)
                             .frame(width: 6, height: 6)
-                        Text(devCount > 0 ? "\(devCount) deviazioni" : "Rete regolare")
+                            .accessibilityHidden(true)
+                        Text(statusText)
                             .font(.caption2.weight(.medium))
-                            .foregroundStyle(devCount > 0 ? DeviaToTheme.statusAlertRed : .secondary)
+                            .foregroundStyle(isStale ? DeviaToTheme.statusTightAmber : (devCount > 0 ? DeviaToTheme.statusAlertRed : .secondary))
                     }
                 }
             }
-            .buttonStyle(.plain)
-
-            if hasMapOverlay {
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        store.clearMapSelection()
-                    }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .padding(.leading, 4)
-                .accessibilityLabel("Pulisci percorso dalla mappa")
-            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .deviatoGlassCapsule(interactive: true)
+            .contentShape(Capsule())
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .deviatoGlassCapsule(interactive: true)
+        .buttonStyle(.plain)
+        .accessibilityLabel("DeviaTo, \(statusText)")
+        .accessibilityHint(devCount > 0 ? "Tocca per vedere le linee deviate" : "Tocca per centrare la mappa sulla tua posizione")
     }
 
     @ViewBuilder
     private var floatingMapControls: some View {
+        #if compiler(>=6.2)
         if #available(iOS 26, *) {
             GlassEffectContainer(spacing: 12) {
                 floatingControlsStack
@@ -226,52 +608,63 @@ struct HomeMapView: View {
         } else {
             floatingControlsStack
         }
+        #else
+        floatingControlsStack
+        #endif
     }
 
     private var floatingControlsStack: some View {
         VStack(spacing: 10) {
+            // Native MapCompass scoped into our stack so it never collides with our controls!
+            MapCompass(scope: mapScope)
+
             Button {
                 store.requestLocationRecenter()
             } label: {
-                Image(systemName: store.hasLiveLocation ? "location.fill" : "location")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 42, height: 42)
+                Image(systemName: store.isLocationDenied ? "location.slash" : (store.hasLiveLocation ? "location.fill" : "location"))
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(store.isLocationDenied ? DeviaToTheme.statusTightAmber : (store.hasLiveLocation ? DeviaToTheme.interactiveTint : .primary))
+                    .frame(width: 44, height: 44)
                     .deviatoGlassCircle(interactive: true)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Centra sulla mia posizione")
+            .accessibilityLabel(store.isLocationDenied ? "Posizione disattivata" : "Centra sulla mia posizione")
 
             Button {
                 refreshSpinCount += 1
-                Task { await store.refreshIndex(force: true) }
+                Task { _ = await store.refreshIndex(force: true) }
             } label: {
                 Group {
                     if store.isLoadingIndex {
                         ProgressView().scaleEffect(0.8)
                     } else {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 15, weight: .semibold))
+                            .font(.body.weight(.semibold))
                             .deviatoRotateEffect(value: refreshSpinCount)
                     }
                 }
-                .frame(width: 42, height: 42)
+                .frame(width: 44, height: 44)
                 .deviatoGlassCircle(interactive: true)
+                .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Aggiorna dati GTT")
 
             Button {
-                withAnimation(.snappy(duration: 0.22)) {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
                     store.mapStyleChoice = store.mapStyleChoice == .standard ? .hybrid : .standard
                 }
             } label: {
                 Image(systemName: store.mapStyleChoice == .standard ? "map" : "globe.europe.africa.fill")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(width: 42, height: 42)
+                    .font(.body.weight(.semibold))
+                    .frame(width: 44, height: 44)
                     .deviatoGlassCircle(interactive: true)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Cambia stile mappa")
+            .accessibilityValue(store.mapStyleChoice == .standard ? "Standard" : "Satellite")
         }
     }
 
@@ -286,8 +679,37 @@ struct HomeMapView: View {
         }
     }
 
+    private struct MapStopMarkerItem: Identifiable {
+        let stop: TransitStop
+        let isSkipped: Bool
+        let directionId: Int
+        var id: String { stop.id }
+    }
+
+    private func deduplicatedMapStops(for lineStatus: LineStatus, shapes: [RouteShape]) -> [MapStopMarkerItem] {
+        var byId: [String: MapStopMarkerItem] = [:]
+        var order: [String] = []
+        for shape in shapes {
+            let scopedReports = lineStatus.reports(forShapeId: shape.shapeId)
+            let skipped = scopedReports.isEmpty ? lineStatus.allSkippedStopIds : lineStatus.skippedStopIds(forShapeId: shape.shapeId)
+            for stop in shape.stops {
+                let isSkipped = skipped.contains(stop.id)
+                if let existing = byId[stop.id] {
+                    // Preserve red skipped marker if suspended in either visible direction
+                    if isSkipped && !existing.isSkipped {
+                        byId[stop.id] = MapStopMarkerItem(stop: stop, isSkipped: true, directionId: shape.directionId)
+                    }
+                } else {
+                    order.append(stop.id)
+                    byId[stop.id] = MapStopMarkerItem(stop: stop, isSkipped: isSkipped, directionId: shape.directionId)
+                }
+            }
+        }
+        return order.compactMap { byId[$0] }
+    }
+
     private var mapLayer: some View {
-        Map(position: $cameraPosition) {
+        Map(position: $cameraPosition, scope: mapScope) {
             UserAnnotation()
 
             if let trip = store.guidance?.option ?? store.selectedTripOption {
@@ -319,34 +741,34 @@ struct HomeMapView: View {
                     tripLegAnnotations(idx: idx, leg: leg, totalLegs: trip.legs.count)
                 }
             } else if let lineStatus = store.selectedLineStatus {
-                ForEach(filteredShapes(lineStatus)) { shape in
+                let shapes = filteredShapes(lineStatus)
+                ForEach(shapes) { shape in
                     lineShapePolyline(shape)
                 }
-                ForEach(lineStatus.reports) { report in
+                ForEach(filteredReports(lineStatus, shapes: shapes)) { report in
                     deviationReportPolyline(report)
                 }
-                if let primaryShape = filteredShapes(lineStatus).first {
-                    let skipped = lineStatus.allSkippedStopIds
-                    ForEach(primaryShape.stops) { stop in
-                        let isSkipped = skipped.contains(stop.id)
-                        Annotation(stop.name, coordinate: stop.coordinate.clCoordinate) {
-                            Button {
-                                store.activeModal = .stop(stop)
-                            } label: {
-                                Circle()
-                                    .fill(isSkipped ? DeviaToTheme.statusAlertRed : Color(.systemBackground))
-                                    .frame(width: isSkipped ? 10 : 8, height: isSkipped ? 10 : 8)
-                                    .overlay(
-                                        Circle().stroke(
-                                            isSkipped ? .white : (primaryShape.directionId == 0 ? DeviaToTheme.routeOutboundBlue : DeviaToTheme.routeInboundGreen),
-                                            lineWidth: 2
-                                        )
+                ForEach(deduplicatedMapStops(for: lineStatus, shapes: shapes)) { item in
+                    Annotation(item.stop.cleanName, coordinate: item.stop.coordinate.clCoordinate) {
+                        Button {
+                            store.activeModal = .stop(item.stop)
+                        } label: {
+                            Circle()
+                                .fill(item.isSkipped ? DeviaToTheme.statusAlertRed : Color(.systemBackground))
+                                .frame(width: item.isSkipped ? 11 : 9, height: item.isSkipped ? 11 : 9)
+                                .overlay(
+                                    Circle().stroke(
+                                        item.isSkipped ? .white : (item.directionId == 0 ? DeviaToTheme.routeOutboundBlue : DeviaToTheme.routeInboundGreen),
+                                        lineWidth: 2
                                     )
-                            }
-                            .buttonStyle(.plain)
+                                )
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
                         }
-                        .annotationTitles(.hidden)
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Fermata \(item.stop.cleanName)\(item.isSkipped ? ", sospesa" : "")")
                     }
+                    .annotationTitles(.hidden)
                 }
             }
 
@@ -357,30 +779,39 @@ struct HomeMapView: View {
                 let textColor: Color = (color == DeviaToTheme.brandAccent) ? DeviaToTheme.brandInk : .white
                 Annotation(norm, coordinate: vehicle.coordinate.clCoordinate) {
                     ZStack {
+                        if let bearing = vehicle.bearing {
+                            Image(systemName: "arrowtriangle.up.fill")
+                                .font(.caption2.weight(.bold))
+                                .scaleEffect(0.75)
+                                .foregroundStyle(color)
+                                .shadow(color: .white, radius: 1)
+                                .offset(y: -18)
+                                .rotationEffect(.degrees(bearing))
+                        }
                         Circle()
                             .fill(color)
                             .frame(width: 28, height: 28)
                             .overlay(Circle().stroke(Color.white, lineWidth: 2.2))
                             .shadow(color: .black.opacity(0.28), radius: 4, y: 1)
                         Text(norm)
-                            .font(.system(size: 10, weight: .heavy, design: .rounded))
+                            .font(.caption2.weight(.heavy))
                             .foregroundStyle(textColor)
                             .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+                            .minimumScaleFactor(0.65)
                             .padding(.horizontal, 2)
                     }
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("Mezzo linea \(norm) in tempo reale")
                 }
                 .annotationTitles(.hidden)
             }
         }
         .mapStyle(activeMapStyle)
-        .mapControls {
-            MapCompass()
-        }
+        .mapControls { }
         .simultaneousGesture(
             DragGesture(minimumDistance: 12).onChanged { _ in
-                if store.guidance == nil {
-                    store.collapseSheetTrigger += 1
+                if store.guidance == nil && store.homeSheetDetent != .collapsed {
+                    store.homeSheetDetent = .collapsed
                 }
             }
         )
@@ -388,7 +819,6 @@ struct HomeMapView: View {
 
     @MapContentBuilder
     private func tripLegAnnotations(idx: Int, leg: TripLeg, totalLegs: Int) -> some MapContent {
-        // Origin pin on the first leg
         if idx == 0, let origin = leg.points.first {
             Annotation("Partenza", coordinate: origin.clCoordinate, anchor: .center) {
                 Circle()
@@ -396,15 +826,17 @@ struct HomeMapView: View {
                     .frame(width: 14, height: 14)
                     .overlay(Circle().stroke(.white, lineWidth: 2.5))
                     .shadow(radius: 3)
+                    .accessibilityLabel("Punto di partenza")
             }
             .annotationTitles(.hidden)
         }
         if leg.type == .transit, let from = leg.fromStop {
-            Annotation(from.name, coordinate: from.coordinate.clCoordinate, anchor: .center) {
+            Annotation(from.cleanName, coordinate: from.coordinate.clCoordinate, anchor: .center) {
                 Circle()
                     .fill(Color(.systemBackground))
                     .frame(width: 12, height: 12)
                     .overlay(Circle().stroke(Color.primary, lineWidth: 2.5))
+                    .accessibilityHidden(true)
             }
             .annotationTitles(.hidden)
 
@@ -419,6 +851,7 @@ struct HomeMapView: View {
                 )
                 .offset(y: -14)
                 .shadow(color: .black.opacity(0.22), radius: 4, y: 2)
+                .accessibilityLabel("Sali su linea \(leg.line?.shortName ?? "") a \(from.cleanName)")
             }
             .annotationTitles(.hidden)
         }
@@ -428,6 +861,7 @@ struct HomeMapView: View {
                     .font(.title2)
                     .foregroundStyle(DeviaToTheme.statusAlertRed, .white)
                     .shadow(radius: 3)
+                    .accessibilityLabel("Destinazione: \(leg.toStop?.cleanName ?? leg.toName)")
             }
             .annotationTitles(.hidden)
         }
@@ -462,25 +896,11 @@ struct HomeMapView: View {
         return out.isEmpty ? Array(status.shapes.prefix(2)) : out
     }
 
-    @ViewBuilder
-    private func modalContent(for route: SelectedSheetRoute) -> some View {
-        switch route {
-        case .line(let line):
-            LineDetailSheet(line: line)
-                .environment(store)
-        case .stop(let stop):
-            StopDetailSheet(stop: stop)
-                .environment(store)
-        case .unifiedSearch(let pickingOrigin, let savingFavoritePreset):
-            UnifiedSearchSheet(pickingOrigin: pickingOrigin, savingFavoritePreset: savingFavoritePreset)
-                .environment(store)
-        case .tripPlanner:
-            TripPlannerSheet()
-                .environment(store)
-        case .settings:
-            MenuAndSettingsSheet()
-                .environment(store)
-        }
+    private func filteredReports(_ status: LineStatus, shapes: [RouteShape]) -> [LineDeviationReport] {
+        guard store.selectedLineDirectionFilter != nil else { return status.reports }
+        let shapeIds = Set(shapes.map(\.shapeId))
+        let scoped = status.reports.filter { shapeIds.contains($0.shapeId) }
+        return scoped.isEmpty ? status.reports : scoped
     }
 
     private func regionFitting(_ coords: [GeoCoordinate], forGuidance: Bool = false) -> MapCameraPosition {
@@ -508,164 +928,146 @@ struct HomeMapView: View {
         let lonMultiplier = forGuidance ? 1.75 : 1.45
         let latDelta = max(0.014, rawLatDelta * latMultiplier)
         let lonDelta = max(0.014, rawLonDelta * lonMultiplier)
-        // Shift center slightly north so route badges stay below the top guidance overlay!
         let centerLat = (minLat + maxLat) / 2.0 + (forGuidance ? latDelta * 0.14 : 0)
         let center = CLLocationCoordinate2D(latitude: centerLat, longitude: (minLon + maxLon) / 2.0)
         return .region(MKCoordinateRegion(center: center, span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)))
     }
 }
 
-// MARK: - Isolated 120Hz Draggable Bottom Sheet (ZERO Map re-renders during drag, ZERO bottom gap!)
+// MARK: - Shared Modal Router
 
-private enum SheetSnap: CaseIterable {
-    case collapsed
-    case medium
-    case expanded
+private struct HomeModalRouterView: View {
+    @Environment(AppStore.self) private var store
+    let route: SelectedSheetRoute
+
+    var body: some View {
+        switch route {
+        case .line(let line):
+            LineDetailSheet(line: line)
+                .environment(store)
+        case .stop(let stop):
+            StopDetailSheet(stop: stop)
+                .environment(store)
+        case .unifiedSearch(let pickingOrigin, let savingFavoritePreset):
+            UnifiedSearchSheet(pickingOrigin: pickingOrigin, savingFavoritePreset: savingFavoritePreset)
+                .environment(store)
+        case .tripPlanner:
+            TripPlannerSheet()
+                .environment(store)
+        case .settings:
+            MenuAndSettingsSheet()
+                .environment(store)
+        }
+    }
 }
+
+// MARK: - Native Apple-Maps-Style Persistent Home Sheet
 
 enum HomeTab: String, CaseIterable {
     case favorites = "Preferiti"
     case allLines = "Tutte le linee"
 }
 
-private struct HomeDraggableSheetView: View {
+private enum LineModeFilter: String, CaseIterable, Identifiable {
+    case all = "Tutte"
+    case deviated = "Deviate"
+    case rail = "Metro & Tram"
+    case bus = "Bus"
+
+    var id: String { rawValue }
+}
+
+private struct HomeSheetRootView: View {
     @Environment(AppStore.self) private var store
-    @State private var sheetSnap: SheetSnap = .medium
-    @GestureState private var sheetDragY: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var selectedDetent: PresentationDetent
+    let collapsedDetent: PresentationDetent
+
     @State private var selectedTab: HomeTab = .favorites
-    @State private var onlyDeviatedLines = false
     @State private var lineFilter = ""
+    @State private var modeFilter: LineModeFilter = .all
+    @State private var cachedFilteredLines: [TransitLine] = []
+    @FocusState private var isLineFilterFocused: Bool
     @Namespace private var tabNS
 
+    private var isCollapsed: Bool {
+        selectedDetent != .medium && selectedDetent != .large
+    }
+
     var body: some View {
-        GeometryReader { geo in
-            let safeH = geo.size.height
-            let bottomInset = geo.safeAreaInsets.bottom
-            let collapsedH: CGFloat = 86 + bottomInset
-            let mediumH: CGFloat = max(290, safeH * 0.44) + bottomInset
-            let expandedH: CGFloat = safeH * 0.88 + bottomInset
+        VStack(spacing: 0) {
+            sheetHeaderBar
+                .padding(.top, 14)
+                .padding(.bottom, isCollapsed ? 8 : 10)
 
-            let baseH: CGFloat = switch sheetSnap {
-            case .collapsed: collapsedH
-            case .medium: mediumH
-            case .expanded: expandedH
-            }
-            let currentH = max(collapsedH, min(expandedH, baseH - sheetDragY))
-
-            VStack(spacing: 0) {
-                Spacer(minLength: 0)
-
-                VStack(spacing: 0) {
-                    // Full top header is effortlessly draggable (handle + search bar + tab bar!)
-                    VStack(spacing: 10) {
-                        // Generous tap/drag handle pill (tap toggles collapsed <-> medium!)
-                        VStack(spacing: 0) {
-                            Capsule()
-                                .fill(Color.secondary.opacity(0.45))
-                                .frame(width: 44, height: 5)
-                                .padding(.top, 10)
-                                .padding(.bottom, 6)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
-                                sheetSnap = (sheetSnap == .collapsed) ? .medium : .collapsed
-                            }
-                        }
-
-                        sheetHeaderBar
-                    }
-                    .contentShape(Rectangle())
-                    .simultaneousGesture(
-                        DragGesture(minimumDistance: 3)
-                            .updating($sheetDragY) { value, state, _ in
-                                state = value.translation.height
-                            }
-                            .onEnded { value in
-                                let dy = value.translation.height
-                                let pred = value.predictedEndTranslation.height
-                                let target: SheetSnap
-                                // Effortless directional flick: a short 40pt swipe immediately steps up/down!
-                                if dy > 40 || pred > 85 {
-                                    switch sheetSnap {
-                                    case .expanded: target = (dy > 220 || pred > 320) ? .collapsed : .medium
-                                    case .medium, .collapsed: target = .collapsed
-                                    }
-                                } else if dy < -40 || pred < -85 {
-                                    switch sheetSnap {
-                                    case .collapsed: target = (dy < -220 || pred < -320) ? .expanded : .medium
-                                    case .medium, .expanded: target = .expanded
-                                    }
-                                } else {
-                                    let projected = baseH - pred
-                                    if projected < (collapsedH + mediumH) / 2 {
-                                        target = .collapsed
-                                    } else if projected < (mediumH + expandedH) / 2 {
-                                        target = .medium
-                                    } else {
-                                        target = .expanded
-                                    }
-                                }
-                                withAnimation(.interactiveSpring(response: 0.24, dampingFraction: 0.86)) {
-                                    sheetSnap = target
-                                }
-                            }
-                    )
-
-                    if sheetSnap != .collapsed {
-                        ScrollView {
-                            if selectedTab == .favorites {
-                                favoritesSection(bottomInset: bottomInset)
-                            } else {
-                                allLinesSection(bottomInset: bottomInset)
-                            }
-                        }
-                        .transaction { $0.animation = nil }
-                        .deviatoSoftScrollEdge()
-                        .padding(.top, 6)
-                    }
+            if !isCollapsed {
+                if selectedTab == .favorites {
+                    favoritesList
+                } else {
+                    allLinesList
                 }
-                .frame(height: currentH, alignment: .top)
-                .frame(maxWidth: .infinity)
-                .background(
-                    UnevenRoundedRectangle(
-                        topLeadingRadius: 26,
-                        bottomLeadingRadius: 0,
-                        bottomTrailingRadius: 0,
-                        topTrailingRadius: 26,
-                        style: .continuous
-                    )
-                    .fill(Color(.systemGroupedBackground))
-                    .shadow(color: .black.opacity(0.18), radius: 16, y: -4)
-                )
+            } else {
+                Spacer(minLength: 0)
             }
-            .ignoresSafeArea(edges: .bottom)
+        }
+        .background(Color(.systemGroupedBackground))
+        .onAppear {
+            recomputeFilteredLines()
         }
         .onChange(of: store.requestDeviatedLinesFilterTrigger) { _, _ in
             selectedTab = .allLines
-            onlyDeviatedLines = true
-            withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
-                sheetSnap = .expanded
+            modeFilter = .deviated
+            recomputeFilteredLines()
+        }
+        .onChange(of: lineFilter) { _, _ in
+            recomputeFilteredLines()
+        }
+        .onChange(of: modeFilter) { _, _ in
+            recomputeFilteredLines()
+        }
+        .onChange(of: store.lines.count) { _, _ in
+            recomputeFilteredLines()
+        }
+        .onChange(of: store.totalDeviatedLinesCount) { _, _ in
+            if modeFilter == .deviated {
+                recomputeFilteredLines()
             }
         }
-        .onChange(of: store.collapseSheetTrigger) { _, _ in
-            withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
-                sheetSnap = .collapsed
-            }
-        }
-        .onChange(of: store.guidance?.option.id) { _, newVal in
-            if newVal != nil {
-                withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
-                    sheetSnap = .collapsed
+        .onChange(of: isLineFilterFocused) { _, focused in
+            if focused && selectedDetent != .large {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
+                    selectedDetent = .large
                 }
             }
         }
     }
 
+    private func recomputeFilteredLines() {
+        var base = store.lines
+        switch modeFilter {
+        case .all:
+            break
+        case .deviated:
+            base = base.filter { store.hasActiveDeviation(routeId: $0.routeId) }
+        case .rail:
+            base = base.filter { $0.isMetro || $0.isTram }
+        case .bus:
+            base = base.filter { !$0.isMetro && !$0.isTram }
+        }
+        let q = lineFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty {
+            base = base.filter {
+                $0.shortName.lowercased().contains(q) ||
+                ($0.longName?.lowercased().contains(q) ?? false)
+            }
+        }
+        cachedFilteredLines = base
+    }
+
+    // MARK: - Sheet Header (1 Clean Search Bar + Compact Secondary Directions Trigger)
+
     private var sheetHeaderBar: some View {
         VStack(spacing: 10) {
-            // Spacious Search Bar ("Dove vai?") + Compact "Direzioni" CTA
             HStack(spacing: 10) {
                 Button {
                     store.openDestinationSearch()
@@ -673,54 +1075,51 @@ private struct HomeDraggableSheetView: View {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
-                        Text("Dove vai?")
+                        Text("Dove vai? Fermata o indirizzo")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         Spacer()
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
+                    .frame(minHeight: 44)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Cerca fermata, luogo o destinazione")
 
                 Button {
                     store.activeModal = .tripPlanner
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
-                            .font(.subheadline.weight(.bold))
-                        Text("Direzioni")
-                            .font(.subheadline.weight(.bold))
-                    }
-                    .foregroundStyle(DeviaToTheme.brandInk)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(DeviaToTheme.brandAccent, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .frame(width: 44, height: 44)
+                        .background(DeviaToTheme.interactiveTint.opacity(0.14), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Calcola percorso con i mezzi GTT")
             }
             .padding(.horizontal, 16)
 
-            if sheetSnap != .collapsed {
-                // Fast matchedGeometryEffect tab bar (auto-expands sheet on "Tutte le linee"!)
+            if !isCollapsed {
                 HStack(spacing: 6) {
                     ForEach(HomeTab.allCases, id: \.self) { tab in
                         let isSelected = selectedTab == tab
                         Button {
-                            withAnimation(.snappy(duration: 0.22)) {
+                            withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
                                 selectedTab = tab
-                                if tab == .allLines && sheetSnap == .medium {
-                                    sheetSnap = .expanded
+                                if tab == .allLines && selectedDetent == .medium {
+                                    selectedDetent = .large
                                 }
                             }
                         } label: {
                             Text(tab.rawValue)
                                 .font(.subheadline.weight(isSelected ? .bold : .medium))
                                 .foregroundStyle(isSelected ? DeviaToTheme.brandInk : .secondary)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
+                                .frame(maxWidth: .infinity, minHeight: 44)
                                 .background {
                                     if isSelected {
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -728,8 +1127,10 @@ private struct HomeDraggableSheetView: View {
                                             .matchedGeometryEffect(id: "homeTabPill", in: tabNS)
                                     }
                                 }
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .padding(4)
@@ -739,275 +1140,520 @@ private struct HomeDraggableSheetView: View {
         }
     }
 
-    private func favoritesSection(bottomInset: CGFloat) -> some View {
-        LazyVStack(alignment: .leading, spacing: 16) {
-            if store.favoritePlaces.isEmpty && store.favoriteStops.isEmpty && store.savedLines.isEmpty {
-                VStack(spacing: 12) {
-                    DeviaToLogoView(size: 56)
-                    Text("Salva Casa, fermate e linee")
-                        .font(.headline)
-                    Text("Aggiungi il tuo indirizzo di Casa o cerca una fermata e una linea GTT per averli sempre a portata di mano.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                    HStack(spacing: 10) {
-                        Button {
-                            store.openSearchToAddFavorite(presetLabel: "Casa")
-                        } label: {
-                            Label("Aggiungi Casa", systemImage: "house.fill")
-                                .font(.subheadline.weight(.bold))
-                                .foregroundStyle(DeviaToTheme.brandInk)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 10)
-                                .background(DeviaToTheme.brandAccent, in: Capsule())
-                        }
-                        Button {
-                            withAnimation(.snappy(duration: 0.22)) { selectedTab = .allLines }
-                        } label: {
-                            Text("Tutte le linee")
-                                .font(.subheadline.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(Color.secondary.opacity(0.14), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.top, 4)
+    // MARK: - Native InsetGrouped Favorites List (Built-In Swipe Actions & Scroll Handoff)
+
+    private var favoritesList: some View {
+        List {
+            if store.favoritePlaces.isEmpty && store.favoriteStops.isEmpty && store.savedLines.isEmpty && store.savedJourneys.isEmpty {
+                Section {
+                    emptyFavoritesCard
+                        .listRowInsets(EdgeInsets(top: 18, leading: 16, bottom: 18, trailing: 16))
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
-                .padding(.horizontal, 20)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .padding(.horizontal, 16)
             }
 
-            if !store.favoritePlaces.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Indirizzi preferiti")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .textCase(.uppercase)
-                        Spacer()
-                        Button("+ Aggiungi") {
-                            store.openSearchToAddFavorite(presetLabel: "Preferito")
-                        }
-                        .font(.caption.weight(.semibold))
-                    }
-                    .padding(.horizontal, 20)
-
-                    ForEach(store.favoritePlaces) { place in
-                        Button {
-                            store.startDirections(to: place)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: place.icon)
-                                    .font(.title3)
-                                    .foregroundStyle(DeviaToTheme.brandAccent)
-                                    .frame(width: 26)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(place.label)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    if let addr = place.address, addr != place.label {
-                                        Text(addr)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
+            if !store.savedJourneys.isEmpty {
+                Section("Percorsi salvati") {
+                    ForEach(store.savedJourneys) { journey in
+                        savedJourneyRow(journey)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    store.removeSavedJourney(journey.id)
+                                } label: {
+                                    Label("Elimina", systemImage: "trash")
                                 }
-                                Spacer()
-                                Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(DeviaToTheme.brandAccent)
                             }
-                            .padding(14)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button(role: .destructive) {
-                                store.removeFavoritePlace(place.id)
-                            } label: {
-                                Label("Rimuovi indirizzo", systemImage: "trash")
-                            }
-                        }
-                        .padding(.horizontal, 16)
                     }
                 }
             }
 
             if !store.favoriteStops.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Fermate preferite")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .textCase(.uppercase)
-                        .padding(.horizontal, 20)
-
+                Section("Fermate preferite") {
                     ForEach(store.favoriteStops) { fav in
-                        let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
-                        Button {
-                            store.activeModal = .stop(stop)
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: store.widgetStopId == fav.id ? "rectangle.inset.filled" : "mappin.circle.fill")
-                                    .font(.title3)
-                                    .foregroundStyle(store.widgetStopId == fav.id ? DeviaToTheme.brandAccent : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(fav.name)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.primary)
-                                    HStack(spacing: 6) {
-                                        if let code = fav.code {
-                                            Text("Palina \(code)")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        if store.widgetStopId == fav.id {
-                                            StatusPillView(label: "Widget", color: DeviaToTheme.brandAccent, icon: "square.grid.2x2.fill")
-                                        }
-                                    }
+                        favoriteStopRow(fav)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
+                                    store.toggleFavoriteStop(stop)
+                                } label: {
+                                    Label("Rimuovi", systemImage: "star.slash")
                                 }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.tertiary)
                             }
-                            .padding(14)
-                            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                                Button {
+                                    let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
+                                    store.setWidgetStop(stop, arrivals: nil)
+                                } label: {
+                                    Label("Widget", systemImage: "square.grid.2x2.fill")
+                                }
+                                .tint(DeviaToTheme.interactiveTint)
+                            }
+                    }
+                }
+            }
+
+            if store.hasLiveLocation && !store.nearbyStops.isEmpty {
+                Section("Fermate vicine a te") {
+                    ForEach(store.nearbyStops) { entry in
+                        nearbyStopRow(entry)
+                    }
+                }
+            }
+
+            if !store.favoritePlaces.isEmpty {
+                Section {
+                    ForEach(store.favoritePlaces) { place in
+                        favoritePlaceRow(place)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    store.removeFavoritePlace(place.id)
+                                } label: {
+                                    Label("Elimina", systemImage: "trash")
+                                }
+                            }
+                    }
+                } header: {
+                    HStack {
+                        Text("Indirizzi preferiti")
+                        Spacer()
+                        Button("+ Aggiungi") {
+                            store.openSearchToAddFavorite(presetLabel: "Preferito")
                         }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button {
-                                store.startDirections(to: stop)
-                            } label: {
-                                Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
-                            }
-                            Button {
-                                store.setWidgetStop(stop, arrivals: nil)
-                            } label: {
-                                Label("Mostra nel Widget Home", systemImage: "square.grid.2x2.fill")
-                            }
-                            Button(role: .destructive) {
-                                store.toggleFavoriteStop(stop)
-                            } label: {
-                                Label("Rimuovi dai preferiti", systemImage: "star.slash")
-                            }
-                        }
-                        .padding(.horizontal, 16)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .textCase(nil)
                     }
                 }
             }
 
             if !store.savedLines.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
+                Section {
+                    ForEach(store.savedLines) { line in
+                        lineRowContent(line)
+                            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                Button(role: .destructive) {
+                                    store.toggleSaveLine(line)
+                                } label: {
+                                    Label("Rimuovi", systemImage: "star.slash")
+                                }
+                            }
+                    }
+                } header: {
                     HStack {
-                        Text("Linee salvate")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .textCase(.uppercase)
+                        Text("Linee preferite")
                         Spacer()
                         Button("+ Aggiungi") {
-                            withAnimation(.snappy(duration: 0.22)) { selectedTab = .allLines }
+                            withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
+                                selectedTab = .allLines
+                                if selectedDetent == .medium {
+                                    selectedDetent = .large
+                                }
+                            }
                         }
                         .font(.caption.weight(.semibold))
-                    }
-                    .padding(.horizontal, 20)
-
-                    ForEach(store.savedLines) { line in
-                        lineRow(line)
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .textCase(nil)
                     }
                 }
             }
         }
-        .padding(.vertical, 8)
-        .padding(.bottom, bottomInset + 16)
+        .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .refreshable {
+            _ = await store.refreshIndex(force: true)
+        }
+        .deviatoSoftScrollEdge()
     }
 
-    private func allLinesSection(bottomInset: CGFloat) -> some View {
-        LazyVStack(spacing: 8) {
+    private func savedJourneyRow(_ journey: SavedJourney) -> some View {
+        Button {
+            store.startSavedJourney(journey)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(DeviaToTheme.interactiveTint)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(journey.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text("Tocca per calcolare le prossime corse")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .contextMenu {
+            Button(role: .destructive) {
+                store.removeSavedJourney(journey.id)
+            } label: {
+                Label("Rimuovi percorso salvato", systemImage: "trash")
+            }
+        }
+    }
+
+    private var emptyFavoritesCard: some View {
+        VStack(spacing: 12) {
+            DeviaToLogoView(size: 52)
+            Text("Salva Casa, fermate e linee")
+                .font(.headline)
+            Text("Salva la tua fermata GTT o il tuo indirizzo di Casa per sapere in un colpo d'occhio se è servita o deviata.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                Button {
+                    store.openSearchToAddFavorite(presetLabel: "Casa")
+                } label: {
+                    Label("Aggiungi Casa", systemImage: "house.fill")
+                }
+                .buttonStyle(DeviaToPrimaryButtonStyle())
+
+                Button {
+                    store.openDestinationSearch()
+                } label: {
+                    Text("Cerca fermata")
+                }
+                .buttonStyle(DeviaToSecondaryButtonStyle())
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func favoritePlaceRow(_ place: SavedPlace) -> some View {
+        Button {
+            store.startDirections(to: place)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: place.icon)
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(DeviaToTheme.interactiveTint)
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(place.label)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    if let addr = place.address, addr != place.label {
+                        Text(addr)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
+                    .font(.subheadline)
+                    .foregroundStyle(DeviaToTheme.interactiveTint)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .contextMenu {
+            Button(role: .destructive) {
+                store.removeFavoritePlace(place.id)
+            } label: {
+                Label("Rimuovi indirizzo", systemImage: "trash")
+            }
+        }
+    }
+
+    private func favoriteStopRow(_ fav: SavedFavoriteStop) -> some View {
+        let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
+        let status = store.stopServiceStatus(stopId: fav.id, knownLines: fav.lines)
+        return Button {
+            store.activeModal = .stop(stop)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: store.widgetStopId == fav.id ? "rectangle.inset.filled" : "mappin.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(stopIconColor(for: status, isWidget: store.widgetStopId == fav.id))
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(stop.cleanName)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        if let code = fav.code {
+                            Text("Palina \(code)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        stopStatusBadge(status)
+                        if store.widgetStopId == fav.id {
+                            StatusPillView(label: "Widget", color: DeviaToTheme.interactiveTint, icon: "square.grid.2x2.fill")
+                        }
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .contextMenu {
+            Button {
+                store.startDirections(to: stop)
+            } label: {
+                Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+            }
+            Button {
+                store.setWidgetStop(stop, arrivals: nil)
+            } label: {
+                Label("Mostra nel Widget Home", systemImage: "square.grid.2x2.fill")
+            }
+            Button(role: .destructive) {
+                store.toggleFavoriteStop(stop)
+            } label: {
+                Label("Rimuovi dai preferiti", systemImage: "star.slash")
+            }
+        }
+    }
+
+    private func nearbyStopRow(_ entry: NearbyStopEntry) -> some View {
+        let status = store.stopServiceStatus(stopId: entry.stop.id, knownLines: entry.routeIds)
+        let previewLines = entry.routeIds.prefix(4).map { store.displayShortName(forRouteId: $0) }
+        return Button {
+            store.activeModal = .stop(entry.stop)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "bus.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(stopIconColor(for: status, isWidget: false))
+                    .frame(width: 28)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(entry.stop.cleanName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text("· \(Int(entry.distanceMeters.rounded())) m")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    HStack(spacing: 6) {
+                        if !previewLines.isEmpty {
+                            Text(previewLines.joined(separator: ", "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        if status.isAlert {
+                            stopStatusBadge(status)
+                        }
+                    }
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 46)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func stopIconColor(for status: StopServiceStatus, isWidget: Bool) -> Color {
+        switch status {
+        case .suspended: return DeviaToTheme.statusAlertRed
+        case .lineDeviated: return DeviaToTheme.statusTightAmber
+        case .regular: return isWidget ? DeviaToTheme.interactiveTint : .secondary
+        }
+    }
+
+    @ViewBuilder
+    private func stopStatusBadge(_ status: StopServiceStatus) -> some View {
+        switch status {
+        case .regular:
+            StatusPillView(label: "Servita", color: DeviaToTheme.statusLiveGreen)
+        case .suspended(let lines):
+            let suffix = lines.prefix(2).joined(separator: ", ")
+            StatusPillView(label: "Sospesa (\(suffix))", color: DeviaToTheme.statusAlertRed, icon: "exclamationmark.octagon.fill")
+        case .lineDeviated(let lines):
+            let suffix = lines.prefix(2).joined(separator: ", ")
+            StatusPillView(label: "Deviata (\(suffix))", color: DeviaToTheme.statusTightAmber, icon: "exclamationmark.triangle.fill")
+        }
+    }
+
+    // MARK: - Native InsetGrouped All Lines List (Single Unified Surface, Zero Card Clutter)
+
+    private var allLinesList: some View {
+        VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "line.3.horizontal.decrease.circle")
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextField("Filtra linea (es. M1, 4, 15, 72…)", text: $lineFilter)
+                    .focused($isLineFilterFocused)
                     .textInputAutocapitalization(.characters)
                     .autocorrectionDisabled()
-                    .onTapGesture {
-                        withAnimation(.interactiveSpring(response: 0.25, dampingFraction: 0.86)) {
-                            sheetSnap = .expanded
-                        }
-                    }
                 if !lineFilter.isEmpty {
                     Button {
                         lineFilter = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cancella filtro linea")
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, lineFilter.isEmpty ? 12 : 2)
+            .frame(minHeight: 44)
+            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .padding(.horizontal, 16)
+
+            // Quick Mode & Deviation Filter Chips (44 pt touch target height)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(LineModeFilter.allCases) { filter in
+                        let isSelected = modeFilter == filter
+                        let isDeviatedChip = filter == .deviated
+                        let devCount = store.totalDeviatedLinesCount
+                        let label: String = isDeviatedChip && devCount > 0 ? "\(filter.rawValue) (\(devCount))" : filter.rawValue
+                        Button {
+                            withAnimation(reduceMotion ? .none : .snappy(duration: 0.2)) {
+                                modeFilter = filter
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isDeviatedChip {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption2.weight(.bold))
+                                }
+                                Text(label)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(
+                                isSelected
+                                    ? (isDeviatedChip ? .white : DeviaToTheme.brandInk)
+                                    : (isDeviatedChip ? DeviaToTheme.statusAlertRed : .primary)
+                            )
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                isSelected
+                                    ? (isDeviatedChip ? DeviaToTheme.statusAlertRed : DeviaToTheme.brandAccent)
+                                    : (isDeviatedChip ? DeviaToTheme.statusAlertRed.opacity(0.14) : Color(.secondarySystemGroupedBackground)),
+                                in: Capsule()
+                            )
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+
+            List {
+                if let error = store.indexError {
+                    Section {
+                        VStack(spacing: 10) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .font(.title2)
+                                .foregroundStyle(DeviaToTheme.statusAlertRed)
+                                .accessibilityHidden(true)
+                            Text(error)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            Button("Riprova") {
+                                Task { _ = await store.refreshIndex(force: true) }
+                            }
+                            .buttonStyle(DeviaToPrimaryButtonStyle())
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    }
+                } else if cachedFilteredLines.isEmpty && store.isLoadingIndex {
+                    Section {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text("Caricamento linee GTT…")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    }
+                } else if cachedFilteredLines.isEmpty {
+                    Section {
+                        VStack(spacing: 10) {
+                            Text(modeFilter == .deviated ? "Nessuna linea deviata al momento." : "Nessuna linea trovata.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            if modeFilter != .all || !lineFilter.isEmpty {
+                                Button("Mostra tutte le linee") {
+                                    lineFilter = ""
+                                    modeFilter = .all
+                                }
+                                .buttonStyle(DeviaToSecondaryButtonStyle())
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                    }
+                } else {
+                    Section {
+                        ForEach(cachedFilteredLines) { line in
+                            let saved = store.isLineSaved(line.routeId)
+                            lineRowContent(line)
+                                .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                                    Button {
+                                        store.toggleSaveLine(line)
+                                    } label: {
+                                        Label(saved ? "Rimuovi" : "Preferiti", systemImage: saved ? "star.slash" : "star.fill")
+                                    }
+                                    .tint(saved ? .red : DeviaToTheme.interactiveTint)
+                                }
+                        }
                     }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .padding(.horizontal, 16)
-            .padding(.top, 4)
-
-            HStack {
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) { onlyDeviatedLines.toggle() }
-                } label: {
-                    Label(
-                        onlyDeviatedLines ? "Solo linee deviate (attivo)" : "Mostra solo linee deviate",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(onlyDeviatedLines ? .white : DeviaToTheme.statusAlertRed)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(onlyDeviatedLines ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusAlertRed.opacity(0.14), in: Capsule())
-                }
-                .buttonStyle(.plain)
-                Spacer()
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                _ = await store.refreshIndex(force: true)
             }
-            .padding(.horizontal, 16)
-
-            if let error = store.indexError {
-                Text(error)
-                    .font(.subheadline)
-                    .foregroundStyle(DeviaToTheme.statusAlertRed)
-                    .padding()
-            } else if filteredLines.isEmpty && store.isLoadingIndex {
-                ProgressView("Caricamento linee GTT…")
-                    .padding(32)
-            } else if filteredLines.isEmpty {
-                Text(onlyDeviatedLines ? "Nessuna linea deviata al momento." : "Nessuna linea trovata.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(28)
-            } else {
-                ForEach(filteredLines) { line in
-                    lineRow(line)
-                }
-            }
-        }
-        .padding(.bottom, bottomInset + 20)
-    }
-
-    private var filteredLines: [TransitLine] {
-        var base = store.lines
-        if onlyDeviatedLines {
-            base = base.filter { store.hasActiveDeviation(routeId: $0.routeId) }
-        }
-        let q = lineFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return base }
-        return base.filter {
-            $0.shortName.lowercased().contains(q) ||
-            ($0.longName?.lowercased().contains(q) ?? false)
+            .deviatoSoftScrollEdge()
         }
     }
 
-    private func lineRow(_ line: TransitLine) -> some View {
+    private func lineRowContent(_ line: TransitLine) -> some View {
         let hasDev = store.hasActiveDeviation(routeId: line.routeId)
         let isLiveOn = store.isLiveTracking(line: line)
 
@@ -1045,34 +1691,40 @@ private struct HomeDraggableSheetView: View {
                     }
                     Spacer(minLength: 4)
                 }
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            // Inline "Mezzi live" toggle right inside the sheet (stays on the sheet — does NOT jump to map!)
+            // Inline "Mezzi live" toggle: collapses sheet on activation so buses appear immediately on the map!
             if !line.isMetro {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        _ = store.toggleLiveVehicles(for: line)
+                    withAnimation(reduceMotion ? .none : .snappy(duration: 0.2)) {
+                        let turnedOn = store.toggleLiveVehicles(for: line)
+                        if turnedOn {
+                            store.homeSheetDetent = .collapsed
+                            selectedDetent = collapsedDetent
+                        }
                     }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "dot.radiowaves.left.and.right")
-                            .font(.system(size: 10, weight: .bold))
-                        Text(isLiveOn ? "ON" : "Live")
+                            .font(.caption2.weight(.bold))
+                        Text(isLiveOn ? "Attivo" : "Live")
                             .font(.caption2.weight(.bold))
                     }
                     .foregroundStyle(isLiveOn ? DeviaToTheme.brandInk : .primary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(isLiveOn ? DeviaToTheme.statusLiveGreen : Color.secondary.opacity(0.14), in: Capsule())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(isLiveOn ? DeviaToTheme.statusLiveFill : Color.secondary.opacity(0.14), in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Mezzi live linea \(line.shortName)")
+                .accessibilityValue(isLiveOn ? "Attivo" : "Disattivo")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .contextMenu {
             Button {
                 store.toggleSaveLine(line)
@@ -1083,7 +1735,6 @@ private struct HomeDraggableSheetView: View {
                 )
             }
         }
-        .padding(.horizontal, 16)
     }
 }
 #endif

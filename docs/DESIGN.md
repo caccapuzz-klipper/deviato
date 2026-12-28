@@ -1,110 +1,189 @@
-# Design System DeviaTO: Apple Human Interface Guidelines (HIG)
-
-Questo documento definisce l'architettura grafica, le decisioni di design, i componenti e la guida di stile per il restyling completo di DeviaTO secondo le Human Interface Guidelines (HIG) di Apple.
-
+---
+name: DeviaTo
+description: Native iOS SwiftUI + Liquid Glass design system for Turin GTT transit deviations and live commuter guidance.
+colors:
+  torino-yellow: "#f5b400"
+  torino-yellow-dark: "#ffd60a"
+  torino-blue: "#0052a3"
+  torino-blue-dark: "#4da3ff"
+  brand-ink: "#010101"
+  live-green: "#188a38"
+  live-green-dark: "#30d158"
+  live-fill: "#34c759"
+  tight-amber: "#b25e00"
+  tight-amber-dark: "#ff9f0a"
+  alert-red: "#d7261e"
+  alert-red-dark: "#ff453a"
+  outbound-blue: "#0a84ff"
+  metro-red: "#d32f2f"
+  walk-slate: "#64748b"
+  grouped-bg-light: "#f2f2f7"
+  surface-light: "#ffffff"
+  grouped-bg-dark: "#000000"
+  surface-dark: "#1c1c1e"
+typography:
+  title:
+    fontFamily: "SF Pro, -apple-system, system-ui, sans-serif"
+    fontSize: "20px"
+    fontWeight: 700
+    lineHeight: 1.25
+  headline:
+    fontFamily: "SF Pro, -apple-system, system-ui, sans-serif"
+    fontSize: "17px"
+    fontWeight: 600
+    lineHeight: 1.3
+  body:
+    fontFamily: "SF Pro, -apple-system, system-ui, sans-serif"
+    fontSize: "15px"
+    fontWeight: 400
+    lineHeight: 1.35
+  label:
+    fontFamily: "SF Pro, -apple-system, system-ui, sans-serif"
+    fontSize: "12px"
+    fontWeight: 600
+    lineHeight: 1.2
+  line-badge:
+    fontFamily: "SF Pro Rounded, -apple-system, system-ui, sans-serif"
+    fontSize: "13px"
+    fontWeight: 800
+    lineHeight: 1.1
+rounded:
+  badge-compact: "6px"
+  badge: "8px"
+  control: "12px"
+  input: "14px"
+  card: "16px"
+  glass-card: "22px"
+  sheet: "26px"
+  pill: "9999px"
+spacing:
+  xs: "4px"
+  sm: "8px"
+  md: "12px"
+  lg: "16px"
+  xl: "24px"
+  touch-min: "44px"
+components:
+  button-primary:
+    backgroundColor: "{colors.torino-yellow}"
+    textColor: "{colors.brand-ink}"
+    rounded: "{rounded.pill}"
+    padding: "0 16px"
+    height: "{spacing.touch-min}"
+  button-secondary:
+    backgroundColor: "{colors.grouped-bg-light}"
+    textColor: "{colors.brand-ink}"
+    rounded: "{rounded.pill}"
+    padding: "0 14px"
+    height: "{spacing.touch-min}"
+  status-pill:
+    backgroundColor: "{colors.grouped-bg-light}"
+    textColor: "{colors.live-green}"
+    rounded: "{rounded.pill}"
+    padding: "3px 8px"
+  line-badge:
+    backgroundColor: "{colors.torino-blue}"
+    textColor: "{colors.surface-light}"
+    rounded: "{rounded.badge}"
+    padding: "4px 8px"
+  inset-card:
+    backgroundColor: "{colors.surface-light}"
+    rounded: "{rounded.card}"
+    padding: "14px"
 ---
 
-## 1. Audit dell'Interfaccia Attuale: Perché risulta "pesante"
+# Design System: DeviaTo
 
-L'audit analizza le schermate e i componenti originali dell'applicazione, identificando i pattern visivi Material 3 che appesantiscono l'esperienza d'uso su iOS:
+## Overview
+**Creative North Star: "Segnaletica Torinese Nativa"**
 
-| Schermata / Componente | Elementi che appesantiscono | Problema visivo | Soluzione Apple HIG |
-| :--- | :--- | :--- | :--- |
-| **Home (Linee e Fermate)** | Card con bordi spessi (`BorderSide(width: 1.5)`), colori di fondo ad alto contrasto (rosso/giallo saturi), pulsanti riempiti multipli dentro ogni card, `SegmentedButton` Material squadrato. | L'occhio viene sovraccaricato da cornici, ombre e colori d'allerta simultanei. Sembra un cruscotto industriale piuttosto che un'app nativa iOS. | `CupertinoListSection.insetGrouped` con angoli continui R=10, `CupertinoSlidingSegmentedControl`, separatori hairline sottili, testo in gerarchia SF Pro, badge discreti. |
-| **Navigazione Home (Drawer)** | Drawer laterale hamburger con banner scuro e lista opzioni a tutta larghezza. | Pattern tipicamente Android; su iOS il drawer interrompe il flusso spaziale e nasconde le sezioni chiave. | Tab bar nativa o Segmented Control con Large Title e navigation bar translucida. |
-| **Scheda Linea (`LineScreen`)** | Box di riassunto con cornici multiple, pulsanti d'azione grandi e squadrati, mappa "inscatolata" a mezza pagina con bordi. | Frammentazione visiva, poco respiro, mappa sacrificata. | Header compatto con Large Title (es. "Linea 65"), layout continuo con sezioni raggruppate, mappa ad alta leggibilità, bottom sheet trascinabile per i dettagli. |
-| **Mappa del Percorso (`LineMap`)** | Marker fermate enormi (icone cerchiate con testo palina sempre visibile), linee percorso spesse con contorni neri marcati, pulsanti fluttuanti grandi con ombra marcata. | Quando si rimpicciolisce la mappa, le fermate si sovrappongono creando macchie visive illeggibili. | Marker stop minimali: piccoli cerchi con anello sottile (5-6 pt) senza etichette a zoom basso; polyline elegante da 4-5 pt; pulsanti di controllo circolari con blur translucido (sfocatura frosted glass). |
-| **Scheda Fermata (`StopScreen`)** | Intestazione standard Material, ListTiles con badge spessi, avvisi urlati in banner rossi. | Mancanza di coerenza con la grafica di iOS Transit/Maps. | `CupertinoSliverNavigationBar` con codice palina discreto, lista transiti in `CupertinoListSection.insetGrouped`, orari a destra in grigio/blu tenue. |
-| **Ricerca (`LinePicker`)** | `TextField` con bordo Material, pulsanti di chiusura standard. | Ingombrante e disallineato rispetto alla ricerca nativa iOS. | `CupertinoSearchTextField` con sfondo semi-trasparente, angoli arrotondati e icona lente sottile. |
-| **Percorsi con Cambi (`SavedJourneyScreen`)** | Card annidate con frecce spesse, pulsanti di highlight con bordi e sfondi colorati. | Troppi livelli visivi (card dentro card dentro container). | Timeline snella con indicatori circolari e linea continua di connessione, step raggruppati in una sola card pulita. |
-| **Informazioni & Impostazioni (`InfoScreen`)** | Elenco schede con bordi e icone colorate disomogenee. | Aspetto frammentato. | `CupertinoListSection.insetGrouped` in perfetto stile app *Impostazioni* di iOS. |
+DeviaTo combina il rigore funzionale della segnaletica di trasporto pubblico torinese con la leggerezza nativa di iOS (Apple Human Interface Guidelines e Liquid Glass su iOS 26+, con fallback `.regularMaterial` su iOS 17–25). Ogni schermo è progettato per l'uso operativo a una mano in strada, alla fermata o su un mezzo in movimento: la mappa resta protagonista, le deviazioni si leggono in un colpo d'occhio e l'app non urla mai allarmi decorativi.
 
----
+Rifiutiamo esplicitamente pattern ereditati dal web o da Material Design: niente drawer laterali Android, niente card annidate con bordi pesanti, niente ombre dure o tabelle dense di codici tecnici esposti al pendolare.
 
-## 2. Decisioni di Stile e Linguaggio Visivo (HIG)
+**Key Characteristics:**
+- Mappa Apple Maps mutata a tutto schermo con controlli flottanti Liquid Glass raggruppati in `GlassEffectContainer`.
+- Gerarchia cromatica rigorosa: Blu Torino adattivo per link e azioni interattive, Giallo Torino riservato ai soli CTA primari riempiti con inchiostro scuro (`brandInk`).
+- Ergonomia da strada con target toccabili garantiti ≥44×44 pt, Dynamic Type completo e pieno rispetto di Reduce Motion e VoiceOver.
 
-### 2.1 Tipografia (San Francisco / Dynamic Type)
-Seguiamo la scala tipografica standard iOS, garantendo pieno supporto a Dynamic Type:
-* **Large Title**: 34 pt, Bold. Diventa inline (17 pt Semibold) durante lo scorrimento verso l'alto (`CupertinoSliverNavigationBar`).
-* **Section Header**: 13 pt, Regular / Semibold, con testo secondario (grigio), non invadente.
-* **Body / Title**: 17 pt, Regular. È la dimensione di riferimento per la lettura naturale.
-* **Subtitle / Secondary**: 15 pt, Regular, colore secondario (`CupertinoColors.secondaryLabel`).
-* **Caption / Footnote**: 12-13 pt, Regular, per orari, paline o dettagli minori.
-* **Tono del testo**: Calmo, sobrio, informativo. Mai punti esclamativi o "ATTENZIONE!" urlati in maiuscolo; usiamo diciture chiare come *"Non servita fino al 12 novembre"* o *"Linea deviata per lavori"*.
+## Colors
 
-### 2.2 Tavolozza dei Colori
+Una tavolozza sobria ad alto contrasto (WCAG AA/AAA) calibrata sia per il sole diretto all'aperto sia per la lettura notturna OLED.
 
-#### Modalità Chiara (Light Mode)
-* **Sfondo di sistema**: `CupertinoColors.systemGroupedBackground` (`#F2F2F7` - grigio chiarissimo rilassante).
-* **Superfici Card / Raggruppamenti**: `CupertinoColors.secondarySystemGroupedBackground` (`#FFFFFF` - bianco puro).
-* **Testo primario**: `CupertinoColors.label` (`#000000`).
-* **Testo secondario**: `CupertinoColors.secondaryLabel` (`#8E8E93` - grigio neutro).
-* **Separatori di linea**: Hairline (`#3C3C43` al 20% di opacità).
+### Primary
+- **Torino Yellow** (`#f5b400` light / `#ffd60a` dark): superficie riempita esclusivamente per il CTA primario singolo di schermata, tab/chip attivi selezionati e badge di evidenza, sempre abbinato a **Brand Ink** (`#010101`).
+- **Torino Blue** (`#0052a3` light / `#4da3ff` dark): tinta interattiva adattiva (`.tint`) per link, icone interattive, switch e controlli di sistema in entrambe le modalità.
 
-#### Modalità Scura (Dark Mode)
-* **Sfondo di sistema**: `CupertinoColors.systemGroupedBackground` (`#000000` - nero OLED profondo).
-* **Superfici Card / Raggruppamenti**: `CupertinoColors.secondarySystemGroupedBackground` (`#1C1C1E` - grigio scuro neutro).
-* **Testo primario**: `CupertinoColors.label` (`#FFFFFF`).
-* **Testo secondario**: `CupertinoColors.secondaryLabel` (`#8E8E93`).
-* **Separatori di linea**: Hairline (`#545458` al 40% di opacità).
+### Secondary (Semantic Transit & Status)
+- **Live Green** (`#188a38` light / `#30d158` dark) e **Live Fill** (`#34c759`): servizio regolare, fermata servita, arrivi GPS in tempo reale e stato `Verificato`.
+- **Tight Amber** (`#b25e00` light / `#ff9f0a` dark): coincidenza stretta, avviso `Da confermare`, dati non recenti (>90 min) o GPS disattivo.
+- **Alert Red** (`#d7261e` light / `#ff453a` dark): fermata sospesa, tratta deviata su mappa, errore di rete e azione distruttiva.
+- **Outbound Blue / Inbound Green / Metro Red / Walk Slate** (`#0a84ff`, `#30d158`, `#d32f2f`, `#64748b`): polilinee direzionali, Metro M1 e tratte pedonali tratteggiate.
 
-#### Colori Semantici (Stato delle Linee e Fermate)
-* **Accento Principale (Azioni, Selezione)**: Blu iOS (`#007AFF`).
-* **Regolare / In orario**: Verde iOS (`#34C759`).
-* **Avviso programmato / Sciopero futuro**: Arancione iOS (`#FF9500`).
-* **Non servita / Tratta deviata / Errore**: Rosso iOS (`#FF3B30`).
-* **Live Radar / Mezzi in movimento**: Viola / Indaco iOS (`#AF52DE` / `#5856D6`).
+### Neutral
+- **Grouped Canvas** (`#f2f2f7` light / `#000000` dark): sfondo `systemGroupedBackground` dei pannelli e delle liste.
+- **Grouped Surface** (`#ffffff` light / `#1c1c1e` dark): superficie `secondarySystemGroupedBackground` delle sezioni e card.
+- **Brand Ink** (`#010101`): inchiostro scuro ad altissimo contrasto su fondi gialli e verdi pieni.
 
----
+### Named Rules
+**The Yellow-Never-As-Tint Rule.** Il Giallo Torino non va mai assegnato come `.tint` globale né come testo su sfondo chiaro: su superfici chiare scende sotto 1,5:1 e in Dark Mode rompe il contrasto dei pulsanti nativi `.borderedProminent`.
 
-### 2.3 Forme, Raggi e Spaziature
-* **Bordi e Separatori**: Nessun bordo pesante o spesso. Usiamo separatori sottili (hairline `0.5 pt`) tipici delle liste raggruppate di iOS.
-* **Angoli Arrotondati**: Raggio continuo di `10-12 pt` per tutte le card e sezioni raggruppate; `8 pt` per i badge e i pulsanti compatti.
-* **Ombre**: Quasi del tutto assenti (`BoxShadow` con blur leggerissimo o nulle). La distinzione delle superfici è affidata al contrasto tra lo sfondo grouped e la superficie della card.
-* **Spaziature (Padding & Margini)**:
-  * Margine laterale standard: `16 pt`.
-  * Padding interno raggruppamenti: `12-16 pt`.
-  * Altezza minima elementi interattivi / bottoni: `44x44 pt` (conformità alle linee guida di accessibilità Apple).
+**The GTFS Luminance Rule.** I badge linea usano il colore GTFS ufficiale calcolando la luminanza relativa WCAG: testo bianco solo con contrasto ≥4,0:1, altrimenti `brandInk` con bordo hairline automatico se la luminanza supera 0,72 o scende sotto 0,04.
 
----
+## Typography
 
-### 2.4 Componenti Chiave Riutilizzabili (`app_theme.dart` & Componenti)
-Per mantenere il codice manutenibile e centralizzato, creiamo:
-1. **`AppTheme` / `AppleTheme`**: palette colori, stili di testo iOS, costanti di raggio e spaziature.
-2. **`AppGroupedSection`**: Wrapper stile `CupertinoListSection.insetGrouped` per raggruppare informazioni correlate.
-3. **`AppListTile`**: Riga interattiva con titolo, sottotitolo, eventuale trailing e `CupertinoListTileChevron`.
-4. **`StatusPill`**: Badge discreto ed elegante (sfondo con 12-15% di opacità, testo colorato) per indicare deviazioni, regolarità o transiti live.
-5. **`TranslucentBar`**: Barra superiore e inferiore con `BackdropFilter` (frosted glass) che sfoca elegantemente i contenuti sottostanti nel rispetto delle preferenze di accessibilità del sistema.
+**Display / Body / Label Fonts:** SF Pro (sistema iOS) per l'intera UI e SF Pro Rounded (Heavy + `.monospacedDigit()`) per i numeri di linea nei badge. Tutti i testi usano stili semantici Dynamic Type (`.title3`, `.headline`, `.subheadline`, `.caption`, `.caption2`) e `monospacedDigit()` su orari, minuti e distanze.
 
----
+### Hierarchy
+- **Title** (Bold, 20 pt, line-height 1.25): intestazioni di brand e durata principale nei dettagli percorso.
+- **Headline** (Semibold, 17 pt, line-height 1.3): nomi di fermata principali, stati vuoti e titoli modali.
+- **Body / Subheadline** (Regular/Semibold, 15 pt, line-height 1.35): righe lista, etichette azioni e istruzioni di guida.
+- **Label / Caption** (Medium/Semibold, 12–13 pt, line-height 1.2): codici palina, orari secondari, pillole stato e intestazioni sezione.
+- **Line Badge** (SF Pro Rounded Heavy, 13 pt base scalato via `@ScaledMetric` fino a 28 pt): identificativi linea (`M1`, `4`, `15`, `72`).
 
-### 2.5 Linee Guida per la Mappa (Stile Apple Maps)
-* **Cartografia**: Tile OpenStreetMap desaturati e puliti, privi di rumore visivo.
-* **Percorso**: Spessore sottile (`4 pt`) con leggera traccia di contorno (`1 pt`), differenziando visivamente la tratta regolare (blu) da quella deviata (rosso).
-* **Fermate**: Punti circolari minimali (diametro `6 pt`) con anellino sottile. La fermata selezionata mostra un alone delicato (`12 pt`).
-* **Pulsanti di controllo**: Piccoli pulsanti circolari bianchi/traslucidi (stile Apple Maps) posizionati in alto a destra.
+## Layout
 
----
+- **Mappa a pieno schermo:** `HomeMapView` usa `Map` con stile mutato (`.excludingAll` POI) e `.mapScope` dedicato così `MapCompass` vive dentro lo stack dei controlli in alto a destra senza collisioni.
+- **Sheet Home nativo persistente:** `.sheet` con `.presentationDetents([collapsedDetent, .medium, .large])` (altezza collassata scalata via `@ScaledMetric` 100–156 pt), `.presentationBackgroundInteraction(.enabled(upThrough: .medium))` e `.interactiveDismissDisabled(true)`.
+- **Liste uniformi:** sia «Preferiti» sia «Tutte le linee» usano `List` nativa `.insetGrouped` con `.swipeActions` e scroll-handoff automatico con lo sheet.
+- **Ritmo spaziature:** margine laterale costante `16 pt`, padding interno card `14 pt`, spaziatura tra controlli flottanti `10–12 pt`, altezza minima interattiva `44 pt` ovunque.
 
-## 3. Registro dell'Implementazione (Fasi A - E)
+## Elevation & Depth
 
-Tutti i cambiamenti sono stati realizzati con disciplina di commit atomici su branch `ui-apple`, senza intaccare la logica di business (`lib/core/`) e preservando al 100% tutti i test e i contratti funzionali:
+La separazione tra piani si basa su **strati tonali nativi** (`systemGroupedBackground` vs `secondarySystemGroupedBackground`) dentro gli sheet, e su **materiali traslucidi** (Liquid Glass su iOS 26+, `.regularMaterial` + ombra morbida su iOS 17–25) per tutti gli elementi sospesi sopra la mappa.
 
-| Commit | Schermata / Componente | Modifiche Grafiche Apple HIG |
-| :--- | :--- | :--- |
-| `d9847a8` | **Fase A - Audit & Baseline** | Stesura di `docs/DESIGN.md` e screenshot di riferimento in `docs/design/prima/`. |
-| `da33187` | **Fase B - Visual Language & Theme** | Creazione di `apple_theme.dart` (`AppleColors`, `AppleTypography`, `AppleSizes`, `AppGroupedCard`, `AppSection`, `StatusPill`, `AppleTranslucentBar`) e adattamento di `theme.dart`. |
-| `292cc23` | **Fase C - Mappa & Controlli** | `cartina.dart`, `line_map.dart`: pulsanti fluttuanti con frosted glass blur (`BackdropFilter`), cerchietti fermata minimali Apple Transit, hairline borders. |
-| `fc400f0` | **Fase D - Home Screen** | `home_screen.dart`: segmented controls Cupertino, `AppGroupedCard`, etichette di stato calme senza toni allarmistici, percorsi salvati posizionati elegantemente. |
-| `cfae435` | **Fase D - Line Picker** | `line_picker.dart`: campo di ricerca in pillola iOS, pillole di stato discrete, transizioni fluide. |
-| `7d5a0e2` | **Fase D - Line Screen** | `line_screen.dart`: pulsante galleggiante frosted glass per `_PulsanteMezzi`, `AppGroupedCard` per `_ReportCard` e avvisi, hairline dividers. |
-| `7389048` | **Fase D - Stop Screen** | `stop_screen.dart`: Inset Grouped card, indicatori transiti in tempo reale con icone calme, retry button Cupertino. |
-| `ddd0e2b` | **Fase D - Saved Journeys** | `saved_journey_screen.dart`, `journey_editor_screen.dart`, `journey_stop_picker.dart`: timeline lineare con step chiari, modali Apple, Cupertino search. |
-| `8f30b38` | **Fase D - Info Screen** | `info_screen.dart`: stile Apple Impostazioni raggruppate, icone Cupertino, sezioni omogenee. |
-| `66c2fa5` | **Fase D - Mappa Fullscreen** | `full_map_screen.dart`: pulsanti barra superiore traslucidi con blur frosted glass e chevron Cupertino. |
-| `715e7d1` | **Fase D - Scheda Mappa** | `scheda_mappa.dart`: scheda fluttuante con bordo hairline e ombra morbida diffusa, tab a pillola segmentata iOS. |
-| `361a1c6` | **Fase D - Riassunto** | `riassunto.dart`: card di riassunto con bordo sottile, tonalità pastello calma, tipografia SF Pro. |
-| `eae14bb` | **Fase D - Fermate Salvate** | `saved_stop_card.dart`: Inset Grouped card con separatori hairline e badge di stato puliti. |
-| `2366870` | **Fase D - Live Watch** | `live_watch_card.dart`: card radar in tempo reale stile iOS widget con pulsanti a pillola. |
-| `46a6828` | **Fase D - Line Tile** | `line_tile.dart`: accessorio disclosure chevron Cupertino per affordance iOS standard. |
-| `28efd6e` | **Fase E - Qualità e Lint** | Risoluzione di tutti i linter warnings e controllo di sincronia BuildContext. Analisi a 0 problemi. |
+- **Shadow Vocabulary (fallback iOS 17–25):** `0 2px 6px rgba(0,0,0,0.14)` per pulsanti circolari mappa; `0 3px 8px rgba(0,0,0,0.14)` per pillole flottanti; `0 5px 14px rgba(0,0,0,0.18)` per card `ActiveGuidanceOverlay`. Nessuna ombra sulle card dentro liste raggruppate.
+
+**The Single-Elevation Rule.** Un elemento usa o lo stacco tonale grouped o il materiale traslucido flottante, mai bordi spessi combinati con ombre pronunciate.
+
+## Shapes
+
+- **Angoli continui (`.continuous`)** su ogni rettangolo arrotondato: `6–8 pt` per `LineBadgeView`, `12–14 pt` per input e controlli secondari, `16 pt` per container raggruppati e card percorsi, `22 pt` per `ActiveGuidanceOverlay`, `26 pt` per la corona degli sheet.
+- **Capsule (`9999 pt`)** per CTA primari/secondari, chip filtro, `StatusPillView` e pillole contestuali su mappa.
+- **Cerchi perfetti (`44×44 pt`)** per tutti i controlli flottanti circolari su mappa.
+
+## Components
+
+- **Primary & Secondary Buttons (`DeviaToPrimaryButtonStyle`, `DeviaToSecondaryButtonStyle`):** CTA primari a pillola in `torino-yellow` con testo `brand-ink` (minHeight 44 pt, opacità 0.85 alla pressione); azioni secondarie su fondo neutro 16% con testo `.primary`.
+- **Line Badge (`LineBadgeView`):** badge arrotondato ad alto contrasto con icona mezzo (Metro/Tram), numero in SF Pro Rounded monospaced, triangolo di avviso se deviata e supporto Dynamic Type scalato.
+- **Status Pill (`StatusPillView`):** pillola compatta con fondo semantico al 14% di opacità, testo semantico e punto pulsante `LivePulseDot` (rispettoso di Reduce Motion) per gli stati in tempo reale.
+- **Active Line Map Chip (`activeLineContextPill`):** pillola Liquid Glass nella parte alta della mappa che mostra linea attiva, direzione, stato deviazione, switch direzione (44 pt), riapertura dettaglio e chiusura (44 pt).
+- **Active Guidance Overlay (`ActiveGuidanceOverlay`):** card Liquid Glass con morphing da pillola compressa a scheda espansa, swipe orizzontale isolato sul blocco istruzioni, chip tappe da 44 pt e conferma distruttiva sul tasto «Termina» prima dell'ultima tappa.
+- **Stop Suspension Card (`StopDetailContentView`):** banner rosso con finestra di validità, chip cliccabili delle linee sospese (anche in assenza di transiti) e suggerimento automatico della fermata aperta più vicina con distanza in linea d'aria.
+- **Home & Lock Screen Widgets (`DeviatoStopWidget`, `DeviatoGuidanceLiveActivity`):** widget palina sincronizzato con colori GTFS condivisi e Live Activity con barra di avanzamento tratta e icona `figure.walk` compatta in Dynamic Island.
+
+## Do's and Don'ts
+
+### Do:
+- **Do** garantire un'area toccabile minima di `44×44 pt` su ogni pulsante, chip, annotazione fermata e tasto chiusura (anche quando il visual interno è più compatto).
+- **Do** usare `DeviaToTheme.interactiveTint` (blu adattivo) per link e controlli di sistema, e `DeviaToPrimaryButtonStyle` (`torino-yellow` + `brand-ink`) per un solo CTA primario per viewport.
+- **Do** proteggere ogni animazione con `@Environment(\.accessibilityReduceMotion)` e raggruppare le righe composite con `.accessibilityElement(children: .combine)`.
+- **Do** usare linguaggio italiano chiaro per i pendolari e dichiarare sempre distanze *«in linea d'aria»*, assenza GPS o stato offline senza fallire in silenzio.
+- **Do** preservare la navigazione push con swipe-back dentro lo stesso `NavigationStack` tra fermate e linee.
+
+### Don't:
+- **Don't** impostare il Giallo Torino come `.tint` in Dark Mode né usare giallo come colore testo su sfondo chiaro.
+- **Don't** costruire bottom sheet manuali con altezze fisse in punti quando `.sheet` + `.presentationDetents` nativo offre Dynamic Type, fisica 120 Hz e scroll-handoff integrati.
+- **Don't** esporre sigle tecniche interne (`GTFS`, `Sideloadly`, `App Group`, bundle ID) nei messaggi primari all'utente.
+- **Don't** chiedere il permesso di localizzazione in `init()` all'avvio a freddo né mostrare «La tua posizione» quando il GPS è negato.
+- **Don't** terminare la guida live con un solo tocco non confermato a metà viaggio né duplicare il pulsante «Termina» sull'ultima tappa.
