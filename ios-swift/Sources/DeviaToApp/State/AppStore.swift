@@ -521,7 +521,7 @@ final class AppStore {
         var succeeded = false
         if let idx = try? await repository.loadLineIndex(forceRefresh: force) {
             self.lines = idx.lines
-            self.lineShortNameByRouteId = Dictionary(uniqueKeysWithValues: idx.lines.map { ($0.routeId, $0.shortName) })
+            self.lineShortNameByRouteId = Dictionary(idx.lines.map { ($0.routeId, $0.shortName) }, uniquingKeysWith: { first, _ in first })
             self.dataUpdatedAt = idx.generatedAt
             self.lastIndexFetchAt = Date()
             succeeded = true

@@ -460,8 +460,8 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         let cacheDir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: cacheDir) }
 
-        // 15 low-numbered lines (3..31) slightly farther from origin (~380m), PLUS high-numbered 75/ right at origin (~55m),
-        // transferring to 11 at Piazza Castello -> Porta Nuova.
+        // 15 low-numbered odd lines (3..31) slightly farther from origin (~380m), PLUS high-numbered 75/ right at origin (~55m),
+        // transferring to 12 at Piazza Castello -> Porta Nuova.
         var lineeArray: [[String: Any]] = []
         var dummyRoutes: [String] = []
         for idx in 1...15 {
@@ -470,7 +470,7 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
             dummyRoutes.append(rid)
             lineeArray.append(["id": rid, "nome": num, "lungo": "Dummy \(num)", "tipo": 3, "ordine": idx])
         }
-        lineeArray.append(["id": "11U", "nome": "11", "lungo": "Piazza Castello - Porta Nuova", "tipo": 3, "ordine": 20])
+        lineeArray.append(["id": "12U", "nome": "12", "lungo": "Piazza Castello - Porta Nuova", "tipo": 3, "ordine": 20])
         lineeArray.append(["id": "75BU", "nome": "75/", "lungo": "Corso Vercelli - Centro", "tipo": 3, "ordine": 30])
 
         let indice: [String: Any] = ["feed": "test-feed", "generato": "2026-12-29T10:00:00Z", "linee": lineeArray]
@@ -483,8 +483,8 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         let fermateDict: [String: [String: Any]] = [
             "O_75": ["c": "210", "n": "Corso Vercelli", "p": [45.0885, 7.6901], "l": [["75BU", 0]]],
             "O_LOW": ["c": "900", "n": "Fermata Lontana", "p": [45.0922, 7.6900], "l": dummyRoutes.map { [$0, 0] }],
-            "X_PC": ["c": "40", "n": "Piazza Castello", "p": [xferStopCoord.latitude, xferStopCoord.longitude], "l": [["75BU", 0], ["11U", 0]]],
-            "D_PN": ["c": "41", "n": "Porta Nuova", "p": [dest.latitude, dest.longitude], "l": [["11U", 0]]],
+            "X_PC": ["c": "40", "n": "Piazza Castello", "p": [xferStopCoord.latitude, xferStopCoord.longitude], "l": [["75BU", 0], ["12U", 0]]],
+            "D_PN": ["c": "41", "n": "Porta Nuova", "p": [dest.latitude, dest.longitude], "l": [["12U", 0]]],
         ]
         try writeFile(
             try JSONSerialization.data(withJSONObject: ["feed": "test-feed", "fermate": fermateDict]),
@@ -492,23 +492,23 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         )
 
         let p75 = PolylineCodec.encode([GeoCoordinate(latitude: 45.0885, longitude: 7.6901), xferStopCoord])
-        let p11 = PolylineCodec.encode([xferStopCoord, dest])
+        let p12 = PolylineCodec.encode([xferStopCoord, dest])
         let route75: [String: Any] = [
             "linea": ["id": "75BU", "nome": "75/", "tipo": 3],
             "fermate": ["O_75": fermateDict["O_75"]!, "X_PC": fermateDict["X_PC"]!],
             "percorsi": [["id": "75_0", "dir": 0, "capolinea": "Centro", "corse": 60, "punti": p75, "fermate": ["O_75", "X_PC"]]],
         ]
-        let route11: [String: Any] = [
-            "linea": ["id": "11U", "nome": "11", "tipo": 3],
+        let route12: [String: Any] = [
+            "linea": ["id": "12U", "nome": "12", "tipo": 3],
             "fermate": ["X_PC": fermateDict["X_PC"]!, "D_PN": fermateDict["D_PN"]!],
-            "percorsi": [["id": "11_0", "dir": 0, "capolinea": "Porta Nuova", "corse": 80, "punti": p11, "fermate": ["X_PC", "D_PN"]]],
+            "percorsi": [["id": "12_0", "dir": 0, "capolinea": "Porta Nuova", "corse": 80, "punti": p12, "fermate": ["X_PC", "D_PN"]]],
         ]
         try writeFile(try JSONSerialization.data(withJSONObject: route75), to: cacheDir.appendingPathComponent("percorsi/75BU.json"))
-        try writeFile(try JSONSerialization.data(withJSONObject: route11), to: cacheDir.appendingPathComponent("percorsi/11U.json"))
+        try writeFile(try JSONSerialization.data(withJSONObject: route12), to: cacheDir.appendingPathComponent("percorsi/12U.json"))
 
         let emptyStatus = Data("{\"avvisi\":[]}".utf8)
-        for rid in dummyRoutes + ["11U", "75BU"] {
-            if rid != "11U" && rid != "75BU" {
+        for rid in dummyRoutes + ["12U", "75BU"] {
+            if rid != "12U" && rid != "75BU" {
                 let pDummy = PolylineCodec.encode([GeoCoordinate(latitude: 45.0922, longitude: 7.6900), GeoCoordinate(latitude: 45.1010, longitude: 7.6900)])
                 let rDummy: [String: Any] = [
                     "linea": ["id": rid, "nome": rid.replacingOccurrences(of: "U", with: ""), "tipo": 3],
@@ -538,8 +538,8 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         )
 
         XCTAssertTrue(
-            options.contains(where: { $0.transitLegs.map { $0.line?.shortName } == ["75/", "11"] }),
-            "Fallback must find nearby 75/ -> 11 instead of cutting off after low-numbered lines"
+            options.contains(where: { $0.transitLegs.map { $0.line?.shortName } == ["75/", "12"] }),
+            "Fallback must find nearby 75/ -> 12 instead of cutting off after low-numbered lines"
         )
     }
 }

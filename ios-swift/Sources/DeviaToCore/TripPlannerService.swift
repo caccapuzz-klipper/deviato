@@ -288,7 +288,7 @@ public actor TripPlannerService {
             return []
         }
 
-        let linesById = Dictionary(uniqueKeysWithValues: lineIdx.lines.map { ($0.routeId, $0) })
+        let linesById = Dictionary(lineIdx.lines.map { ($0.routeId, $0) }, uniquingKeysWith: { first, _ in first })
         let walkRadius = preferLessWalking ? 450.0 : GTTConfig.defaultWalkRadiusMeters
 
         let nearOrigin = nearbyFallbackStops(
