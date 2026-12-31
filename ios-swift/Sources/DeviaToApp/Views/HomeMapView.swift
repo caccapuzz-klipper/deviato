@@ -30,6 +30,7 @@ struct HomeMapView: View {
     )
     @State private var refreshSpinCount = 0
     @State private var showStopGuidanceConfirm = false
+    @State private var dismissedStaleBanner = false
     @State private var selectedSheetDetent: PresentationDetent = .medium
     @ScaledMetric(relativeTo: .body) private var scaledCollapsedHeight: CGFloat = 104
 
@@ -104,6 +105,19 @@ struct HomeMapView: View {
                             actionLabel: "Riprova",
                             onAction: { Task { _ = await store.refreshIndex(force: true) } },
                             onDismiss: { store.lastRefreshFailed = false }
+                        )
+                        .padding(.horizontal, 14)
+                    } else if !dismissedStaleBanner, let staleMsg = store.staleDataBannerText {
+                        statusAlertBanner(
+                            icon: "clock.badge.exclamationmark",
+                            color: DeviaToTheme.statusTightAmber,
+                            message: staleMsg,
+                            actionLabel: "Aggiorna",
+                            onAction: {
+                                dismissedStaleBanner = false
+                                Task { _ = await store.refreshIndex(force: true) }
+                            },
+                            onDismiss: { dismissedStaleBanner = true }
                         )
                         .padding(.horizontal, 14)
                     }
@@ -690,8 +704,7 @@ struct HomeMapView: View {
         var byId: [String: MapStopMarkerItem] = [:]
         var order: [String] = []
         for shape in shapes {
-            let scopedReports = lineStatus.reports(forShapeId: shape.shapeId)
-            let skipped = scopedReports.isEmpty ? lineStatus.allSkippedStopIds : lineStatus.skippedStopIds(forShapeId: shape.shapeId)
+            let skipped = lineStatus.skippedStopIds(forShapeId: shape.shapeId)
             for stop in shape.stops {
                 let isSkipped = skipped.contains(stop.id)
                 if let existing = byId[stop.id] {
@@ -712,7 +725,42 @@ struct HomeMapView: View {
         Map(position: $cameraPosition, scope: mapScope) {
             UserAnnotation()
 
-            if let trip = store.guidance?.option ?? store.selectedTripOption {
+            if let overlay = store.inspectedDepartureOverlay {
+                if overlay.shape.points.count >= 2 {
+                    MapPolyline(coordinates: overlay.shape.points.map(\.clCoordinate))
+                        .stroke(
+                            overlay.color,
+                            style: StrokeStyle(lineWidth: 6, lineCap: .round, lineJoin: .round)
+                        )
+                }
+
+                ForEach(overlay.shape.stops) { stop in
+                    if stop.id != overlay.boardingStop.id {
+                        let isSkipped = overlay.skippedStopIds.contains(stop.id)
+                        Annotation(stop.cleanName, coordinate: stop.coordinate.clCoordinate) {
+                            Circle()
+                                .fill(isSkipped ? DeviaToTheme.statusAlertRed : Color(.systemBackground))
+                                .frame(width: isSkipped ? 10 : 8, height: isSkipped ? 10 : 8)
+                                .overlay(
+                                    Circle().stroke(isSkipped ? .white : overlay.color, lineWidth: 2)
+                                )
+                        }
+                        .annotationTitles(.hidden)
+                    }
+                }
+
+                Annotation(overlay.boardingStop.cleanName, coordinate: overlay.boardingStop.coordinate.clCoordinate, anchor: .bottom) {
+                    VStack(spacing: 0) {
+                        Image(systemName: "mappin.circle.fill")
+                            .font(.title)
+                            .foregroundStyle(DeviaToTheme.statusAlertRed)
+                            .background(Circle().fill(.white).padding(4))
+                            .shadow(color: .black.opacity(0.3), radius: 4, y: 2)
+                    }
+                    .accessibilityLabel("Fermata di salita \(overlay.boardingStop.cleanName)")
+                }
+                .annotationTitles(.hidden)
+            } else if let trip = store.guidance?.option ?? store.selectedTripOption {
                 ForEach(store.fullRouteBackgroundLines) { line in
                     MapPolyline(coordinates: line.coordinates)
                         .stroke(
@@ -747,6 +795,25 @@ struct HomeMapView: View {
                 }
                 ForEach(filteredReports(lineStatus, shapes: shapes)) { report in
                     deviationReportPolyline(report)
+                }
+                ForEach(deduplicatedStopsAlongDeviation(for: lineStatus, shapes: shapes)) { stop in
+                    Annotation(stop.cleanName, coordinate: stop.coordinate.clCoordinate) {
+                        Button {
+                            store.activeModal = .stop(stop)
+                        } label: {
+                            Circle()
+                                .fill(Color(.systemBackground))
+                                .frame(width: 11, height: 11)
+                                .overlay(
+                                    Circle().stroke(DeviaToTheme.statusAlertRed, lineWidth: 2.5)
+                                )
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Fermata lungo la deviazione: \(stop.cleanName)")
+                    }
+                    .annotationTitles(.hidden)
                 }
                 ForEach(deduplicatedMapStops(for: lineStatus, shapes: shapes)) { item in
                     Annotation(item.stop.cleanName, coordinate: item.stop.coordinate.clCoordinate) {
@@ -903,6 +970,20 @@ struct HomeMapView: View {
         return scoped.isEmpty ? status.reports : scoped
     }
 
+    private func deduplicatedStopsAlongDeviation(for status: LineStatus, shapes: [RouteShape]) -> [TransitStop] {
+        let regularIds = Set(shapes.flatMap(\.stops).map(\.id))
+        var seen = Set<String>()
+        var out: [TransitStop] = []
+        for report in filteredReports(status, shapes: shapes) {
+            for stop in report.stopsAlongDeviation where !regularIds.contains(stop.id) {
+                if seen.insert(stop.id).inserted {
+                    out.append(stop)
+                }
+            }
+        }
+        return out
+    }
+
     private func regionFitting(_ coords: [GeoCoordinate], forGuidance: Bool = false) -> MapCameraPosition {
         if coords.count == 1 {
             return .region(
@@ -953,6 +1034,9 @@ private struct HomeModalRouterView: View {
                 .environment(store)
         case .tripPlanner:
             TripPlannerSheet()
+                .environment(store)
+        case .qrScanner:
+            StopQRScannerSheet()
                 .environment(store)
         case .settings:
             MenuAndSettingsSheet()
@@ -1090,6 +1174,19 @@ private struct HomeSheetRootView: View {
                 .accessibilityLabel("Cerca fermata, luogo o destinazione")
 
                 Button {
+                    store.openQRScanner()
+                } label: {
+                    Image(systemName: "qrcode.viewfinder")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 44, height: 44)
+                        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Scansiona QR code della palina GTT")
+
+                Button {
                     store.activeModal = .tripPlanner
                 } label: {
                     Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
@@ -1144,6 +1241,12 @@ private struct HomeSheetRootView: View {
 
     private var favoritesList: some View {
         List {
+            if !store.upcomingStrikes.isEmpty {
+                Section {
+                    StrikeBannerRow(strikes: store.upcomingStrikes)
+                }
+            }
+
             if store.favoritePlaces.isEmpty && store.favoriteStops.isEmpty && store.savedLines.isEmpty && store.savedJourneys.isEmpty {
                 Section {
                     emptyFavoritesCard
@@ -1735,6 +1838,92 @@ private struct HomeSheetRootView: View {
                 )
             }
         }
+    }
+}
+
+// MARK: - MIT Strikes Banner (`scioperi.json`)
+
+private struct StrikeBannerRow: View {
+    let strikes: [StrikeNotice]
+    @State private var isExpanded = false
+
+    private var hasOngoing: Bool {
+        strikes.contains { $0.isOngoing() }
+    }
+
+    private var accent: Color {
+        hasOngoing ? DeviaToTheme.statusAlertRed : DeviaToTheme.statusTightAmber
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.snappy(duration: 0.22)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "megaphone.fill")
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hasOngoing ? "Sciopero in corso oggi" : "Sciopero previsto nei prossimi giorni")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        if let first = strikes.first {
+                            Text("\(first.dateRangeLabel) · \(first.unions.isEmpty ? first.sector : first.unions)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                Divider()
+                ForEach(strikes) { strike in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(strike.dateRangeLabel)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(accent)
+                            if !strike.modality.isEmpty {
+                                Text("· \(strike.modality)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        if !strike.unions.isEmpty {
+                            Text(strike.unions)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary)
+                        }
+                        if !strike.category.isEmpty {
+                            Text(strike.category)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let notes = strike.notes, !notes.isEmpty {
+                            Text(notes)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                Text("Fonte: Ministero delle Infrastrutture e dei Trasporti")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 #endif

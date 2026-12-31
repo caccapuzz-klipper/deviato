@@ -57,6 +57,8 @@
     <true/>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>DeviaTo usa la tua posizione per mostrarti le fermate GTT vicine e calcolare il percorso migliore.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>DeviaTo usa la fotocamera per inquadrare il QR code sulle paline GTT e aprire subito passaggi e deviazioni della fermata.</string>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UISupportedInterfaceOrientations</key>

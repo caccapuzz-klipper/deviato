@@ -93,6 +93,19 @@ struct PlaceSearchListView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Cancella testo ricerca")
+                } else if savingFavoritePreset == nil {
+                    Button {
+                        isSearchFocused = false
+                        store.openQRScanner()
+                    } label: {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(DeviaToTheme.interactiveTint)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Scansiona QR code della palina GTT")
                 }
             }
             .padding(.horizontal, 12)
@@ -230,10 +243,12 @@ struct PlaceSearchListView: View {
                 }
 
                 if isQueryEmpty && savingFavoritePreset != nil {
+                    let presetName = savingFavoritePreset ?? "Preferito"
+                    let promptText = isWidgetMode
+                        ? "Cerca una fermata GTT (per nome o numero palina) e toccala per mostrarla nel Widget Home."
+                        : "Cerca l'indirizzo (es. Corso Regina Margherita 191) e toccalo per salvarlo come «\(presetName)»."
                     Section {
-                        Text(isWidgetMode
-                             ? "Cerca una fermata GTT (per nome o numero palina) e toccala per mostrarla nel Widget Home."
-                             : "Cerca l'indirizzo (es. Corso Regina Margherita 191) e toccalo per salvarlo come «\(savingFavoritePreset ?? "Preferito")».")
+                        Text(promptText)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -323,7 +338,7 @@ struct PlaceSearchListView: View {
                                                         .font(.caption)
                                                         .foregroundStyle(.secondary)
                                                 }
-                                                let previewLines = Array(Set(item.passages.map(\.routeId))).prefix(4)
+                                                let previewLines = previewLineNames(for: item.stop, passages: item.passages)
                                                 if !previewLines.isEmpty {
                                                     Text("· \(previewLines.joined(separator: ", "))")
                                                         .font(.caption)
@@ -394,17 +409,31 @@ struct PlaceSearchListView: View {
             matchingStops = []
             return
         }
+        let effectiveQuery = GTTStopQRParser.extractStopCode(from: trimmed) ?? trimmed
         let index = store.stopIndex
         let coord = store.userCoordinate
         stopSearchTask = Task {
             try? await Task.sleep(for: .milliseconds(110))
             guard !Task.isCancelled else { return }
             let results = await Task.detached(priority: .userInitiated) {
-                index.search(query: trimmed, near: coord, limit: 10)
+                index.search(query: effectiveQuery, near: coord, limit: 10)
             }.value
             guard !Task.isCancelled else { return }
             matchingStops = results
         }
+    }
+
+    private func previewLineNames(for stop: TransitStop, passages: [RoutePassage]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for p in passages {
+            let display = store.displayShortName(forRouteId: p.routeId)
+            if seen.insert(display).inserted {
+                result.append(display)
+                if result.count >= 4 { break }
+            }
+        }
+        return result
     }
 
     private func pickAndDismissKeyboard(_ selection: PlaceSelection) {
@@ -496,6 +525,8 @@ private enum PlannerNavRoute: Hashable {
     case pickOrigin
     case pickDestination
     case tripDetail(String)
+    case legDepartures(optionId: String, legId: String, transitIndex: Int)
+    case departureRun(runId: String, transitIndex: Int, isMetroStatic: Bool)
 }
 
 struct TripPlannerSheet: View {
@@ -504,10 +535,12 @@ struct TripPlannerSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openURL) private var openURL
     @State private var navPath: [PlannerNavRoute] = []
+    @State private var activeDeparturesBoard: LegDeparturesBoard?
     @State private var swapCount = 0
     @State private var showDeparturePicker = false
     @State private var draftDepartureDate = Date()
     @State private var draftDepartureDayOffset = 0
+    @State private var draftTimeMode: QueryTimeMode = .departAt
 
     private var isOutOfTurinArea: Bool {
         if let o = store.originPlace, !o.coordinate.isInTurinSearchArea { return true }
@@ -518,10 +551,12 @@ struct TripPlannerSheet: View {
     private var departureChipLabel: String {
         guard let custom = store.plannedDepartureDate else { return "Parti ora" }
         let cal = Calendar.current
+        let hhmm = TimeFormatterUtil.hhmm(custom)
+        let prefix = store.queryTimeMode == .arriveBy ? "Arriva entro" : "Parti"
         if cal.isDateInTomorrow(custom) {
-            return "Domani \(TimeFormatterUtil.hhmm(custom))"
+            return "\(prefix) dom \(hhmm)"
         }
-        return "Parti \(TimeFormatterUtil.hhmm(custom))"
+        return "\(prefix) \(hhmm)"
     }
 
     private var isPlanningFarFuture: Bool {
@@ -572,11 +607,13 @@ struct TripPlannerSheet: View {
                                     let base = store.plannedDepartureDate ?? Date()
                                     draftDepartureDate = base
                                     draftDepartureDayOffset = Calendar.current.isDateInTomorrow(base) ? 1 : 0
+                                    draftTimeMode = store.queryTimeMode == .arriveBy ? .arriveBy : .departAt
                                     showDeparturePicker = true
                                 }
                                 if store.plannedDepartureDate != nil {
                                     Button {
                                         store.plannedDepartureDate = nil
+                                        store.queryTimeMode = .departNow
                                         Task { await store.computeTrips() }
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
@@ -596,6 +633,15 @@ struct TripPlannerSheet: View {
                                 isSelected: store.preferLessWalking
                             ) {
                                 store.preferLessWalking.toggle()
+                                Task { await store.computeTrips() }
+                            }
+
+                            plannerFilterChip(
+                                title: "Evita deviazioni",
+                                icon: "exclamationmark.triangle",
+                                isSelected: store.avoidDeviations
+                            ) {
+                                store.avoidDeviations.toggle()
                                 Task { await store.computeTrips() }
                             }
 
@@ -701,22 +747,80 @@ struct TripPlannerSheet: View {
                     }
                 case .tripDetail(let optionId):
                     if let option = store.plannedOptions.first(where: { $0.id == optionId }) {
-                        TripDetailGoogleMapsView(option: option) {
-                            store.startGuidance(with: option)
-                        }
+                        TripDetailGoogleMapsView(
+                            option: option,
+                            onStartGuidance: {
+                                store.startGuidance(with: option)
+                            },
+                            onOpenDepartures: { leg, tIdx in
+                                navPath.append(.legDepartures(optionId: option.id, legId: leg.id, transitIndex: tIdx))
+                            }
+                        )
                     } else {
                         Text("Percorso non più disponibile")
+                            .foregroundStyle(.secondary)
+                    }
+                case .legDepartures(let optionId, let legId, let transitIndex):
+                    if let option = store.plannedOptions.first(where: { $0.id == optionId }),
+                       let leg = option.legs.first(where: { $0.id == legId }) {
+                        let legRefDate: Date = transitIndex > 0
+                            ? (leg.transferCheck?.estimatedArrivalAtTransfer ?? leg.scheduledDeparture ?? (store.plannedDepartureDate ?? Date()))
+                            : (store.plannedDepartureDate ?? Date())
+                        LegDeparturesListView(
+                            leg: leg,
+                            transitIndex: transitIndex,
+                            referenceDate: legRefDate,
+                            onSelectRun: { board, run in
+                                activeDeparturesBoard = board
+                                navPath.append(.departureRun(runId: run.id, transitIndex: transitIndex, isMetroStatic: leg.isMetroStatic))
+                            }
+                        )
+                    } else {
+                        Text("Partenze non disponibili")
+                            .foregroundStyle(.secondary)
+                    }
+                case .departureRun(let runId, let transitIndex, let isMetroStatic):
+                    if let board = activeDeparturesBoard {
+                        DepartureTripScheduleView(
+                            board: board,
+                            initialRunId: runId,
+                            legColor: DeviaToTheme.tripLegColor(transitIndex: transitIndex, line: board.line, hasDeviation: !board.reports.isEmpty).color,
+                            isMetroStatic: isMetroStatic
+                        )
+                    } else {
+                        Text("Corsa non più disponibile")
                             .foregroundStyle(.secondary)
                     }
                 }
             }
         }
-        .presentationDetents([.fraction(0.62), .large])
+        .presentationDetents([.fraction(0.24), .fraction(0.62), .large])
         .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.62)))
         .presentationDragIndicator(.visible)
+        .onChange(of: navPath) { _, newPath in
+            let isInspectingDepartures = newPath.contains { route in
+                switch route {
+                case .legDepartures, .departureRun: return true
+                default: return false
+                }
+            }
+            if !isInspectingDepartures {
+                store.clearInspectedDepartureOverlay()
+            }
+        }
+        .onDisappear {
+            store.clearInspectedDepartureOverlay()
+        }
         .sheet(isPresented: $showDeparturePicker) {
             NavigationStack {
                 VStack(spacing: 16) {
+                    Picker("Modalità orario", selection: $draftTimeMode) {
+                        Text("Parti alle").tag(QueryTimeMode.departAt)
+                        Text("Arriva entro").tag(QueryTimeMode.arriveBy)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 16)
+
                     Picker("Giorno di partenza", selection: $draftDepartureDayOffset) {
                         Text("Oggi").tag(0)
                         Text("Domani").tag(1)
@@ -725,7 +829,7 @@ struct TripPlannerSheet: View {
                     .padding(.horizontal, 16)
 
                     DatePicker(
-                        "Orario di partenza",
+                        draftTimeMode == .arriveBy ? "Orario di arrivo" : "Orario di partenza",
                         selection: $draftDepartureDate,
                         displayedComponents: [.hourAndMinute]
                     )
@@ -735,6 +839,7 @@ struct TripPlannerSheet: View {
                     HStack(spacing: 10) {
                         Button("Parti adesso") {
                             store.plannedDepartureDate = nil
+                            store.queryTimeMode = .departNow
                             showDeparturePicker = false
                             Task { await store.computeTrips() }
                         }
@@ -748,6 +853,7 @@ struct TripPlannerSheet: View {
                             comps.hour = hm.hour
                             comps.minute = hm.minute
                             store.plannedDepartureDate = cal.date(from: comps) ?? draftDepartureDate
+                            store.queryTimeMode = draftTimeMode
                             showDeparturePicker = false
                             Task { await store.computeTrips() }
                         }
@@ -756,7 +862,7 @@ struct TripPlannerSheet: View {
                     .padding(.horizontal, 16)
                 }
                 .padding(.vertical, 12)
-                .navigationTitle("Orario partenza")
+                .navigationTitle(draftTimeMode == .arriveBy ? "Arriva entro" : "Orario partenza")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -764,7 +870,7 @@ struct TripPlannerSheet: View {
                     }
                 }
             }
-            .presentationDetents([.height(380)])
+            .presentationDetents([.height(420)])
             .presentationDragIndicator(.visible)
         }
     }
@@ -944,8 +1050,11 @@ struct TripDetailGoogleMapsView: View {
     @Environment(AppStore.self) private var store
     let option: TripOption
     let onStartGuidance: () -> Void
+    let onOpenDepartures: (TripLeg, Int) -> Void
     @State private var startFeedback = 0
     @State private var bookmarkFeedback = 0
+    @State private var expandedStopLegIds: Set<String> = []
+    @State private var intermediateStopsByLegId: [String: [TransitStop]] = [:]
 
     private var originLabel: String {
         store.originPlace?.name ?? option.legs.first?.fromStop?.cleanName ?? option.legs.first?.fromName ?? "Partenza"
@@ -992,10 +1101,13 @@ struct TripDetailGoogleMapsView: View {
                                         .foregroundStyle(.tertiary)
                                 }
                                 let legColor = DeviaToTheme.tripLegColor(transitIndex: idx, line: leg.line, hasDeviation: leg.hasDeviation).color
+                                let badgeLabel = leg.alternativeLines.count > 1
+                                    ? leg.alternativeLines.prefix(3).map(\.shortName).joined(separator: " / ")
+                                    : (leg.line?.shortName ?? "?")
                                 HStack(spacing: 4) {
                                     Image(systemName: leg.line?.isMetro == true ? "tram.fill.tunnel" : (leg.line?.isTram == true ? "lightrail.fill" : "bus.fill"))
                                         .font(.caption2.weight(.bold))
-                                    Text(leg.line?.shortName ?? "?")
+                                    Text(badgeLabel)
                                         .font(.caption.weight(.heavy))
                                         .monospacedDigit()
                                     if leg.hasDeviation {
@@ -1194,17 +1306,73 @@ struct TripDetailGoogleMapsView: View {
                 HStack(spacing: 6) {
                     if leg.isRealtime && !leg.isMetroStatic {
                         LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 5)
-                        Text("Live")
+                        Text(legDepartureStatusText(leg))
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(DeviaToTheme.statusLiveGreen)
                     } else {
-                        Text(leg.isMetroStatic ? "Orario programmato (Metro)" : "Orario programmato")
+                        Text(legDepartureStatusText(leg))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Text("· \(leg.stopCount) \(leg.stopCount == 1 ? "fermata" : "fermate") (\(leg.durationMinutes) min)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    onOpenDepartures(leg, transitIndex)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        Text(alsoDeparturesLabel(for: leg))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 10)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    toggleIntermediateStops(for: leg)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: expandedStopLegIds.contains(leg.id) ? "chevron.up" : "chevron.down")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(.secondary)
+                        Text("\(leg.stopCount) \(leg.stopCount == 1 ? "fermata" : "fermate") (\(leg.rideMinutes) min)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(minHeight: 28, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if expandedStopLegIds.contains(leg.id),
+                   let midStops = intermediateStopsByLegId[leg.id],
+                   !midStops.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(midStops) { stop in
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(color.opacity(0.6))
+                                    .frame(width: 5, height: 5)
+                                Text(stop.cleanName)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                    .padding(.leading, 4)
+                    .padding(.vertical, 2)
                 }
 
                 if leg.hasDeviation {
@@ -1248,6 +1416,80 @@ struct TripDetailGoogleMapsView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
     }
+
+    private func legDepartureStatusText(_ leg: TripLeg) -> String {
+        if leg.noUpcomingDeparture && !leg.isMetroStatic && leg.upcomingDepartures.isEmpty {
+            return "Nessun passaggio rilevato"
+        }
+        let prefix = (leg.isRealtime && !leg.isMetroStatic)
+            ? "In orario"
+            : (leg.isMetroStatic ? "Programmato (Metro)" : "Programmato")
+        guard let dep = leg.scheduledDeparture else { return prefix }
+        let mins = Int(floor(dep.timeIntervalSinceNow / 60.0))
+        if mins <= 0 { return "\(prefix) · adesso" }
+        if mins < 60 { return "\(prefix) · tra \(mins) min" }
+        return prefix
+    }
+
+    private func alsoDeparturesLabel(for leg: TripLeg) -> String {
+        let extras = leg.upcomingDepartures.filter { !$0.isSelected }
+        guard !extras.isEmpty else {
+            return "Vedi tutte le partenze"
+        }
+        let firstTwo = Array(extras.prefix(2))
+        let allUnderHour = firstTwo.allSatisfy { item in
+            guard let d = item.departureDate else { return false }
+            let m = Int(floor(d.timeIntervalSinceNow / 60.0))
+            return m >= 0 && m < 60
+        }
+        if allUnderHour {
+            let minsList = firstTwo.compactMap { item -> String? in
+                guard let d = item.departureDate else { return nil }
+                return "\(max(0, Int(floor(d.timeIntervalSinceNow / 60.0)))) min"
+            }
+            if minsList.count == 2 {
+                return "Anche tra \(minsList[0]) e \(minsList[1])"
+            } else if let one = minsList.first {
+                return "Anche tra \(one)"
+            }
+        }
+        let times = firstTwo.map(\.timeLabel)
+        if times.count == 2 {
+            return "Anche alle \(times[0]) e \(times[1])"
+        }
+        return "Anche alle \(times[0])"
+    }
+
+    private func toggleIntermediateStops(for leg: TripLeg) {
+        if expandedStopLegIds.contains(leg.id) {
+            expandedStopLegIds.remove(leg.id)
+            return
+        }
+        expandedStopLegIds.insert(leg.id)
+        if intermediateStopsByLegId[leg.id] != nil { return }
+        guard let line = leg.line,
+              let fromStop = leg.fromStop,
+              let toStop = leg.toStop else { return }
+
+        Task {
+            let shapes = (try? await store.repository.loadShapes(routeId: line.routeId)) ?? []
+            let matched = shapes.first { shape in
+                (leg.directionId == nil || shape.directionId == leg.directionId) &&
+                shape.stops.contains(where: { $0.id == fromStop.id }) &&
+                shape.stops.contains(where: { $0.id == toStop.id })
+            } ?? shapes.first { shape in
+                shape.stops.contains(where: { $0.id == fromStop.id }) &&
+                shape.stops.contains(where: { $0.id == toStop.id })
+            }
+            guard let matched,
+                  let oIdx = matched.stops.firstIndex(where: { $0.id == fromStop.id }),
+                  let dIdx = matched.stops.firstIndex(where: { $0.id == toStop.id }),
+                  oIdx + 1 < dIdx else {
+                return
+            }
+            intermediateStopsByLegId[leg.id] = Array(matched.stops[(oIdx + 1)..<dIdx])
+        }
+    }
 }
 
 private struct TripOptionCardView: View {
@@ -1265,7 +1507,7 @@ private struct TripOptionCardView: View {
 
     private func countdownText(for leg: TripLeg) -> String {
         guard let dep = leg.scheduledDeparture else { return "" }
-        let mins = Int(ceil(dep.timeIntervalSinceNow / 60.0))
+        let mins = Int(floor(dep.timeIntervalSinceNow / 60.0))
         if mins <= 0 { return " (adesso)" }
         if mins == 1 { return " (tra 1 min)" }
         if mins <= 45 { return " (tra \(mins) min)" }
@@ -1281,7 +1523,9 @@ private struct TripOptionCardView: View {
                     .monospacedDigit()
                     .contentTransition(.numericText())
                     .lineLimit(1)
-                if isLiveOption {
+                if option.transitLegs.isEmpty {
+                    StatusPillView(label: "A piedi", color: DeviaToTheme.statusLiveGreen, icon: "figure.walk")
+                } else if isLiveOption {
                     StatusPillView(label: "Live", color: DeviaToTheme.statusLiveGreen, pulse: true)
                 } else {
                     StatusPillView(label: "Programmato", color: DeviaToTheme.routeOutboundBlue, icon: "clock")
@@ -1306,29 +1550,45 @@ private struct TripOptionCardView: View {
             // Route leg sequence badges colored to match the map
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(Array(option.transitLegs.enumerated()), id: \.element.id) { idx, leg in
-                        if idx > 0 {
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.tertiary)
-                        }
-                        let legColor = DeviaToTheme.tripLegColor(transitIndex: idx, line: leg.line, hasDeviation: leg.hasDeviation).color
+                    if option.transitLegs.isEmpty {
                         HStack(spacing: 4) {
-                            Image(systemName: leg.line?.isMetro == true ? "tram.fill.tunnel" : (leg.line?.isTram == true ? "lightrail.fill" : "bus.fill"))
+                            Image(systemName: "figure.walk")
                                 .font(.caption2.weight(.bold))
-                            Text(leg.line?.shortName ?? "?")
+                            Text("A piedi")
                                 .font(.footnote.weight(.heavy))
-                                .monospacedDigit()
-                            if leg.hasDeviation {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.caption2.weight(.bold))
-                                    .foregroundStyle(DeviaToTheme.brandAccent)
-                            }
                         }
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(legColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .background(DeviaToTheme.statusLiveGreen, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    } else {
+                        ForEach(Array(option.transitLegs.enumerated()), id: \.element.id) { idx, leg in
+                            if idx > 0 {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            let legColor = DeviaToTheme.tripLegColor(transitIndex: idx, line: leg.line, hasDeviation: leg.hasDeviation).color
+                            let badgeLabel = leg.alternativeLines.count > 1
+                                ? leg.alternativeLines.prefix(3).map(\.shortName).joined(separator: " / ")
+                                : (leg.line?.shortName ?? "?")
+                            HStack(spacing: 4) {
+                                Image(systemName: leg.line?.isMetro == true ? "tram.fill.tunnel" : (leg.line?.isTram == true ? "lightrail.fill" : "bus.fill"))
+                                    .font(.caption2.weight(.bold))
+                                Text(badgeLabel)
+                                    .font(.footnote.weight(.heavy))
+                                    .monospacedDigit()
+                                if leg.hasDeviation {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.caption2.weight(.bold))
+                                        .foregroundStyle(DeviaToTheme.brandAccent)
+                                }
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(legColor, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
                     }
                 }
             }
@@ -1350,6 +1610,15 @@ private struct TripOptionCardView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
+                }
+
+                let extraDepartures = first.upcomingDepartures.filter { !$0.isSelected }
+                if !extraDepartures.isEmpty {
+                    UpcomingDeparturesRowView(
+                        departures: extraDepartures,
+                        isMetroStatic: first.isMetroStatic,
+                        style: .compact
+                    )
                 }
             }
 
@@ -1400,6 +1669,118 @@ private struct TripOptionCardView: View {
         .accessibilityElement(children: .contain)
         .accessibilityHint("Tocca per mostrare questo percorso sulla mappa")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct UpcomingDeparturesRowView: View {
+    enum Style {
+        case compact
+        case detailed
+    }
+
+    let departures: [UpcomingDeparture]
+    let isMetroStatic: Bool
+    let style: Style
+
+    private func countdownLabel(for dep: UpcomingDeparture) -> String? {
+        guard let date = dep.departureDate else { return nil }
+        let mins = Int(floor(date.timeIntervalSinceNow / 60.0))
+        if mins <= 0 { return "adesso" }
+        if mins == 1 { return "1 min" }
+        if mins <= 45 { return "\(mins) min" }
+        return nil
+    }
+
+    var body: some View {
+        switch style {
+        case .compact:
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    Text("Prossimi:")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    ForEach(Array(departures.prefix(4))) { dep in
+                        let isLive = dep.isRealtime && !isMetroStatic
+                        HStack(spacing: 3) {
+                            Image(systemName: isLive ? "dot.radiowaves.right" : "clock")
+                                .font(.system(size: 9, weight: .bold))
+                            Text(dep.timeLabel)
+                                .font(.caption2.weight(isLive ? .bold : .medium))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(
+                            (isLive ? DeviaToTheme.statusLiveGreen.opacity(0.12) : Color(.tertiarySystemGroupedBackground)),
+                            in: Capsule()
+                        )
+                    }
+                }
+            }
+        case .detailed:
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Prossime partenze")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    if !isMetroStatic && departures.contains(where: \.isRealtime) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "dot.radiowaves.right")
+                                .font(.system(size: 9, weight: .bold))
+                            Text("Live")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(DeviaToTheme.statusLiveGreen)
+                    }
+                    if isMetroStatic || departures.contains(where: { !$0.isRealtime }) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text("Programmato")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(departures.prefix(5))) { dep in
+                            let isLive = dep.isRealtime && !isMetroStatic
+                            let eta = countdownLabel(for: dep)
+                            HStack(spacing: 4) {
+                                Image(systemName: isLive ? "dot.radiowaves.right" : "clock")
+                                    .font(.caption2.weight(.bold))
+                                Text(dep.timeLabel)
+                                    .font(.caption.weight(.bold))
+                                    .monospacedDigit()
+                                if let eta {
+                                    Text("· \(eta)")
+                                        .font(.caption2)
+                                }
+                            }
+                            .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : (dep.isSelected ? .primary : .secondary))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(
+                                (isLive ? DeviaToTheme.statusLiveGreen.opacity(0.12) : Color(.secondarySystemGroupedBackground)),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(
+                                        dep.isSelected ? (isLive ? DeviaToTheme.statusLiveGreen : DeviaToTheme.interactiveTint) : Color.clear,
+                                        lineWidth: 1.5
+                                    )
+                            )
+                        }
+                    }
+                }
+            }
+            .padding(.top, 2)
+        }
     }
 }
 #endif

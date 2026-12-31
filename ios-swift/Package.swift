@@ -39,6 +39,7 @@ let package = Package(
             ],
             linkerSettings: [
                 .linkedLibrary("z"),
+                .linkedFramework("AVFoundation", .when(platforms: [.iOS])),
                 .linkedFramework("SwiftUI", .when(platforms: [.iOS])),
                 .linkedFramework("MapKit", .when(platforms: [.iOS])),
                 .linkedFramework("CoreLocation", .when(platforms: [.iOS])),
@@ -53,6 +54,7 @@ let package = Package(
             path: "Sources/DeviatoWidget",
             linkerSettings: [
                 .linkedLibrary("z"),
+                .linkedFramework("AVFoundation", .when(platforms: [.iOS])),
                 .linkedFramework("SwiftUI", .when(platforms: [.iOS])),
                 .linkedFramework("WidgetKit", .when(platforms: [.iOS])),
                 .linkedFramework("ActivityKit", .when(platforms: [.iOS])),

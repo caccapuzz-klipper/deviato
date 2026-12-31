@@ -55,6 +55,33 @@ void main() {
 
       final pLontano = const PassaggioArrivo(orario: '21:30', isRealtime: false);
       expect(pLontano.etichettaTempo(rif1), equals('21:30'));
+
+      // Rollover mezzanotte all'indietro: alle 00:05 "23:58" è -7 min nel passato.
+      final rifDopoMezzanotte = DateTime(2026, 10, 16, 0, 5);
+      final pPrimaMezzanotte = const PassaggioArrivo(orario: '23:58', isRealtime: false);
+      expect(pPrimaMezzanotte.minutiMancanti(rifDopoMezzanotte), equals(-7));
+    });
+
+    test('deduplica 1-a-1 RT/PR eliminando duplicati alternati e PR già passati', () {
+      final source = TripUpdatesGttSource();
+      const jsonStr = '''
+      [
+        {
+          "Linea": "67",
+          "Direzione": "MONCALIERI",
+          "PassaggiRT": ["23:51", "00:24"],
+          "PassaggiPR": ["23:49", "23:54", "00:28"]
+        }
+      ]
+      ''';
+      final parsed = source.parseJsonTransiti(
+        jsonStr,
+        stopCode: '39',
+        now: DateTime(2026, 12, 29, 23, 49, 50),
+      );
+      final p = parsed.linee.first.passaggi;
+      expect(p.map((e) => e.orario).toList(), equals(['23:51', '00:24']));
+      expect(p.map((e) => e.isRealtime).toList(), equals([true, true]));
     });
 
     test('gestisce risposte vuote o malformate senza andare in crash', () {

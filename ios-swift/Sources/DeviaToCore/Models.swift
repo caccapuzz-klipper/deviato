@@ -68,17 +68,33 @@ public enum RouteKeyNormalizer {
         return normalize(c) == normalize(t)
     }
 
-    /// Checks whether a live arrival direction string is compatible with an expected headsign.
-    public static func isDirectionCompatible(arrivalDirection: String, expectedHeadsign: String?) -> Bool {
+    /// Checks whether a live arrival direction string (or short direction) is compatible with an expected headsign.
+    public static func isDirectionCompatible(
+        arrivalDirection: String,
+        arrivalShortDirection: String? = nil,
+        expectedHeadsign: String?
+    ) -> Bool {
         guard let expected = expectedHeadsign?.trimmingCharacters(in: .whitespacesAndNewlines),
               !expected.isEmpty else {
             return true
         }
-        let arrTokens = tokenize(arrivalDirection)
+        if singleDirectionMatches(arrivalDirection, expected: expected) {
+            return true
+        }
+        if let short = arrivalShortDirection?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !short.isEmpty,
+           singleDirectionMatches(short, expected: expected) {
+            return true
+        }
+        return false
+    }
+
+    private static func singleDirectionMatches(_ candidate: String, expected: String) -> Bool {
+        let arrTokens = tokenize(candidate)
         let expTokens = tokenize(expected)
         if arrTokens.isEmpty || expTokens.isEmpty { return true }
         if !arrTokens.isDisjoint(with: expTokens) { return true }
-        let arrLow = arrivalDirection.lowercased()
+        let arrLow = candidate.lowercased()
         let expLow = expected.lowercased()
         return arrLow.contains(expLow) || expLow.contains(arrLow)
     }
@@ -354,6 +370,7 @@ public struct LineDeviationReport: Sendable, Codable, Identifiable, Equatable {
     public let notice: DeviationNotice
     public let deviatedGeometry: [GeoCoordinate]?
     public let skippedStopIds: Set<String>
+    public let stopsAlongDeviation: [TransitStop]
 
     public var id: String { "\(shapeId)|\(notice.id)" }
 
@@ -362,13 +379,15 @@ public struct LineDeviationReport: Sendable, Codable, Identifiable, Equatable {
         confidence: String,
         notice: DeviationNotice,
         deviatedGeometry: [GeoCoordinate]? = nil,
-        skippedStopIds: Set<String> = []
+        skippedStopIds: Set<String> = [],
+        stopsAlongDeviation: [TransitStop] = []
     ) {
         self.shapeId = shapeId
         self.confidence = confidence
         self.notice = notice
         self.deviatedGeometry = deviatedGeometry
         self.skippedStopIds = skippedStopIds
+        self.stopsAlongDeviation = stopsAlongDeviation
     }
 }
 
@@ -385,21 +404,27 @@ public struct LineStatus: Sendable, Equatable {
         self.checkedAt = checkedAt
     }
 
-    public var hasActiveDeviation: Bool { !reports.isEmpty }
+    /// Non-expired reports at the given timestamp (`validUntil == nil || validUntil >= now`).
+    public func activeReports(at now: Date = Date()) -> [LineDeviationReport] {
+        reports.filter { ($0.notice.validUntil ?? .distantFuture) >= now }
+    }
+
+    public var hasActiveDeviation: Bool { !activeReports().isEmpty }
 
     public var allSkippedStopIds: Set<String> {
-        reports.reduce(into: Set<String>()) { $0.formUnion($1.skippedStopIds) }
+        activeReports().reduce(into: Set<String>()) { $0.formUnion($1.skippedStopIds) }
     }
 
-    /// Reports scoped to a specific route shape (direction), falling back to all reports if none match by shapeId.
-    public func reports(forShapeId shapeId: String?) -> [LineDeviationReport] {
-        guard let shapeId, !shapeId.isEmpty else { return reports }
-        return reports.filter { $0.shapeId == shapeId }
+    /// Reports scoped to a specific route shape (direction), including global empty-shapeId notices, excluding expired ones.
+    public func reports(forShapeId shapeId: String?, at now: Date = Date()) -> [LineDeviationReport] {
+        let active = activeReports(at: now)
+        guard let shapeId, !shapeId.isEmpty else { return active }
+        return active.filter { $0.shapeId == shapeId || $0.shapeId.isEmpty }
     }
 
-    /// Skipped stop IDs scoped to a specific route shape (direction).
-    public func skippedStopIds(forShapeId shapeId: String?) -> Set<String> {
-        reports(forShapeId: shapeId).reduce(into: Set<String>()) { $0.formUnion($1.skippedStopIds) }
+    /// Skipped stop IDs scoped to a specific route shape (direction), excluding expired notices.
+    public func skippedStopIds(forShapeId shapeId: String?, at now: Date = Date()) -> Set<String> {
+        reports(forShapeId: shapeId, at: now).reduce(into: Set<String>()) { $0.formUnion($1.skippedStopIds) }
     }
 
     public func mainShape(directionId: Int) -> RouteShape? {
@@ -413,8 +438,7 @@ public struct LineStatus: Sendable, Equatable {
         guard let shape = shapes.first(where: { $0.shapeId == shapeId }) ?? shapes.first else {
             return []
         }
-        let scopedReports = reports(forShapeId: shape.shapeId)
-        let skipped = scopedReports.isEmpty ? allSkippedStopIds : skippedStopIds(forShapeId: shape.shapeId)
+        let skipped = skippedStopIds(forShapeId: shape.shapeId)
         guard !skipped.isEmpty else { return [] }
 
         var segments: [ClosureSegment] = []
@@ -463,8 +487,7 @@ public struct LineStatus: Sendable, Equatable {
 
         var best: AlternativeStopSuggestion?
         for shape in candidateShapes {
-            let scopedReports = reports(forShapeId: shape.shapeId)
-            let skipped = scopedReports.isEmpty ? allSkippedStopIds : skippedStopIds(forShapeId: shape.shapeId)
+            let skipped = skippedStopIds(forShapeId: shape.shapeId)
             for candidate in shape.stops where candidate.id != stop.id && !skipped.contains(candidate.id) {
                 let d = stop.coordinate.distance(to: candidate.coordinate)
                 if d <= 1_200.0 && (best == nil || d < best!.distanceMeters) {
@@ -481,12 +504,13 @@ public struct LineStatus: Sendable, Equatable {
 
     /// Earliest end date (or validity window) across active reports affecting a stop or direction.
     public func validityWindow(forStopId stopId: String? = nil) -> String? {
+        let active = activeReports()
         let relevant: [LineDeviationReport]
         if let stopId {
-            let matching = reports.filter { $0.skippedStopIds.contains(stopId) }
-            relevant = matching.isEmpty ? reports : matching
+            let matching = active.filter { $0.skippedStopIds.contains(stopId) }
+            relevant = matching.isEmpty ? active : matching
         } else {
-            relevant = reports
+            relevant = active
         }
         for report in relevant {
             if let window = TimeFormatterUtil.shortValidityWindow(
@@ -683,9 +707,13 @@ public struct StopArrival: Sendable, Codable, Equatable, Hashable {
 
     public func date(relativeTo reference: Date, calendar: Calendar = .current) -> Date? {
         let parts = orario.split(separator: ":")
-        guard parts.count >= 2,
-              let hour = Int(parts[0]),
-              let minute = Int(parts[1]) else {
+        guard parts.count >= 2 else { return nil }
+        let hourDigits = parts[0].prefix(while: \.isNumber)
+        let minuteDigits = parts[1].prefix(while: \.isNumber)
+        guard !hourDigits.isEmpty,
+              !minuteDigits.isEmpty,
+              let hour = Int(hourDigits),
+              let minute = Int(minuteDigits) else {
             return nil
         }
         var comps = calendar.dateComponents([.year, .month, .day], from: reference)
@@ -697,6 +725,8 @@ public struct StopArrival: Sendable, Codable, Equatable, Hashable {
             target = calendar.date(byAdding: .day, value: hour / 24, to: target) ?? target
         } else if target < reference.addingTimeInterval(-2 * 3600) {
             target = calendar.date(byAdding: .day, value: 1, to: target) ?? target
+        } else if target > reference.addingTimeInterval(12 * 3600) {
+            target = calendar.date(byAdding: .day, value: -1, to: target) ?? target
         }
         return target
     }
@@ -805,9 +835,135 @@ public struct TransferConnectionCheck: Sendable, Equatable {
     }
 }
 
+public struct UpcomingDeparture: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let timeLabel: String
+    public let departureDate: Date?
+    public let isRealtime: Bool
+    public let isSelected: Bool
+
+    public init(
+        id: String? = nil,
+        timeLabel: String,
+        departureDate: Date? = nil,
+        isRealtime: Bool,
+        isSelected: Bool = false
+    ) {
+        self.id = id ?? "\(timeLabel)-\(isRealtime ? "rt" : "pr")-\(isSelected ? "sel" : "alt")"
+        self.timeLabel = timeLabel
+        self.departureDate = departureDate
+        self.isRealtime = isRealtime
+        self.isSelected = isSelected
+    }
+}
+
+public struct DepartureStopTime: Sendable, Identifiable, Equatable {
+    public let id: String
+    public let stop: TransitStop
+    public let stopIndex: Int
+    public let scheduledTime: Date
+    public let timeLabel: String
+    public let isRealtime: Bool
+    public let isBoardingStop: Bool
+    public let isBeforeBoarding: Bool
+    public let isSkipped: Bool
+
+    public init(
+        id: String? = nil,
+        stop: TransitStop,
+        stopIndex: Int,
+        scheduledTime: Date,
+        timeLabel: String,
+        isRealtime: Bool,
+        isBoardingStop: Bool,
+        isBeforeBoarding: Bool,
+        isSkipped: Bool
+    ) {
+        self.id = id ?? "\(stopIndex)-\(stop.id)"
+        self.stop = stop
+        self.stopIndex = stopIndex
+        self.scheduledTime = scheduledTime
+        self.timeLabel = timeLabel
+        self.isRealtime = isRealtime
+        self.isBoardingStop = isBoardingStop
+        self.isBeforeBoarding = isBeforeBoarding
+        self.isSkipped = isSkipped
+    }
+}
+
+public struct ScheduledDepartureRun: Sendable, Identifiable, Equatable {
+    public let id: String
+    public let departureDate: Date
+    public let timeLabel: String
+    public let isRealtime: Bool
+    public let headsign: String
+    public let stops: [DepartureStopTime]
+
+    public init(
+        id: String,
+        departureDate: Date,
+        timeLabel: String,
+        isRealtime: Bool,
+        headsign: String,
+        stops: [DepartureStopTime]
+    ) {
+        self.id = id
+        self.departureDate = departureDate
+        self.timeLabel = timeLabel
+        self.isRealtime = isRealtime
+        self.headsign = headsign
+        self.stops = stops
+    }
+}
+
+public struct LegDeparturesBoard: Sendable, Equatable {
+    public let line: TransitLine
+    public let boardingStop: TransitStop
+    public let directionId: Int
+    public let headsign: String
+    public let shape: RouteShape?
+    public let reports: [LineDeviationReport]
+    public let skippedStopIds: Set<String>
+    public let runs: [ScheduledDepartureRun]
+
+    public init(
+        line: TransitLine,
+        boardingStop: TransitStop,
+        directionId: Int,
+        headsign: String,
+        shape: RouteShape?,
+        reports: [LineDeviationReport],
+        skippedStopIds: Set<String>,
+        runs: [ScheduledDepartureRun]
+    ) {
+        self.line = line
+        self.boardingStop = boardingStop
+        self.directionId = directionId
+        self.headsign = headsign
+        self.shape = shape
+        self.reports = reports
+        self.skippedStopIds = skippedStopIds
+        self.runs = runs
+    }
+}
+
 public enum TripLegType: String, Sendable, Codable, Equatable {
     case walk
     case transit
+}
+
+public enum QueryTimeMode: String, Sendable, CaseIterable, Codable {
+    case departNow
+    case departAt
+    case arriveBy
+
+    public var title: String {
+        switch self {
+        case .departNow: return "Parti ora"
+        case .departAt: return "Parti alle"
+        case .arriveBy: return "Arriva entro"
+        }
+    }
 }
 
 public struct TripLeg: Sendable, Identifiable, Equatable {
@@ -818,6 +974,7 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
     public let fromStop: TransitStop?
     public let toStop: TransitStop?
     public let line: TransitLine?
+    public let alternativeLines: [TransitLine]
     public let directionId: Int?
     public let headsign: String?
     public let points: [GeoCoordinate]
@@ -829,12 +986,14 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
     public let departureTimeLabel: String?
     public let stopCount: Int
     public let isRealtime: Bool
+    public let realtimeDelaySeconds: Int?
     public let isMetroStatic: Bool
     public let hasDeviation: Bool
     public let hasSkippedStop: Bool
     public let deviationSummary: String?
     public let noUpcomingDeparture: Bool
     public let transferCheck: TransferConnectionCheck?
+    public let upcomingDepartures: [UpcomingDeparture]
 
     public init(
         id: String = UUID().uuidString,
@@ -844,6 +1003,7 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
         fromStop: TransitStop? = nil,
         toStop: TransitStop? = nil,
         line: TransitLine? = nil,
+        alternativeLines: [TransitLine] = [],
         directionId: Int? = nil,
         headsign: String? = nil,
         points: [GeoCoordinate],
@@ -855,12 +1015,14 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
         departureTimeLabel: String? = nil,
         stopCount: Int = 0,
         isRealtime: Bool = false,
+        realtimeDelaySeconds: Int? = nil,
         isMetroStatic: Bool = false,
         hasDeviation: Bool = false,
         hasSkippedStop: Bool = false,
         deviationSummary: String? = nil,
         noUpcomingDeparture: Bool = false,
-        transferCheck: TransferConnectionCheck? = nil
+        transferCheck: TransferConnectionCheck? = nil,
+        upcomingDepartures: [UpcomingDeparture] = []
     ) {
         self.id = id
         self.type = type
@@ -869,6 +1031,7 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
         self.fromStop = fromStop
         self.toStop = toStop
         self.line = line
+        self.alternativeLines = alternativeLines.isEmpty ? (line.map { [$0] } ?? []) : alternativeLines
         self.directionId = directionId
         self.headsign = headsign
         self.points = points
@@ -880,16 +1043,22 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
         self.departureTimeLabel = departureTimeLabel
         self.stopCount = stopCount
         self.isRealtime = isRealtime
+        self.realtimeDelaySeconds = realtimeDelaySeconds
         self.isMetroStatic = isMetroStatic
         self.hasDeviation = hasDeviation
         self.hasSkippedStop = hasSkippedStop
         self.deviationSummary = deviationSummary
         self.noUpcomingDeparture = noUpcomingDeparture
         self.transferCheck = transferCheck
+        self.upcomingDepartures = upcomingDepartures
     }
 
     public var durationMinutes: Int {
         max(1, Int((Double(durationSeconds) / 60.0).rounded()))
+    }
+
+    public var rideMinutes: Int {
+        max(1, Int((Double(rideSeconds) / 60.0).rounded()))
     }
 
     /// Pure in-vehicle ride time excluding wait at stop.
@@ -905,17 +1074,20 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
 
     public func updating(
         points: [GeoCoordinate]? = nil,
+        alternativeLines: [TransitLine]? = nil,
         durationSeconds: Int? = nil,
         waitSeconds: Int? = nil,
         scheduledDeparture: Date? = nil,
         scheduledArrival: Date? = nil,
         departureTimeLabel: String? = nil,
         isRealtime: Bool? = nil,
+        realtimeDelaySeconds: Int? = nil,
         hasDeviation: Bool? = nil,
         hasSkippedStop: Bool? = nil,
         deviationSummary: String? = nil,
         noUpcomingDeparture: Bool? = nil,
-        transferCheck: TransferConnectionCheck? = nil
+        transferCheck: TransferConnectionCheck? = nil,
+        upcomingDepartures: [UpcomingDeparture]? = nil
     ) -> TripLeg {
         TripLeg(
             id: id,
@@ -925,6 +1097,7 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
             fromStop: fromStop,
             toStop: toStop,
             line: line,
+            alternativeLines: alternativeLines ?? self.alternativeLines,
             directionId: directionId,
             headsign: headsign,
             points: points ?? self.points,
@@ -936,12 +1109,14 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
             departureTimeLabel: departureTimeLabel ?? self.departureTimeLabel,
             stopCount: stopCount,
             isRealtime: isRealtime ?? self.isRealtime,
+            realtimeDelaySeconds: realtimeDelaySeconds ?? self.realtimeDelaySeconds,
             isMetroStatic: isMetroStatic,
             hasDeviation: hasDeviation ?? self.hasDeviation,
             hasSkippedStop: hasSkippedStop ?? self.hasSkippedStop,
             deviationSummary: deviationSummary ?? self.deviationSummary,
             noUpcomingDeparture: noUpcomingDeparture ?? self.noUpcomingDeparture,
-            transferCheck: transferCheck ?? self.transferCheck
+            transferCheck: transferCheck ?? self.transferCheck,
+            upcomingDepartures: upcomingDepartures ?? self.upcomingDepartures
         )
     }
 }

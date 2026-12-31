@@ -20,6 +20,26 @@ class PassaggioArrivo {
   /// falso se si tratta dell'orario pianificato da orario statico.
   final bool isRealtime;
 
+  DateTime? parseData(DateTime oraRif) {
+    final parti = orario.split(':');
+    if (parti.length < 2) return null;
+    final hStr = RegExp(r'^\d+').stringMatch(parti[0].trim());
+    final mStr = RegExp(r'^\d+').stringMatch(parti[1].trim());
+    final h = hStr == null ? null : int.tryParse(hStr);
+    final m = mStr == null ? null : int.tryParse(mStr);
+    if (h == null || m == null) return null;
+
+    var arrivo = DateTime(oraRif.year, oraRif.month, oraRif.day, h % 24, m);
+    if (h >= 24) {
+      arrivo = arrivo.add(Duration(days: h ~/ 24));
+    } else if (arrivo.isBefore(oraRif.subtract(const Duration(hours: 2)))) {
+      arrivo = arrivo.add(const Duration(days: 1));
+    } else if (arrivo.isAfter(oraRif.add(const Duration(hours: 12)))) {
+      arrivo = arrivo.subtract(const Duration(days: 1));
+    }
+    return arrivo;
+  }
+
   /// Minuti mancanti rispetto a [oraRif].
   ///
   /// Restituisce la differenza in minuti:
@@ -27,17 +47,8 @@ class PassaggioArrivo {
   /// - > 0: minuti attesi
   /// - null: se l'orario non è valido
   int? minutiMancanti(DateTime oraRif) {
-    final parti = orario.split(':');
-    if (parti.length < 2) return null;
-    final h = int.tryParse(parti[0]);
-    final m = int.tryParse(parti[1]);
-    if (h == null || m == null) return null;
-
-    var arrivo = DateTime(oraRif.year, oraRif.month, oraRif.day, h, m);
-    // Se l'orario è già passato di oltre 2 ore (es. mezzanotte), può essere del giorno dopo
-    if (arrivo.isBefore(oraRif.subtract(const Duration(hours: 2)))) {
-      arrivo = arrivo.add(const Duration(days: 1));
-    }
+    final arrivo = parseData(oraRif);
+    if (arrivo == null) return null;
     return arrivo.difference(oraRif).inMinutes;
   }
 
@@ -220,25 +231,91 @@ class TripUpdatesGttSource {
         }
       }
 
-      // Unione e dedublicazione:
-      // I passaggi RT hanno priorità. Se un orario pianificato è già coperto
-      // dal tempo reale, o vicino ad esso, mostriamo il tempo reale.
-      final passaggi = <PassaggioArrivo>[];
-      final visti = <String>{};
+      // Unione e deduplicazione 1-a-1 greedy tra PassaggiRT e PassaggiPR:
+      // se `now` è passato esplicitamente, scarta anche i PR già trascorsi (>30s) e gli RT >60s nel passato.
+      final filterPast = now != null;
+      final rtCutoff = lettoIl.subtract(const Duration(seconds: 60));
+      final prCutoff = lettoIl.subtract(const Duration(seconds: 30));
 
+      final seenRt = <String>{};
+      final keptRt = <({String orario, DateTime? date})>[];
       for (final rt in rtList) {
-        if (visti.add(rt)) {
-          passaggi.add(PassaggioArrivo(orario: rt, isRealtime: true));
+        if (!seenRt.add(rt)) continue;
+        final d = PassaggioArrivo(orario: rt, isRealtime: true).parseData(lettoIl);
+        if (filterPast && d != null && d.isBefore(rtCutoff)) continue;
+        keptRt.add((orario: rt, date: d));
+      }
+
+      final seenPr = <String>{};
+      final keptPr = <({String orario, DateTime? date})>[];
+      for (final pr in prList) {
+        if (!seenPr.add(pr)) continue;
+        final d = PassaggioArrivo(orario: pr, isRealtime: false).parseData(lettoIl);
+        if (filterPast && d != null && d.isBefore(prCutoff)) continue;
+        keptPr.add((orario: pr, date: d));
+      }
+
+      final sortedPrDates = [
+        for (final p in keptPr)
+          if (p.date != null) p.date!,
+      ]..sort();
+      double? minGapMin;
+      for (var i = 1; i < sortedPrDates.length; i++) {
+        final gap = sortedPrDates[i].difference(sortedPrDates[i - 1]).inSeconds / 60.0;
+        if (gap >= 2.0) {
+          minGapMin = minGapMin == null ? gap : (gap < minGapMin ? gap : minGapMin);
         }
       }
-      for (final pr in prList) {
-        if (visti.add(pr)) {
-          passaggi.add(PassaggioArrivo(orario: pr, isRealtime: false));
+      final toleranceSec = ((minGapMin == null
+              ? 10.0
+              : (minGapMin * 0.6).clamp(4.0, 12.0)) *
+          60.0)
+          .round();
+
+      final pairs = <({int rtIdx, int prIdx, int deltaSec})>[];
+      for (var r = 0; r < keptRt.length; r++) {
+        for (var p = 0; p < keptPr.length; p++) {
+          if (keptRt[r].orario == keptPr[p].orario) {
+            pairs.add((rtIdx: r, prIdx: p, deltaSec: 0));
+          } else if (keptRt[r].date != null && keptPr[p].date != null) {
+            final delta = keptRt[r].date!.difference(keptPr[p].date!).inSeconds.abs();
+            if (delta <= toleranceSec) {
+              pairs.add((rtIdx: r, prIdx: p, deltaSec: delta));
+            }
+          }
+        }
+      }
+      pairs.sort((a, b) => a.deltaSec.compareTo(b.deltaSec));
+
+      final matchedRt = <int>{};
+      final consumedPr = <int>{};
+      for (final pair in pairs) {
+        if (!matchedRt.contains(pair.rtIdx) && !consumedPr.contains(pair.prIdx)) {
+          matchedRt.add(pair.rtIdx);
+          consumedPr.add(pair.prIdx);
         }
       }
 
-      // Ordina i passaggi per orario crescente
-      passaggi.sort((a, b) => a.orario.compareTo(b.orario));
+      final passaggi = <PassaggioArrivo>[];
+      for (final rt in keptRt) {
+        passaggi.add(PassaggioArrivo(orario: rt.orario, isRealtime: true));
+      }
+      for (var p = 0; p < keptPr.length; p++) {
+        if (!consumedPr.contains(p)) {
+          passaggi.add(PassaggioArrivo(orario: keptPr[p].orario, isRealtime: false));
+        }
+      }
+
+      // Ordina i passaggi per data effettiva crescente
+      passaggi.sort((a, b) {
+        final da = a.parseData(lettoIl);
+        final db = b.parseData(lettoIl);
+        if (da != null && db != null && da != db) {
+          return da.compareTo(db);
+        }
+        if (a.isRealtime != b.isRealtime) return a.isRealtime ? -1 : 1;
+        return a.orario.compareTo(b.orario);
+      });
 
       linee.add(ArriviLinea(
         linea: linea,

@@ -1,0 +1,458 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import XCTest
+@testable import DeviaToCore
+
+private actor RecordingLiveClient: GTTLiveArrivalsFetching {
+    private(set) var requestedStops: [String] = []
+    let responses: [String: StopArrivalsResponse]
+
+    init(responses: [String: StopArrivalsResponse] = [:]) {
+        self.responses = responses
+    }
+
+    func fetchStopArrivals(stopCode: String, stopId: String?) async throws -> StopArrivalsResponse {
+        requestedStops.append(stopCode)
+        return responses[stopCode] ?? StopArrivalsResponse(stopCode: stopCode, stopId: stopId, lines: [])
+    }
+}
+
+private final class StubURLProtocol: URLProtocol {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        do {
+            let (resp, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+final class TripPlannerAndRepositoryFixesTests: XCTestCase {
+    private func makeTempDir() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("deviato_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func writeFile(_ data: Data, to url: URL, modifiedAt: Date? = nil) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url, options: .atomic)
+        if let modifiedAt {
+            try FileManager.default.setAttributes([.modificationDate: modifiedAt], ofItemAtPath: url.path)
+        }
+    }
+
+    private func makeMockSession(handler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data)) -> URLSession {
+        StubURLProtocol.handler = handler
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    func testFallbackFindsMetroInBothDirectionsEvenWith25CloserBusStopsAndSupportsPedestrianTransfer() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        // 1) indice.json with METROU (M1) and 15U (Bus)
+        let indice: [String: Any] = [
+            "feed": "test-feed",
+            "generato": "2026-12-29T10:00:00Z",
+            "linee": [
+                ["id": "METROU", "nome": "M1", "lungo": "Fermi - Bengasi", "tipo": 1, "ordine": 1],
+                ["id": "15U", "nome": "15", "lungo": "Sassi - Corbino", "tipo": 0, "ordine": 2],
+            ],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: indice), to: cacheDir.appendingPathComponent("indice.json"))
+
+        // 2) fermate.json:
+        // - Origin near (45.0715, 7.6656): 26 dummy bus stops closer than Metro Porta Susa (~850m south)
+        // - Dest near (45.0400, 7.6656): 26 dummy bus stops closer than Metro Lingotto (~850m north)
+        // - Plus Bus 15 stop S_BUS_START -> S_BUS_XFER (120m from M_PN!) so Bus 15 -> Metro M1 transfer is possible.
+        var fermateDict: [String: Any] = [:]
+        for i in 0..<26 {
+            fermateDict["BO_\(i)"] = [
+                "c": "BO\(i)",
+                "n": "Bus Origin \(i)",
+                "p": [45.0715 + Double(i) * 0.00003, 7.6656],
+                "l": [["15U", 0]],
+            ]
+            fermateDict["BD_\(i)"] = [
+                "c": "BD\(i)",
+                "n": "Bus Dest \(i)",
+                "p": [45.0400 - Double(i) * 0.00003, 7.6656],
+                "l": [["15U", 1]],
+            ]
+        }
+        // Metro stations ~850m from origin and dest (same stop_id serves both dir=0 and dir=1!)
+        fermateDict["M_PS"] = [
+            "c": "MPS",
+            "n": "METRO PORTA SUSA",
+            "p": [45.0638, 7.6656],
+            "l": [["METROU", 0], ["METROU", 1]],
+        ]
+        fermateDict["M_PN"] = [
+            "c": "MPN",
+            "n": "METRO PORTA NUOVA",
+            "p": [45.0560, 7.6656],
+            "l": [["METROU", 0], ["METROU", 1]],
+        ]
+        fermateDict["M_LIN"] = [
+            "c": "MLIN",
+            "n": "METRO LINGOTTO",
+            "p": [45.0476, 7.6656],
+            "l": [["METROU", 0], ["METROU", 1]],
+        ]
+        // Bus 15 transfer stop 120m away from M_PN
+        fermateDict["S_XFER"] = [
+            "c": "SX",
+            "n": "Porta Nuova FS",
+            "p": [45.0568, 7.6665],
+            "l": [["15U", 0]],
+        ]
+        let fermate: [String: Any] = ["feed": "test-feed", "fermate": fermateDict]
+        try writeFile(try JSONSerialization.data(withJSONObject: fermate), to: cacheDir.appendingPathComponent("fermate.json"))
+
+        // 3) percorsi/METROU.json: dir=0 Bengasi->Fermi (M_LIN -> M_PN -> M_PS), dir=1 Fermi->Bengasi (M_PS -> M_PN -> M_LIN)
+        let metroPoly0 = PolylineCodec.encode([
+            GeoCoordinate(latitude: 45.0476, longitude: 7.6656),
+            GeoCoordinate(latitude: 45.0560, longitude: 7.6656),
+            GeoCoordinate(latitude: 45.0638, longitude: 7.6656),
+        ])
+        let metroPoly1 = PolylineCodec.encode([
+            GeoCoordinate(latitude: 45.0638, longitude: 7.6656),
+            GeoCoordinate(latitude: 45.0560, longitude: 7.6656),
+            GeoCoordinate(latitude: 45.0476, longitude: 7.6656),
+        ])
+        let metroJSON: [String: Any] = [
+            "linea": ["id": "METROU", "nome": "M1", "tipo": 1],
+            "fermate": [
+                "M_LIN": fermateDict["M_LIN"]!,
+                "M_PN": fermateDict["M_PN"]!,
+                "M_PS": fermateDict["M_PS"]!,
+            ],
+            "percorsi": [
+                ["id": "M_0", "dir": 0, "capolinea": "FERMI", "corse": 100, "punti": metroPoly0, "fermate": ["M_LIN", "M_PN", "M_PS"]],
+                ["id": "M_1", "dir": 1, "capolinea": "BENGASI", "corse": 100, "punti": metroPoly1, "fermate": ["M_PS", "M_PN", "M_LIN"]],
+            ],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: metroJSON), to: cacheDir.appendingPathComponent("percorsi/METROU.json"))
+
+        // 4) percorsi/15U.json: dir=0 goes BO_0 -> S_XFER (no direct link to dest), so 15 -> M1 pedestrian transfer is required!
+        let busPoly0 = PolylineCodec.encode([
+            GeoCoordinate(latitude: 45.0715, longitude: 7.6656),
+            GeoCoordinate(latitude: 45.0568, longitude: 7.6665),
+        ])
+        let bus15JSON: [String: Any] = [
+            "linea": ["id": "15U", "nome": "15", "tipo": 0],
+            "fermate": [
+                "BO_0": fermateDict["BO_0"]!,
+                "S_XFER": fermateDict["S_XFER"]!,
+            ],
+            "percorsi": [
+                ["id": "15_0", "dir": 0, "capolinea": "PORTA NUOVA", "corse": 50, "punti": busPoly0, "fermate": ["BO_0", "S_XFER"]],
+            ],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: bus15JSON), to: cacheDir.appendingPathComponent("percorsi/15U.json"))
+        // Empty status files so network isn't hit
+        let emptyStatus = Data("{\"avvisi\":[]}".utf8)
+        try writeFile(emptyStatus, to: cacheDir.appendingPathComponent("stato/METROU.json"))
+        try writeFile(emptyStatus, to: cacheDir.appendingPathComponent("stato/15U.json"))
+
+        let deadSession = makeMockSession { _ in
+            (HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let repo = GTTDataRepository(
+            primaryBaseURL: URL(string: "https://example.com/v1/")!,
+            fallbackBaseURL: URL(string: "https://example.com/v1/")!,
+            cacheDirectory: cacheDir,
+            session: deadSession
+        )
+        let liveClient = RecordingLiveClient()
+        let planner = TripPlannerService(repository: repo, liveClient: liveClient)
+
+        let northOrigin = GeoCoordinate(latitude: 45.0715, longitude: 7.6656)
+        let southDest = GeoCoordinate(latitude: 45.0400, longitude: 7.6656)
+
+        // Direction 1 (towards Bengasi)
+        let dir1Options = await planner.planTrips(from: northOrigin, to: southDest, at: Date())
+        let m1Dir1 = dir1Options.first { $0.transitLegs.count == 1 && $0.transitLegs.first?.line?.shortName == "M1" }
+        XCTAssertNotNil(m1Dir1, "Metro M1 dir=1 (Bengasi) must appear even with 26 closer bus stops")
+        XCTAssertEqual(m1Dir1?.transitLegs.first?.stopCount, 2)
+
+        // Direction 0 (towards Fermi)
+        let dir0Options = await planner.planTrips(from: southDest, to: northOrigin, at: Date())
+        let m1Dir0 = dir0Options.first { $0.transitLegs.count == 1 && $0.transitLegs.first?.line?.shortName == "M1" }
+        XCTAssertNotNil(m1Dir0, "Metro M1 dir=0 (Fermi) must appear even with 26 closer bus stops")
+
+        // Pedestrian transfer Bus 15 -> Metro M1 (via S_XFER -> M_PN)
+        let busToMetro = dir1Options.first {
+            $0.transitLegs.map { $0.line?.shortName } == ["15", "M1"]
+        }
+        XCTAssertNotNil(busToMetro, "1-transfer Bus 15 -> Metro M1 via <=350m pedestrian transfer must be found")
+        XCTAssertEqual(busToMetro?.legs.filter { $0.type == .walk }.count, 3)
+
+        // Future query ("tomorrow") must NOT call live stop arrivals!
+        let tomorrow = Date().addingTimeInterval(24 * 3600)
+        let countBefore = await liveClient.requestedStops.count
+        let tomorrowOptions = await planner.planTrips(from: northOrigin, to: southDest, at: tomorrow)
+        XCTAssertFalse(tomorrowOptions.isEmpty)
+        let countAfter = await liveClient.requestedStops.count
+        XCTAssertEqual(countAfter, countBefore, "Future trip planning must skip live arrival calls")
+    }
+
+    func testPlannerPenalizesSkippedStopsAndScopesDeviationsToLegDirection() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        let indice: [String: Any] = [
+            "feed": "test-feed",
+            "generato": "2026-12-29T10:00:00Z",
+            "linee": [
+                ["id": "10U", "nome": "10", "tipo": 0, "ordine": 1],
+                ["id": "4U", "nome": "4", "tipo": 0, "ordine": 2],
+            ],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: indice), to: cacheDir.appendingPathComponent("indice.json"))
+
+        let fermate: [String: Any] = [
+            "feed": "test-feed",
+            "fermate": [
+                "S_O": ["c": "1", "n": "Orig", "p": [45.0700, 7.6800], "l": [["10U", 0], ["4U", 0]]],
+                "S_D": ["c": "2", "n": "Dest", "p": [45.0500, 7.6800], "l": [["10U", 0], ["4U", 0]]],
+            ],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: fermate), to: cacheDir.appendingPathComponent("fermate.json"))
+
+        let poly = PolylineCodec.encode([
+            GeoCoordinate(latitude: 45.0700, longitude: 7.6800),
+            GeoCoordinate(latitude: 45.0500, longitude: 7.6800),
+        ])
+        for (rid, short, s0, s1) in [("10U", "10", "10_0", "10_1"), ("4U", "4", "4_0", "4_1")] {
+            let routeJSON: [String: Any] = [
+                "linea": ["id": rid, "nome": short, "tipo": 0],
+                "fermate": [
+                    "S_O": ["c": "1", "n": "Orig", "p": [45.0700, 7.6800]],
+                    "S_D": ["c": "2", "n": "Dest", "p": [45.0500, 7.6800]],
+                ],
+                "percorsi": [
+                    ["id": s0, "dir": 0, "capolinea": "SUD", "corse": 50, "punti": poly, "fermate": ["S_O", "S_D"]],
+                    ["id": s1, "dir": 1, "capolinea": "NORD", "corse": 50, "punti": poly, "fermate": ["S_D", "S_O"]],
+                ],
+            ]
+            try writeFile(try JSONSerialization.data(withJSONObject: routeJSON), to: cacheDir.appendingPathComponent("percorsi/\(rid).json"))
+        }
+
+        // Line 10 has S_O skipped on dir=0 (10_0). Line 4 only has deviation on dir=1 (4_1), NOT dir=0 (4_0)!
+        let status10: [String: Any] = [
+            "avvisi": [[
+                "percorso": "10_0",
+                "avviso": ["id": "n10", "testo": "S_O chiusa", "al": "2099-01-01T00:00:00Z"],
+                "impatto": ["fermate": [["id": "S_O", "stato": "skipped"]]],
+            ]],
+        ]
+        let status4: [String: Any] = [
+            "avvisi": [[
+                "percorso": "4_1",
+                "avviso": ["id": "n4", "testo": "Deviazione solo ritorno", "al": "2099-01-01T00:00:00Z"],
+                "impatto": ["fermate": [["id": "S_O", "stato": "skipped"]]],
+            ]],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: status10), to: cacheDir.appendingPathComponent("stato/10U.json"))
+        try writeFile(try JSONSerialization.data(withJSONObject: status4), to: cacheDir.appendingPathComponent("stato/4U.json"))
+
+        let deadSession = makeMockSession { _ in
+            (HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let repo = GTTDataRepository(
+            primaryBaseURL: URL(string: "https://example.com/v1/")!,
+            fallbackBaseURL: URL(string: "https://example.com/v1/")!,
+            cacheDirectory: cacheDir,
+            session: deadSession
+        )
+        let planner = TripPlannerService(repository: repo, liveClient: RecordingLiveClient())
+        let options = await planner.planTrips(
+            from: GeoCoordinate(latitude: 45.0700, longitude: 7.6800),
+            to: GeoCoordinate(latitude: 45.0500, longitude: 7.6800),
+            at: Date().addingTimeInterval(3600)
+        )
+
+        XCTAssertEqual(options.count, 2)
+        // Line 4 (clean on dir=0) must rank first; Line 10 (skipped stop on dir=0) must be penalized +35 min.
+        XCTAssertEqual(options[0].transitLegs.first?.line?.shortName, "4")
+        XCTAssertFalse(options[0].hasAnyDeviation, "Deviation on dir=1 must NOT bleed onto dir=0 leg")
+        XCTAssertEqual(options[1].transitLegs.first?.line?.shortName, "10")
+        XCTAssertTrue(options[1].hasSkippedStop)
+        XCTAssertGreaterThan(options[1].scoreMinutes, options[0].scoreMinutes + 30.0)
+    }
+
+    func testLineStatusFiltersExpiredNoticesAndDoesNotBleedAcrossDirections() {
+        let line = TransitLine(routeId: "68U", shortName: "68")
+        let s0StopA = TransitStop(id: "A", name: "Stop A", coordinate: .turinCenter)
+        let s0StopB = TransitStop(id: "B", name: "Stop B", coordinate: .turinCenter)
+        let shape0 = RouteShape(shapeId: "S_0", routeId: "68U", directionId: 0, headsign: "Andata", tripCount: 50, points: [], stops: [s0StopA, s0StopB])
+        let shape1 = RouteShape(shapeId: "S_1", routeId: "68U", directionId: 1, headsign: "Ritorno", tripCount: 50, points: [], stops: [s0StopB, s0StopA])
+
+        let activeNotice = DeviationNotice(
+            id: "act",
+            source: "alerts",
+            text: "Attivo su andata",
+            validUntil: Date().addingTimeInterval(3600)
+        )
+        let expiredNotice = DeviationNotice(
+            id: "exp",
+            source: "alerts",
+            text: "Scaduto su ritorno",
+            validUntil: Date().addingTimeInterval(-3600)
+        )
+        let status = LineStatus(
+            line: line,
+            shapes: [shape0, shape1],
+            reports: [
+                LineDeviationReport(shapeId: "S_0", confidence: "verificato", notice: activeNotice, skippedStopIds: ["A"]),
+                LineDeviationReport(shapeId: "S_1", confidence: "verificato", notice: expiredNotice, skippedStopIds: ["B"]),
+            ]
+        )
+
+        XCTAssertEqual(status.activeReports().map(\.notice.id), ["act"])
+        XCTAssertEqual(status.skippedStopIds(forShapeId: "S_0"), ["A"])
+        XCTAssertTrue(status.skippedStopIds(forShapeId: "S_1").isEmpty, "Expired notice and S_0 stops must NOT bleed onto S_1")
+        XCTAssertTrue(status.closureSegments(forShapeId: "S_1").isEmpty, "closureSegments must NOT fall back to allSkippedStopIds")
+    }
+
+    func testRepositoryDiskCacheTTLAndDecompressedTimetableFallback() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        // Put an expired stato/4U.json (modified 20 min ago, TTL is 10 min) on disk.
+        let oldJSON = Data("{\"avvisi\":[{\"percorso\":\"P0\",\"avviso\":{\"id\":\"old\",\"testo\":\"Old\"}}]}".utf8)
+        let newJSON = Data("{\"avvisi\":[]}".utf8)
+        try writeFile(
+            oldJSON,
+            to: cacheDir.appendingPathComponent("stato/4U.json"),
+            modifiedAt: Date().addingTimeInterval(-20 * 60)
+        )
+        // Put already-decompressed JSON into orari.bin.gz (simulating transparent CDN/URLSession gunzip).
+        let rawTimetableJSON = Data("{\"stops\":[],\"patterns\":[],\"footpaths\":[]}".utf8)
+        try writeFile(rawTimetableJSON, to: cacheDir.appendingPathComponent("orari.bin.gz"))
+
+        // Also cache percorso/4U.json
+        let routeJSON = Data("{\"linea\":{\"id\":\"4U\",\"nome\":\"4\"},\"fermate\":{},\"percorsi\":[{\"id\":\"P0\",\"dir\":0,\"capolinea\":\"FALCHERA\",\"corse\":10,\"punti\":\"\",\"fermate\":[]}]}".utf8)
+        try writeFile(routeJSON, to: cacheDir.appendingPathComponent("percorsi/4U.json"))
+
+        let session = makeMockSession { req in
+            if req.url?.path.hasSuffix("stato/4U.json") == true {
+                return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, newJSON)
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let repo = GTTDataRepository(
+            primaryBaseURL: URL(string: "https://example.com/v1/")!,
+            fallbackBaseURL: URL(string: "https://example.com/v1/")!,
+            cacheDirectory: cacheDir,
+            session: session
+        )
+
+        let line4 = TransitLine(routeId: "4U", shortName: "4")
+        let status = try await repo.loadLineStatus(line: line4, forceRefresh: false)
+        XCTAssertTrue(status.reports.isEmpty, "Expired disk cache for stato/4U.json must trigger network refresh")
+
+        let bundle = await repo.loadTimetable(forceRefresh: false)
+        XCTAssertNotNil(bundle, "loadTimetable must accept already-decompressed JSON payloads without gzip magic bytes")
+    }
+
+    func testFallbackBuildsTwoTransferBusMetroBusRoute() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        let indice: [String: Any] = [
+            "feed": "test-feed",
+            "generato": "2026-12-29T10:00:00Z",
+            "linee": [
+                ["id": "METROU", "nome": "M1", "tipo": 1, "ordine": 1],
+                ["id": "15U", "nome": "15", "tipo": 0, "ordine": 2],
+                ["id": "68U", "nome": "68", "tipo": 3, "ordine": 3],
+            ],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: indice), to: cacheDir.appendingPathComponent("indice.json"))
+
+        // Bus 15: O_BUS (45.0900, 7.6400) -> H1_BUS (45.0750, 7.6600)
+        // Metro M1: H1_METRO (45.0758, 7.6610, ~120m from H1_BUS) -> H2_METRO (45.0550, 7.6750)
+        // Bus 68: H2_BUS (45.0542, 7.6762, ~130m from H2_METRO) -> D_BUS (45.0350, 7.6900)
+        let fermateDict: [String: [String: Any]] = [
+            "O_BUS": ["c": "1", "n": "Orig Bus 15", "p": [45.0900, 7.6400], "l": [["15U", 0]]],
+            "H1_BUS": ["c": "2", "n": "Hub1 Bus 15", "p": [45.0750, 7.6600], "l": [["15U", 0]]],
+            "H1_METRO": ["c": "M1", "n": "METRO HUB1", "p": [45.0758, 7.6610], "l": [["METROU", 0]]],
+            "H2_METRO": ["c": "M2", "n": "METRO HUB2", "p": [45.0550, 7.6750], "l": [["METROU", 0]]],
+            "H2_BUS": ["c": "3", "n": "Hub2 Bus 68", "p": [45.0542, 7.6762], "l": [["68U", 0]]],
+            "D_BUS": ["c": "4", "n": "Dest Bus 68", "p": [45.0350, 7.6900], "l": [["68U", 0]]],
+        ]
+        try writeFile(
+            try JSONSerialization.data(withJSONObject: ["feed": "test-feed", "fermate": fermateDict]),
+            to: cacheDir.appendingPathComponent("fermate.json")
+        )
+
+        let p15 = PolylineCodec.encode([GeoCoordinate(latitude: 45.0900, longitude: 7.6400), GeoCoordinate(latitude: 45.0750, longitude: 7.6600)])
+        let pM1 = PolylineCodec.encode([GeoCoordinate(latitude: 45.0758, longitude: 7.6610), GeoCoordinate(latitude: 45.0550, longitude: 7.6750)])
+        let p68 = PolylineCodec.encode([GeoCoordinate(latitude: 45.0542, longitude: 7.6762), GeoCoordinate(latitude: 45.0350, longitude: 7.6900)])
+
+        let route15: [String: Any] = [
+            "linea": ["id": "15U", "nome": "15", "tipo": 0],
+            "fermate": ["O_BUS": fermateDict["O_BUS"]!, "H1_BUS": fermateDict["H1_BUS"]!],
+            "percorsi": [["id": "15_0", "dir": 0, "capolinea": "H1", "corse": 50, "punti": p15, "fermate": ["O_BUS", "H1_BUS"]]],
+        ]
+        let routeM1: [String: Any] = [
+            "linea": ["id": "METROU", "nome": "M1", "tipo": 1],
+            "fermate": ["H1_METRO": fermateDict["H1_METRO"]!, "H2_METRO": fermateDict["H2_METRO"]!],
+            "percorsi": [["id": "M1_0", "dir": 0, "capolinea": "BENGASI", "corse": 100, "punti": pM1, "fermate": ["H1_METRO", "H2_METRO"]]],
+        ]
+        let route68: [String: Any] = [
+            "linea": ["id": "68U", "nome": "68", "tipo": 3],
+            "fermate": ["H2_BUS": fermateDict["H2_BUS"]!, "D_BUS": fermateDict["D_BUS"]!],
+            "percorsi": [["id": "68_0", "dir": 0, "capolinea": "SUD", "corse": 50, "punti": p68, "fermate": ["H2_BUS", "D_BUS"]]],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: route15), to: cacheDir.appendingPathComponent("percorsi/15U.json"))
+        try writeFile(try JSONSerialization.data(withJSONObject: routeM1), to: cacheDir.appendingPathComponent("percorsi/METROU.json"))
+        try writeFile(try JSONSerialization.data(withJSONObject: route68), to: cacheDir.appendingPathComponent("percorsi/68U.json"))
+
+        let emptyStatus = Data("{\"avvisi\":[]}".utf8)
+        try writeFile(emptyStatus, to: cacheDir.appendingPathComponent("stato/15U.json"))
+        try writeFile(emptyStatus, to: cacheDir.appendingPathComponent("stato/METROU.json"))
+        try writeFile(emptyStatus, to: cacheDir.appendingPathComponent("stato/68U.json"))
+
+        let deadSession = makeMockSession { _ in
+            (HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let repo = GTTDataRepository(
+            primaryBaseURL: URL(string: "https://example.com/v1/")!,
+            fallbackBaseURL: URL(string: "https://example.com/v1/")!,
+            cacheDirectory: cacheDir,
+            session: deadSession
+        )
+        let planner = TripPlannerService(repository: repo, liveClient: RecordingLiveClient())
+        let options = await planner.planTrips(
+            from: GeoCoordinate(latitude: 45.0900, longitude: 7.6400),
+            to: GeoCoordinate(latitude: 45.0350, longitude: 7.6900),
+            at: Date().addingTimeInterval(3600)
+        )
+
+        let twoTransfer = options.first { $0.transfers == 2 }
+        XCTAssertNotNil(twoTransfer, "Fallback planner must build 2-transfer Bus 15 -> Metro M1 -> Bus 68 route")
+        XCTAssertEqual(twoTransfer?.transitLegs.map { $0.line?.shortName }, ["15", "M1", "68"])
+    }
+}

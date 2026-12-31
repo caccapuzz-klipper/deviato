@@ -187,14 +187,366 @@ final class TransferConnectionVerifierTests: XCTestCase {
             "Direzione": "FALCHERA CAP",
             "Avviso": false,
             "PassaggiRT": ["16:55", "17:02"],
-            "PassaggiPR": ["16:55", "17:10"]
+            "PassaggiPR": ["16:55", "17:20"]
           }
         ]
         """
-        let parsed = GTTLiveClient.parseStopArrivalsJSON(Data(json.utf8), stopCode: "40")
+        let parsed = GTTLiveClient.parseStopArrivalsJSON(Data(json.utf8), stopCode: "40", now: at(16, 50))
         XCTAssertEqual(parsed.lines.count, 1)
         XCTAssertEqual(parsed.lines[0].passaggi.count, 3)
         XCTAssertTrue(parsed.lines[0].passaggi[0].isRealtime)
         XCTAssertFalse(parsed.lines[0].passaggi[2].isRealtime)
+    }
+
+    func testOneToOneRTPRMatchingEliminatesAlternatingGhostsAndPastPRAndFixesMidnightRollover() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 3600)!
+
+        // 1) Backward midnight rollover: at 00:05, "23:58" is -7 min (past), NOT +23h53m.
+        let afterMidnight = cal.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 0, minute: 5))!
+        let pastPreMidnight = StopArrival(orario: "23:58", isRealtime: false)
+        XCTAssertEqual(pastPreMidnight.minutesFrom(afterMidnight, calendar: cal), -7)
+
+        // 2) Palina 39 L67 scenario at 23:49:50:
+        //    RT = [23:51, 00:24], PR = [23:49 (past!), 23:54, 00:28]
+        //    23:49 must be dropped as past PR; 23:51 consumes 23:54; 00:24 consumes 00:28.
+        let nightNow = cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 23, minute: 49, second: 50))!
+        let nightJSON = """
+        [
+          {
+            "Linea": "67",
+            "Direzione": "MONCALIERI",
+            "PassaggiRT": ["23:51", "00:24"],
+            "PassaggiPR": ["23:49", "23:54", "00:28"]
+          }
+        ]
+        """
+        let nightParsed = GTTLiveClient.parseStopArrivalsJSON(Data(nightJSON.utf8), stopCode: "39", now: nightNow)
+        XCTAssertEqual(nightParsed.lines.first?.passaggi.map(\.orario), ["23:51", "00:24"])
+        XCTAssertEqual(nightParsed.lines.first?.passaggi.map(\.isRealtime), [true, true])
+
+        // 3) Daytime bunching (Palina 40 L68 at 19:41):
+        //    RT = [19:44, 19:47, 19:53, 19:59, 20:09]
+        //    PR = [19:38 (past!), 19:53, 20:07, 20:19, 20:31]
+        //    20:09 consumes 20:07 (delta 2m), 19:53 consumes 19:53, while genuine future 20:19 & 20:31 are preserved!
+        let dayNow = cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 19, minute: 41))!
+        let dayJSON = """
+        [
+          {
+            "Linea": "68",
+            "Direzione": "CAFFARO",
+            "PassaggiRT": ["19:44", "19:47", "19:53", "19:59", "20:09"],
+            "PassaggiPR": ["19:38", "19:53", "20:07", "20:19", "20:31"]
+          }
+        ]
+        """
+        let dayParsed = GTTLiveClient.parseStopArrivalsJSON(Data(dayJSON.utf8), stopCode: "40", now: dayNow)
+        XCTAssertEqual(
+            dayParsed.lines.first?.passaggi.map(\.orario),
+            ["19:44", "19:47", "19:53", "19:59", "20:09", "20:19", "20:31"]
+        )
+        XCTAssertEqual(
+            dayParsed.lines.first?.passaggi.map(\.isRealtime),
+            [true, true, true, true, true, false, false]
+        )
+    }
+
+    func testVerifierUpdatesScoreMinutesWhenLiveWaitIncreasesDuration() async {
+        let now = at(16, 00)
+        let stopA = TransitStop(id: "SA", code: "4001", name: "Fermata A", coordinate: .turinCenter)
+        let stopB = TransitStop(id: "SB", code: "4002", name: "Fermata B", coordinate: .turinCenter)
+
+        // Estimated 10 min total (0 min wait + 10 min ride), score 10.
+        // Live says bus passes in 35 min (16:35) -> total becomes 45 min, score MUST jump accordingly.
+        let leg = TripLeg(
+            type: .transit,
+            fromName: stopA.name,
+            toName: stopB.name,
+            fromStop: stopA,
+            toStop: stopB,
+            line: TransitLine(routeId: "55U", shortName: "55"),
+            points: [],
+            distanceMeters: 2000,
+            durationSeconds: 600,
+            scheduledDeparture: at(16, 00),
+            scheduledArrival: at(16, 10)
+        )
+        let opt = TripOption(
+            id: "opt-55",
+            legs: [leg],
+            totalDurationSeconds: 600,
+            totalWalkMeters: 0,
+            transfers: 0,
+            scoreMinutes: 10.0,
+            departureTime: now,
+            arrivalTime: at(16, 10)
+        )
+        let mock = MockLiveClient(responses: [
+            "4001": StopArrivalsResponse(stopCode: "4001", lines: [
+                LineArrivals(linea: "55", direzione: "CENTRO", passaggi: [StopArrival(orario: "16:35", isRealtime: true)]),
+            ]),
+        ])
+
+        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
+        XCTAssertEqual(verified.totalDurationSeconds, 45 * 60)
+        XCTAssertGreaterThanOrEqual(verified.scoreMinutes, 44.0)
+    }
+
+    func testPhase2CursorNeverMovesBackwardsWhenLeg1IsDelayedAndLeg2HasNoLiveMatch() async {
+        let now = at(16, 00)
+        let s1 = TransitStop(id: "S1", code: "5001", name: "Origine", coordinate: .turinCenter)
+        let s2 = TransitStop(id: "S2", code: "5002", name: "Cambio", coordinate: .turinCenter)
+        let s3 = TransitStop(id: "S3", code: "5003", name: "Dest", coordinate: .turinCenter)
+
+        let leg1 = TripLeg(
+            type: .transit,
+            fromName: s1.name,
+            toName: s2.name,
+            fromStop: s1,
+            toStop: s2,
+            line: TransitLine(routeId: "4U", shortName: "4"),
+            points: [],
+            distanceMeters: 2000,
+            durationSeconds: 600,
+            scheduledDeparture: at(16, 02),
+            scheduledArrival: at(16, 12)
+        )
+        // Leg 2 originally scheduled 16:15 -> 16:25, but leg 1 actually leaves at 16:30 -> arrives 16:40!
+        let leg2 = TripLeg(
+            type: .transit,
+            fromName: s2.name,
+            toName: s3.name,
+            fromStop: s2,
+            toStop: s3,
+            line: TransitLine(routeId: "68U", shortName: "68"),
+            points: [],
+            distanceMeters: 2000,
+            durationSeconds: 600,
+            scheduledDeparture: at(16, 15),
+            scheduledArrival: at(16, 25)
+        )
+        let opt = TripOption(
+            id: "opt-fwd",
+            legs: [leg1, leg2],
+            totalDurationSeconds: 1500,
+            totalWalkMeters: 0,
+            transfers: 1,
+            scoreMinutes: 29,
+            departureTime: now,
+            arrivalTime: at(16, 25)
+        )
+        let mock = MockLiveClient(responses: [
+            "5001": StopArrivalsResponse(stopCode: "5001", lines: [
+                LineArrivals(linea: "4", direzione: "DROSSO", passaggi: [StopArrival(orario: "16:30", isRealtime: true)]),
+            ]),
+            "5002": StopArrivalsResponse(stopCode: "5002", lines: []),
+        ])
+
+        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
+        // Leg 1 arrives at 16:40, leg 2 has 10 min duration -> arrival must be >= 16:50 (50 min after 16:00).
+        XCTAssertGreaterThanOrEqual(verified.totalDurationSeconds, 50 * 60)
+        XCTAssertGreaterThanOrEqual(verified.arrivalTime ?? .distantPast, at(16, 50))
+    }
+
+    func testStopArrivalParsesLetterSuffixAndSortsAcrossMidnightChronologically() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 3600)!
+        let ref = cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 23, minute: 50))!
+
+        let suffixed = StopArrival(orario: "18:12D", isRealtime: false)
+        let refAfternoon = cal.date(from: DateComponents(year: 2026, month: 12, day: 29, hour: 17, minute: 40))!
+        let parsedDate = suffixed.date(relativeTo: refAfternoon, calendar: cal)
+        XCTAssertNotNil(parsedDate)
+        XCTAssertEqual(cal.component(.hour, from: parsedDate!), 18)
+        XCTAssertEqual(cal.component(.minute, from: parsedDate!), 12)
+
+        let json = """
+        [
+          {
+            "Linea": "4",
+            "Direzione": "FALCHERA",
+            "Passaggi": "00:05;23:55;00:15D;"
+          }
+        ]
+        """
+        let response = GTTLiveClient.parseStopArrivalsJSON(Data(json.utf8), stopCode: "40", now: ref)
+        let times = response.lines.first?.passaggi.map(\.orario) ?? []
+        XCTAssertEqual(times, ["23:55", "00:05", "00:15D"])
+    }
+
+    func testVerifierPopulatesMixedLiveAndScheduledUpcomingDeparturesAcrossTwoTransfers() async {
+        let now = at(16, 00)
+        let s1 = TransitStop(id: "S1", code: "6001", name: "Stop 1", coordinate: .turinCenter)
+        let s2 = TransitStop(id: "S2", code: "6002", name: "Stop 2", coordinate: .turinCenter)
+        let s3 = TransitStop(id: "S3", code: "6003", name: "Stop 3", coordinate: .turinCenter)
+        let s4 = TransitStop(id: "S4", code: "6004", name: "Stop 4", coordinate: .turinCenter)
+
+        let leg1 = TripLeg(
+            type: .transit,
+            fromName: s1.name,
+            toName: s2.name,
+            fromStop: s1,
+            toStop: s2,
+            line: TransitLine(routeId: "15U", shortName: "15", routeType: 0),
+            points: [],
+            distanceMeters: 1500,
+            durationSeconds: 300,
+            scheduledDeparture: at(16, 04),
+            scheduledArrival: at(16, 09),
+            upcomingDepartures: [
+                UpcomingDeparture(timeLabel: "16:04", departureDate: at(16, 04), isRealtime: false, isSelected: true),
+                UpcomingDeparture(timeLabel: "16:40", departureDate: at(16, 40), isRealtime: false, isSelected: false),
+            ]
+        )
+        let leg2 = TripLeg(
+            type: .transit,
+            fromName: s2.name,
+            toName: s3.name,
+            fromStop: s2,
+            toStop: s3,
+            line: TransitLine(routeId: "4U", shortName: "4", routeType: 0),
+            points: [],
+            distanceMeters: 2000,
+            durationSeconds: 420,
+            scheduledDeparture: at(16, 13),
+            scheduledArrival: at(16, 20)
+        )
+        let leg3 = TripLeg(
+            type: .transit,
+            fromName: s3.name,
+            toName: s4.name,
+            fromStop: s3,
+            toStop: s4,
+            line: TransitLine(routeId: "68U", shortName: "68"),
+            points: [],
+            distanceMeters: 1500,
+            durationSeconds: 360,
+            scheduledDeparture: at(16, 25),
+            scheduledArrival: at(16, 31)
+        )
+        let opt = TripOption(
+            id: "opt-2xfer-live",
+            legs: [leg1, leg2, leg3],
+            totalDurationSeconds: 1860,
+            totalWalkMeters: 0,
+            transfers: 2,
+            scoreMinutes: 39,
+            departureTime: now,
+            arrivalTime: at(16, 31)
+        )
+
+        let mock = MockLiveClient(responses: [
+            "6001": StopArrivalsResponse(stopCode: "6001", lines: [
+                LineArrivals(linea: "15", direzione: "CORBINO", passaggi: [
+                    StopArrival(orario: "16:05", isRealtime: true),
+                    StopArrival(orario: "16:17", isRealtime: true),
+                    StopArrival(orario: "16:28", isRealtime: false),
+                ]),
+            ]),
+            "6002": StopArrivalsResponse(stopCode: "6002", lines: [
+                LineArrivals(linea: "4", direzione: "DROSSO", passaggi: [
+                    StopArrival(orario: "16:14", isRealtime: true),
+                    StopArrival(orario: "16:24", isRealtime: false),
+                ]),
+            ]),
+            "6003": StopArrivalsResponse(stopCode: "6003", lines: [
+                LineArrivals(linea: "68", direzione: "CAFFARO", passaggi: [
+                    StopArrival(orario: "16:26", isRealtime: true),
+                    StopArrival(orario: "16:38", isRealtime: false),
+                ]),
+            ]),
+        ])
+
+        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
+        let tLegs = verified.transitLegs
+        XCTAssertEqual(tLegs.count, 3)
+
+        // Leg 1: 16:05 (RT) replaces 16:04 GTFS slot via 1-to-1 fuzzy merge, keeping 16:40 genuine scheduled
+        XCTAssertEqual(tLegs[0].upcomingDepartures.map(\.timeLabel), ["16:05", "16:17", "16:28", "16:40"])
+        XCTAssertEqual(tLegs[0].upcomingDepartures.map(\.isRealtime), [true, true, false, false])
+        XCTAssertTrue(tLegs[0].upcomingDepartures[0].isSelected) // 16:05 selected
+
+        // Leg 2 (1st transfer)
+        XCTAssertEqual(tLegs[1].upcomingDepartures.map(\.timeLabel), ["16:14", "16:24"])
+        XCTAssertEqual(tLegs[1].upcomingDepartures.map(\.isRealtime), [true, false])
+        XCTAssertTrue(tLegs[1].upcomingDepartures[0].isSelected)
+
+        // Leg 3 (2nd transfer)
+        XCTAssertEqual(tLegs[2].upcomingDepartures.map(\.timeLabel), ["16:26", "16:38"])
+        XCTAssertEqual(tLegs[2].upcomingDepartures.map(\.isRealtime), [true, false])
+        XCTAssertTrue(tLegs[2].upcomingDepartures[0].isSelected)
+    }
+
+    func testPhase2NoLiveMatchUpdatesLegScheduledDepartureAfterLeg1ArrivalAndExcludesWaitFromRideMinutes() async {
+        // Leg 1 departs at 16:20 (live, 20 min wait), rides 10 min -> arrives at 16:30.
+        // Leg 2 was originally scheduled 16:05 -> 16:13 (8 min ride), and has no live arrivals at transfer stop.
+        // Verifier must update Leg 2 scheduledDeparture to >= 16:32 (16:30 + 2 min buffer) and keep rideMinutes == 8.
+        let now = at(16, 00)
+        let s1 = TransitStop(id: "S1", code: "7001", name: "Start", coordinate: .turinCenter)
+        let s2 = TransitStop(id: "S2", code: "7002", name: "Transfer", coordinate: .turinCenter)
+        let s3 = TransitStop(id: "S3", code: "7003", name: "End", coordinate: .turinCenter)
+
+        let leg1 = TripLeg(
+            type: .transit,
+            fromName: s1.name,
+            toName: s2.name,
+            fromStop: s1,
+            toStop: s2,
+            line: TransitLine(routeId: "4U", shortName: "4"),
+            points: [],
+            distanceMeters: 2000,
+            durationSeconds: 600,
+            scheduledDeparture: at(16, 02),
+            scheduledArrival: at(16, 12)
+        )
+        let leg2 = TripLeg(
+            type: .transit,
+            fromName: s2.name,
+            toName: s3.name,
+            fromStop: s2,
+            toStop: s3,
+            line: TransitLine(routeId: "15U", shortName: "15"),
+            points: [],
+            distanceMeters: 1600,
+            durationSeconds: 480,
+            scheduledDeparture: at(16, 05),
+            scheduledArrival: at(16, 13)
+        )
+        let opt = TripOption(
+            id: "opt-sync",
+            legs: [leg1, leg2],
+            totalDurationSeconds: 1080,
+            totalWalkMeters: 0,
+            transfers: 1,
+            scoreMinutes: 20,
+            departureTime: now,
+            arrivalTime: at(16, 13)
+        )
+        let mock = MockLiveClient(responses: [
+            "7001": StopArrivalsResponse(stopCode: "7001", lines: [
+                LineArrivals(linea: "4", direzione: "DROSSO", passaggi: [StopArrival(orario: "16:20", isRealtime: true)]),
+            ]),
+            "7002": StopArrivalsResponse(stopCode: "7002", lines: []),
+        ])
+
+        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
+        let v1 = verified.transitLegs[0]
+        let v2 = verified.transitLegs[1]
+
+        // Leg 1 has 20 min wait + 10 min ride -> durationMinutes == 30, rideMinutes == 10!
+        XCTAssertEqual(v1.durationMinutes, 30)
+        XCTAssertEqual(v1.rideMinutes, 10)
+
+        // Leg 2 scheduledDeparture must be >= 16:32 (not stale 16:05!)
+        XCTAssertGreaterThanOrEqual(v2.scheduledDeparture ?? .distantPast, at(16, 32))
+        XCTAssertGreaterThanOrEqual(v2.scheduledArrival ?? .distantPast, at(16, 40))
+        XCTAssertEqual(v2.rideMinutes, 8)
+
+        // Direction compatibility also checks short direction (`direzioneBreve`)
+        XCTAssertTrue(RouteKeyNormalizer.isDirectionCompatible(
+            arrivalDirection: "GRUGLIASCO, STAZIONE",
+            arrivalShortDirection: "NAPOLI CAP",
+            expectedHeadsign: "Napoli"
+        ))
     }
 }

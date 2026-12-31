@@ -24,6 +24,7 @@ public actor GTTDataRepository {
     private var cachedStatuses: [String: LineStatus] = [:]
     private var cachedTimetable: TimetableBundle?
     private var cachedDeviations: NetworkDeviationsSummary?
+    private var cachedStrikes: [StrikeNotice]?
 
     public init(
         primaryBaseURL: URL = GTTConfig.primaryDataURL,
@@ -120,25 +121,60 @@ public actor GTTDataRepository {
 
     public func loadTimetable(forceRefresh: Bool = false) async -> TimetableBundle? {
         if !forceRefresh, let cachedTimetable { return cachedTimetable }
-        guard let gzData = try? await fetchWithFallback(path: "orari.bin.gz", forceRefresh: forceRefresh, timeout: 40),
-              let jsonData = try? GzipCodec.decompress(gzData),
-              let bundle = try? TimetableBundle.fromJSONData(jsonData) else {
+        guard let gzData = try? await fetchWithFallback(path: "orari.bin.gz", forceRefresh: forceRefresh, timeout: 40) else {
+            return cachedTimetable
+        }
+        let isGzip = gzData.count >= 2 &&
+            gzData[gzData.startIndex] == 0x1f &&
+            gzData[gzData.index(after: gzData.startIndex)] == 0x8b
+        let jsonData: Data
+        if isGzip {
+            guard let decompressed = try? GzipCodec.decompress(gzData) else {
+                return cachedTimetable
+            }
+            jsonData = decompressed
+        } else {
+            jsonData = gzData
+        }
+        guard let bundle = try? TimetableBundle.fromJSONData(jsonData) else {
             return cachedTimetable
         }
         cachedTimetable = bundle
         return bundle
     }
 
+    public func loadStrikes(forceRefresh: Bool = false) async -> [StrikeNotice] {
+        if !forceRefresh, let cachedStrikes { return cachedStrikes }
+        guard let data = try? await fetchWithFallback(path: "scioperi.json", forceRefresh: forceRefresh) else {
+            return cachedStrikes ?? []
+        }
+        let parsed = Self.parseStrikes(data)
+        cachedStrikes = parsed
+        return parsed
+    }
+
     public func clearMemoryCache() {
         cachedShapes.removeAll()
         cachedStatuses.removeAll()
         cachedDeviations = nil
+        cachedTimetable = nil
+        cachedStrikes = nil
     }
 
     // MARK: - Network + Disk Cache
 
+    private static func cacheTTL(for path: String) -> TimeInterval {
+        if path.hasPrefix("stato/") || path == "deviazioni_attive.json" {
+            return 10 * 60
+        }
+        if path == "orari.bin.gz" {
+            return 12 * 3600
+        }
+        return 6 * 3600
+    }
+
     private func fetchWithFallback(path: String, forceRefresh: Bool, timeout: TimeInterval = 20) async throws -> Data {
-        if !forceRefresh, let disk = readDiskCache(path: path) {
+        if !forceRefresh, let disk = readDiskCache(path: path, allowExpired: false) {
             return disk
         }
 
@@ -170,7 +206,7 @@ public actor GTTDataRepository {
             }
         }
 
-        if let disk = readDiskCache(path: path) {
+        if let disk = readDiskCache(path: path, allowExpired: true) {
             return disk
         }
         throw lastError
@@ -180,8 +216,15 @@ public actor GTTDataRepository {
         cacheDirectory.appendingPathComponent(path)
     }
 
-    private func readDiskCache(path: String) -> Data? {
+    private func readDiskCache(path: String, allowExpired: Bool = false) -> Data? {
         let url = cacheFileURL(for: path)
+        if !allowExpired {
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+            if let modDate = values?.contentModificationDate,
+               Date().timeIntervalSince(modDate) > Self.cacheTTL(for: path) {
+                return nil
+            }
+        }
         return try? Data(contentsOf: url)
     }
 
@@ -296,6 +339,20 @@ public actor GTTDataRepository {
             return []
         }
 
+        var stopsById: [String: TransitStop] = [:]
+        for shape in shapes {
+            for s in shape.stops {
+                stopsById[s.id] = s
+            }
+        }
+        if let rawStops = obj["fermate"] as? [String: [String: Any]] {
+            for (stopId, dict) in rawStops {
+                if let s = parseStopDict(id: stopId, dict: dict) {
+                    stopsById[stopId] = s
+                }
+            }
+        }
+
         let shapeIds = Set(shapes.map(\.shapeId))
         return rawReports.compactMap { r in
             guard let shapeId = r["percorso"] as? String,
@@ -334,12 +391,39 @@ public actor GTTDataRepository {
                 }
             }
 
+            let alongIds = (r["sulPercorso"] as? [String]) ?? []
+            let alongStops = alongIds.compactMap { stopsById[$0] }
+
             return LineDeviationReport(
                 shapeId: shapeId,
                 confidence: r["affidabilita"] as? String ?? "soloTesto",
                 notice: notice,
                 deviatedGeometry: deviatedGeometry,
-                skippedStopIds: skipped
+                skippedStopIds: skipped,
+                stopsAlongDeviation: alongStops
+            )
+        }
+    }
+
+    public static func parseStrikes(_ data: Data) -> [StrikeNotice] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawList = obj["scioperi"] as? [[String: Any]] else {
+            return []
+        }
+        return rawList.compactMap { item -> StrikeNotice? in
+            guard let inizio = item["inizio"] as? String, !inizio.isEmpty else { return nil }
+            let fine = (item["fine"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? inizio
+            return StrikeNotice(
+                startDate: inizio,
+                endDate: fine,
+                unions: (item["sindacati"] as? String) ?? "",
+                sector: (item["settore"] as? String) ?? "",
+                category: (item["categoria"] as? String) ?? "",
+                modality: (item["modalita"] as? String) ?? "",
+                relevance: (item["rilevanza"] as? String) ?? "",
+                region: (item["regione"] as? String) ?? "",
+                province: (item["provincia"] as? String) ?? "",
+                notes: (item["note"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             )
         }
     }

@@ -13,6 +13,9 @@ public enum GTTConfig {
     /// GTT GTFS-RT vehicle positions endpoint (Protobuf).
     public static let vehiclesURL = URL(string: "https://percorsieorari.gtt.to.it/das_gtfsrt/vehicle_position.aspx")!
 
+    /// GTT GTFS-RT trip updates endpoint (Protobuf — delays/cancellations).
+    public static let tripUpdatesURL = URL(string: "https://percorsieorari.gtt.to.it/das_gtfsrt/trip_update.aspx")!
+
     /// HTTP User-Agent sent to GTT and public endpoints.
     public static let userAgent = "DeviaTo/2.0 (+https://github.com/caccapuzz-klipper/deviato)"
 
@@ -23,6 +26,10 @@ public enum GTTConfig {
     public static let defaultWalkRadiusMeters = 650.0
     public static let transferWalkRadiusMeters = 450.0
     public static let walkingSpeedMetersPerSecond = 1.25 // ~4.5 km/h
+    public static let walkDetourFactor = 1.25
+    public static let metroAccessPenaltySeconds = 90
+    public static let deviationBasePenaltyMinutes = 3.5
+    public static let avoidDeviationsPenaltyMinutes = 12.0
     public static let minTransferMinutes = 2
     public static let noUpcomingDeparturePenaltyMinutes = 40.0
 

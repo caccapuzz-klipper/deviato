@@ -78,6 +78,13 @@ jobs:
         working-directory: test
         run: flutter pub get
 
+      # Le vie di OpenStreetMap, dal file che prepara vie.yml una volta a
+      # settimana. Se non c'e' il calcolo torna a Overpass.
+      - name: Vie di OpenStreetMap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download vie -p vie.json.gz -D . --clobber || echo "::warning::Il file delle vie non si scarica - si usa Overpass."
+
       - name: Calcolo
         working-directory: test
         env:
@@ -86,7 +93,7 @@ jobs:
           LLM_MAX_RICHIESTE: ${{ vars.LLM_MAX_RICHIESTE }}
           USA_TABELLA_VARIAZIONI: ${{ vars.USA_TABELLA_VARIAZIONI }}
           ALGORITMO_PERCORSI: ${{ vars.ALGORITMO_PERCORSI }}
-        run: dart run tool/pubblica.dart --uscita ../sito/v1 --gtfs ../.gtfs
+        run: dart run tool/pubblica.dart --uscita ../sito/v1 --gtfs ../.gtfs --vie ../vie.json.gz
 
       # Il sito dell'app (web/) sta accanto ai dati: la pagina principale
       # e la privacy all'indirizzo di base, i dati sotto v1/.

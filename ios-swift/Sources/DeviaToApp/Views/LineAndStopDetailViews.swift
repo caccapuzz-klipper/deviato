@@ -64,16 +64,13 @@ struct LineDetailContentView: View {
     }
 
     private func reportsForActiveDirection(_ status: LineStatus) -> [LineDeviationReport] {
-        guard let shapeId = activeShape?.shapeId else { return status.reports }
-        let scoped = status.reports(forShapeId: shapeId)
-        return scoped.isEmpty ? status.reports : scoped
+        guard let shapeId = activeShape?.shapeId else { return status.activeReports() }
+        return status.reports(forShapeId: shapeId)
     }
 
     private func skippedIdsForActiveDirection(_ status: LineStatus) -> Set<String> {
         guard let shapeId = activeShape?.shapeId else { return status.allSkippedStopIds }
-        let scoped = status.skippedStopIds(forShapeId: shapeId)
-        let scopedReports = status.reports(forShapeId: shapeId)
-        return scopedReports.isEmpty ? status.allSkippedStopIds : scoped
+        return status.skippedStopIds(forShapeId: shapeId)
     }
 
     var body: some View {
@@ -389,6 +386,42 @@ struct LineDetailContentView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(isExpanded ? nil : 3)
+
+                    if !report.stopsAlongDeviation.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label("Lungo la deviazione passa da", systemImage: "mappin.and.ellipse")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(accent)
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(report.stopsAlongDeviation) { alongStop in
+                                        Button {
+                                            store.activeModal = .stop(alongStop)
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Text(alongStop.cleanName)
+                                                    .font(.caption.weight(.medium))
+                                                if let code = alongStop.code {
+                                                    Text("(\(code))")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .padding(.horizontal, 9)
+                                            .padding(.vertical, 5)
+                                            .background(Color(.systemBackground), in: Capsule())
+                                            .overlay(Capsule().stroke(accent.opacity(0.4), lineWidth: 1))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                            Text("Fermate di altre linee lungo il tratto deviato: verifica con l'autista se effettua fermata.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.top, 4)
+                    }
 
                     Button {
                         withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
@@ -901,14 +934,12 @@ struct StopDetailContentView: View {
                 hasDeviation: lineArr.avviso || (matchedLine.map { store.hasActiveDeviation(routeId: $0.routeId) } ?? false),
                 compact: true
             )
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(lineArr.direzioneBreve ?? lineArr.direzione)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(lineArr.passaggi.prefix(3).map(\.orario).joined(separator: " · "))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                StopUpcomingArrivalsChipsView(arrivals: Array(lineArr.passaggi.prefix(4)), isMetro: isMetro)
             }
             Spacer()
             if let next = lineArr.nextArrival {
@@ -973,6 +1004,35 @@ struct StopDetailContentView: View {
         suspensionAlternatives = foundAlternatives
         suspensionValidity = foundValidity
         isLoadingAlternatives = false
+    }
+}
+
+private struct StopUpcomingArrivalsChipsView: View {
+    let arrivals: [StopArrival]
+    let isMetro: Bool
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+                ForEach(Array(arrivals.enumerated()), id: \.offset) { _, arrival in
+                    let isLive = !isMetro && arrival.isRealtime
+                    HStack(spacing: 3) {
+                        Image(systemName: isLive ? "dot.radiowaves.right" : "clock")
+                            .font(.system(size: 9, weight: .bold))
+                        Text(arrival.orario)
+                            .font(.caption2.weight(isLive ? .bold : .medium))
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        isLive ? DeviaToTheme.statusLiveGreen.opacity(0.12) : Color(.tertiarySystemGroupedBackground),
+                        in: Capsule()
+                    )
+                }
+            }
+        }
     }
 }
 #endif

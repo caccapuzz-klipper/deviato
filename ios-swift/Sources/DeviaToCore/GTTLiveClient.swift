@@ -6,6 +6,70 @@ import FoundationNetworking
 /// Protocol enabling mock live feeds in unit tests.
 public protocol GTTLiveArrivalsFetching: Sendable {
     func fetchStopArrivals(stopCode: String, stopId: String?) async throws -> StopArrivalsResponse
+    func fetchTripUpdatesOverlay() async -> RealtimeDelayOverlay
+}
+
+public extension GTTLiveArrivalsFetching {
+    func fetchTripUpdatesOverlay() async -> RealtimeDelayOverlay {
+        .empty
+    }
+}
+
+/// GTFS-Realtime `trip_update.aspx` overlay for RAPTOR.
+/// Metro M1 (`isMetro`) is always excluded and remains strictly on static GTFS schedules.
+public struct RealtimeDelayOverlay: Sendable, Equatable {
+    public let tripDelaysSec: [String: Int]
+    public let stopDelaysByTrip: [String: [String: Int]]
+    public let skippedStopsByTrip: [String: Set<String>]
+    public let cancelledTripIds: Set<String>
+    public let fetchedAt: Date
+
+    public static let empty = RealtimeDelayOverlay(
+        tripDelaysSec: [:],
+        stopDelaysByTrip: [:],
+        skippedStopsByTrip: [:],
+        cancelledTripIds: [],
+        fetchedAt: .distantPast
+    )
+
+    public init(
+        tripDelaysSec: [String: Int],
+        stopDelaysByTrip: [String: [String: Int]],
+        skippedStopsByTrip: [String: Set<String>] = [:],
+        cancelledTripIds: Set<String>,
+        fetchedAt: Date = Date()
+    ) {
+        self.tripDelaysSec = tripDelaysSec
+        self.stopDelaysByTrip = stopDelaysByTrip
+        self.skippedStopsByTrip = skippedStopsByTrip
+        self.cancelledTripIds = cancelledTripIds
+        self.fetchedAt = fetchedAt
+    }
+
+    public var isEmpty: Bool {
+        tripDelaysSec.isEmpty &&
+        stopDelaysByTrip.isEmpty &&
+        skippedStopsByTrip.isEmpty &&
+        cancelledTripIds.isEmpty
+    }
+
+    public func delaySeconds(for pattern: TimetablePattern, trip: TimetableTrip, stopId: String) -> Int? {
+        if pattern.isMetro { return nil }
+        if let perStop = stopDelaysByTrip[trip.tripId], let d = perStop[stopId] {
+            return d
+        }
+        return tripDelaysSec[trip.tripId]
+    }
+
+    public func isCancelled(pattern: TimetablePattern, trip: TimetableTrip) -> Bool {
+        if pattern.isMetro { return false }
+        return cancelledTripIds.contains(trip.tripId)
+    }
+
+    public func isStopSkipped(pattern: TimetablePattern, trip: TimetableTrip, stopId: String) -> Bool {
+        if pattern.isMetro { return false }
+        return skippedStopsByTrip[trip.tripId]?.contains(stopId) ?? false
+    }
 }
 
 /// Client for GTT real-time stop arrivals (`getTransitiOld`) and GTFS-RT vehicle positions (Protobuf).
@@ -88,15 +152,84 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
                 }
             }
 
-            var seen = Set<String>()
+            let rtPastCutoff = now.addingTimeInterval(-60)
+            let prPastCutoff = now.addingTimeInterval(-30)
+
+            var seenRT = Set<String>()
+            var keptRT: [(orario: String, date: Date?)] = []
+            for rt in rtTimes where seenRT.insert(rt).inserted {
+                let d = StopArrival(orario: rt, isRealtime: true).date(relativeTo: now)
+                if let d, d < rtPastCutoff { continue }
+                keptRT.append((rt, d))
+            }
+
+            var seenPR = Set<String>()
+            var keptPR: [(orario: String, date: Date?)] = []
+            for pr in prTimes where seenPR.insert(pr).inserted {
+                let d = StopArrival(orario: pr, isRealtime: false).date(relativeTo: now)
+                if let d, d < prPastCutoff { continue }
+                keptPR.append((pr, d))
+            }
+
+            // Compute dynamic headway-bounded tolerance for 1-to-1 RT <-> PR matching
+            // so a delayed/early live vehicle consumes its own scheduled slot without
+            // swallowing adjacent genuine scheduled departures on high-frequency lines.
+            let sortedPRDates = keptPR.compactMap(\.date).sorted()
+            var minGapMin: Double?
+            if sortedPRDates.count >= 2 {
+                for idx in 1..<sortedPRDates.count {
+                    let gap = sortedPRDates[idx].timeIntervalSince(sortedPRDates[idx - 1]) / 60.0
+                    if gap >= 2.0 {
+                        minGapMin = minGapMin.map { min($0, gap) } ?? gap
+                    }
+                }
+            }
+            let toleranceSec = (minGapMin.map { min(12.0, max(4.0, $0 * 0.6)) } ?? 10.0) * 60.0
+
+            struct MatchPair {
+                let rtIdx: Int
+                let prIdx: Int
+                let deltaSec: TimeInterval
+            }
+            var pairs: [MatchPair] = []
+            for (rIdx, rt) in keptRT.enumerated() {
+                for (pIdx, pr) in keptPR.enumerated() {
+                    if rt.orario == pr.orario {
+                        pairs.append(MatchPair(rtIdx: rIdx, prIdx: pIdx, deltaSec: 0))
+                    } else if let rd = rt.date, let pd = pr.date {
+                        let delta = abs(rd.timeIntervalSince(pd))
+                        if delta <= toleranceSec {
+                            pairs.append(MatchPair(rtIdx: rIdx, prIdx: pIdx, deltaSec: delta))
+                        }
+                    }
+                }
+            }
+            pairs.sort { $0.deltaSec < $1.deltaSec }
+
+            var matchedRT = Set<Int>()
+            var consumedPR = Set<Int>()
+            for pair in pairs {
+                if !matchedRT.contains(pair.rtIdx) && !consumedPR.contains(pair.prIdx) {
+                    matchedRT.insert(pair.rtIdx)
+                    consumedPR.insert(pair.prIdx)
+                }
+            }
+
             var arrivals: [StopArrival] = []
-            for rt in rtTimes where seen.insert(rt).inserted {
-                arrivals.append(StopArrival(orario: rt, isRealtime: true))
+            for rt in keptRT {
+                arrivals.append(StopArrival(orario: rt.orario, isRealtime: true))
             }
-            for pr in prTimes where seen.insert(pr).inserted {
-                arrivals.append(StopArrival(orario: pr, isRealtime: false))
+            for (pIdx, pr) in keptPR.enumerated() where !consumedPR.contains(pIdx) {
+                arrivals.append(StopArrival(orario: pr.orario, isRealtime: false))
             }
-            arrivals.sort { $0.orario < $1.orario }
+
+            arrivals.sort { lhs, rhs in
+                let dl = lhs.date(relativeTo: now) ?? .distantFuture
+                let dr = rhs.date(relativeTo: now) ?? .distantFuture
+                if dl != dr { return dl < dr }
+                if lhs.isRealtime != rhs.isRealtime { return lhs.isRealtime }
+                return lhs.orario < rhs.orario
+            }
 
             lines.append(
                 LineArrivals(
@@ -111,6 +244,212 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         }
 
         return StopArrivalsResponse(stopCode: stopCode, stopId: stopId, lines: lines, fetchedAt: now)
+    }
+
+    // MARK: - Live Trip Updates (GTFS-RT Protobuf)
+
+    public func fetchTripUpdatesOverlay() async -> RealtimeDelayOverlay {
+        var request = URLRequest(url: GTTConfig.tripUpdatesURL, timeoutInterval: 10)
+        request.setValue(GTTConfig.userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              http.statusCode == 200,
+              !data.isEmpty else {
+            return .empty
+        }
+        return Self.parseTripUpdatesProtobuf(data, now: Date())
+    }
+
+    /// Minimal pure-Swift wire-format Protobuf parser for GTFS-RT `FeedMessage` -> `TripUpdate`.
+    public static func parseTripUpdatesProtobuf(_ data: Data, now: Date = Date()) -> RealtimeDelayOverlay {
+        var reader = ProtoReader(bytes: [UInt8](data))
+        var tripDelays: [String: Int] = [:]
+        var stopDelays: [String: [String: Int]] = [:]
+        var skippedStops: [String: Set<String>] = [:]
+        var cancelled: Set<String> = []
+
+        while let (field, wire) = reader.readTag() {
+            if field == 2 && wire == 2, let entityBytes = reader.readLengthDelimited() {
+                parseTripUpdateEntity(
+                    entityBytes,
+                    tripDelays: &tripDelays,
+                    stopDelays: &stopDelays,
+                    skippedStops: &skippedStops,
+                    cancelled: &cancelled
+                )
+            } else {
+                reader.skip(wireType: wire)
+            }
+        }
+
+        return RealtimeDelayOverlay(
+            tripDelaysSec: tripDelays,
+            stopDelaysByTrip: stopDelays,
+            skippedStopsByTrip: skippedStops,
+            cancelledTripIds: cancelled,
+            fetchedAt: now
+        )
+    }
+
+    private static func parseTripUpdateEntity(
+        _ bytes: [UInt8],
+        tripDelays: inout [String: Int],
+        stopDelays: inout [String: [String: Int]],
+        skippedStops: inout [String: Set<String>],
+        cancelled: inout Set<String>
+    ) {
+        var reader = ProtoReader(bytes: bytes)
+        while let (field, wire) = reader.readTag() {
+            if field == 3 && wire == 2, let tuBytes = reader.readLengthDelimited() {
+                parseTripUpdate(
+                    tuBytes,
+                    tripDelays: &tripDelays,
+                    stopDelays: &stopDelays,
+                    skippedStops: &skippedStops,
+                    cancelled: &cancelled
+                )
+            } else {
+                reader.skip(wireType: wire)
+            }
+        }
+    }
+
+    private static func parseTripUpdate(
+        _ bytes: [UInt8],
+        tripDelays: inout [String: Int],
+        stopDelays: inout [String: [String: Int]],
+        skippedStops: inout [String: Set<String>],
+        cancelled: inout Set<String>
+    ) {
+        var reader = ProtoReader(bytes: bytes)
+        var tripId = ""
+        var isCanceled = false
+        var headerDelay: Int?
+        var rawStopUpdates: [[UInt8]] = []
+
+        while let (field, wire) = reader.readTag() {
+            switch (field, wire) {
+            case (1, 2): // TripDescriptor
+                if let tdBytes = reader.readLengthDelimited() {
+                    let td = parseTripDescriptorFull(tdBytes)
+                    tripId = td.tripId ?? ""
+                    // TripDescriptor.ScheduleRelationship.CANCELED == 3
+                    if td.scheduleRelationship == 3 {
+                        isCanceled = true
+                    }
+                }
+            case (2, 2): // repeated StopTimeUpdate
+                if let stuBytes = reader.readLengthDelimited() {
+                    rawStopUpdates.append(stuBytes)
+                }
+            case (5, 0): // TripUpdate.delay (int32)
+                if let d = reader.readInt32() {
+                    headerDelay = d
+                }
+            default:
+                reader.skip(wireType: wire)
+            }
+        }
+
+        guard !tripId.isEmpty else { return }
+        if isCanceled {
+            cancelled.insert(tripId)
+            return
+        }
+        if let headerDelay {
+            tripDelays[tripId] = headerDelay
+        }
+
+        var perStop: [String: Int] = [:]
+        var skipped: Set<String> = []
+        var lastKnownDelay = headerDelay
+
+        for stuBytes in rawStopUpdates {
+            let stu = parseStopTimeUpdate(stuBytes)
+            // StopTimeUpdate.ScheduleRelationship.SKIPPED == 1
+            if stu.scheduleRelationship == 1 {
+                if !stu.stopId.isEmpty {
+                    skipped.insert(stu.stopId)
+                }
+                continue
+            }
+            let effectiveDelay = stu.departureDelay ?? stu.arrivalDelay ?? lastKnownDelay
+            if let d = effectiveDelay {
+                lastKnownDelay = d
+                if !stu.stopId.isEmpty {
+                    perStop[stu.stopId] = d
+                }
+                if tripDelays[tripId] == nil {
+                    tripDelays[tripId] = d
+                }
+            }
+        }
+
+        if !perStop.isEmpty {
+            stopDelays[tripId] = perStop
+        }
+        if !skipped.isEmpty {
+            skippedStops[tripId] = skipped
+        }
+    }
+
+    private static func parseTripDescriptorFull(_ bytes: [UInt8]) -> (tripId: String?, routeId: String, scheduleRelationship: Int?) {
+        var reader = ProtoReader(bytes: bytes)
+        var tripId: String?
+        var routeId = ""
+        var schedRel: Int?
+        while let (field, wire) = reader.readTag() {
+            switch (field, wire) {
+            case (1, 2):
+                let s = reader.readString() ?? ""
+                if !s.isEmpty { tripId = s }
+            case (4, 0):
+                if let v = reader.readVarint() { schedRel = Int(v) }
+            case (5, 2):
+                routeId = reader.readString() ?? ""
+            default:
+                reader.skip(wireType: wire)
+            }
+        }
+        return (tripId, routeId, schedRel)
+    }
+
+    private static func parseStopTimeUpdate(_ bytes: [UInt8]) -> (stopId: String, arrivalDelay: Int?, departureDelay: Int?, scheduleRelationship: Int?) {
+        var reader = ProtoReader(bytes: bytes)
+        var stopId = ""
+        var arrDelay: Int?
+        var depDelay: Int?
+        var schedRel: Int?
+        while let (field, wire) = reader.readTag() {
+            switch (field, wire) {
+            case (2, 2): // arrival (StopTimeEvent)
+                if let evBytes = reader.readLengthDelimited() {
+                    arrDelay = parseStopTimeEventDelay(evBytes)
+                }
+            case (3, 2): // departure (StopTimeEvent)
+                if let evBytes = reader.readLengthDelimited() {
+                    depDelay = parseStopTimeEventDelay(evBytes)
+                }
+            case (4, 2): // stop_id
+                stopId = reader.readString() ?? ""
+            case (5, 0): // schedule_relationship
+                if let v = reader.readVarint() { schedRel = Int(v) }
+            default:
+                reader.skip(wireType: wire)
+            }
+        }
+        return (stopId, arrDelay, depDelay, schedRel)
+    }
+
+    private static func parseStopTimeEventDelay(_ bytes: [UInt8]) -> Int? {
+        var reader = ProtoReader(bytes: bytes)
+        while let (field, wire) = reader.readTag() {
+            if field == 1 && wire == 0 {
+                return reader.readInt32()
+            }
+            reader.skip(wireType: wire)
+        }
+        return nil
     }
 
     // MARK: - Live Vehicles (GTFS-RT Protobuf)
@@ -312,6 +651,11 @@ private struct ProtoReader {
             if shift >= 64 { return nil }
         }
         return nil
+    }
+
+    mutating func readInt32() -> Int? {
+        guard let v = readVarint() else { return nil }
+        return Int(Int32(bitPattern: UInt32(truncatingIfNeeded: v)))
     }
 
     mutating func readLengthDelimited() -> [UInt8]? {

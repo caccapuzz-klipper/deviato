@@ -80,4 +80,109 @@ void main() {
     expect(restored.patterns, hasLength(2));
     expect(restored.patterns.firstWhere((p) => p.isMetro).trips, hasLength(3));
   });
+
+  test('filtra start_date/end_date di calendar.txt e exception_type 1/2 in calendar_dates.txt',
+      () async {
+    final tempDir = await Directory.systemTemp.createTemp('gtfs_cal_test_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    File('${tempDir.path}/routes.txt').writeAsStringSync(
+      'route_id,route_short_name,route_long_name,route_type,route_color\n'
+      '4U,4,Falchera - Drosso,0,0000CC\n'
+      '68U,68,Caffaro - Frejus,3,00CC00\n'
+      '90U,90,Scaduta,3,999999\n'
+      '91U,91,Futura,3,999999\n'
+      '92U,92,Rimossa,3,999999\n',
+    );
+    File('${tempDir.path}/stops.txt').writeAsStringSync(
+      'stop_id,stop_code,stop_name,stop_lat,stop_lon\n'
+      'S1,1,Stop A,45.0700,7.6800\n'
+      'S2,2,Stop B,45.0650,7.6800\n',
+    );
+    // Riferimento: 2026-12-29 (martedì), finestra [2026-12-29 .. 2027-01-12]
+    File('${tempDir.path}/calendar.txt').writeAsStringSync(
+      'service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n'
+      'ATTIVO,1,1,1,1,1,0,0,20261201,20270301\n'
+      'SCADUTO,1,1,1,1,1,1,1,20260601,20261220\n'
+      'FUTURO,1,1,1,1,1,1,1,20270201,20270601\n'
+      'SOLO_SAB_DOM_CANC,0,0,0,0,0,1,1,20261229,20270112\n',
+    );
+    // Rimozione di sabato 2027-01-02 e 2027-01-09 per SOLO_SAB_DOM_CANC (resta solo domenica).
+    // Aggiunta eccezione=1 in finestra (2027-01-01 venerdi) e fuori finestra (2027-02-15).
+    File('${tempDir.path}/calendar_dates.txt').writeAsStringSync(
+      'service_id,date,exception_type\n'
+      'SOLO_SAB_DOM_CANC,20270102,2\n'
+      'SOLO_SAB_DOM_CANC,20270109,2\n'
+      'EXTRA_IN,20270101,1\n'
+      'EXTRA_OUT,20270215,1\n',
+    );
+    File('${tempDir.path}/trips.txt').writeAsStringSync(
+      'route_id,service_id,trip_id,direction_id,trip_headsign\n'
+      '4U,ATTIVO,T4,0,A\n'
+      '68U,EXTRA_IN,T68,0,A\n'
+      '90U,SCADUTO,T90,0,A\n'
+      '91U,FUTURO,T91,0,A\n'
+      '92U,SOLO_SAB_DOM_CANC,T92,0,A\n'
+      '68U,EXTRA_OUT,T68_OUT,0,A\n',
+    );
+    File('${tempDir.path}/stop_times.txt').writeAsStringSync(
+      'trip_id,arrival_time,departure_time,stop_id,stop_sequence\n'
+      'T4,08:00:00,08:00:00,S1,1\n'
+      'T4,08:10:00,08:10:00,S2,2\n'
+      'T68,08:05:00,08:05:00,S1,1\n'
+      'T68,08:15:00,08:15:00,S2,2\n'
+      'T90,08:10:00,08:10:00,S1,1\n'
+      'T90,08:20:00,08:20:00,S2,2\n'
+      'T91,08:12:00,08:12:00,S1,1\n'
+      'T91,08:22:00,08:22:00,S2,2\n'
+      'T92,08:15:00,08:15:00,S1,1\n'
+      'T92,08:25:00,08:25:00,S2,2\n'
+      'T68_OUT,09:00:00,09:00:00,S1,1\n'
+      'T68_OUT,09:10:00,09:10:00,S2,2\n',
+    );
+
+    final bundle = await const TimetableCompiler().compile(
+      tempDir,
+      referenceDate: DateTime(2026, 12, 29),
+    );
+
+    final routeIds = bundle.patterns.map((p) => p.routeId).toSet();
+    expect(routeIds, containsAll(['4U', '68U', '92U']));
+    expect(routeIds.contains('90U'), isFalse);
+    expect(routeIds.contains('91U'), isFalse);
+
+    final t68Trips = bundle.patterns.firstWhere((p) => p.routeId == '68U').trips;
+    expect(t68Trips.map((t) => t.tripId), ['T68']);
+
+    final t92Trip = bundle.patterns.firstWhere((p) => p.routeId == '92U').trips.single;
+    expect(t92Trip.serviceMask & ServiceDayMask.saturday, 0);
+    expect(t92Trip.serviceMask & ServiceDayMask.sunday, isNonZero);
+
+    // Verifica bitmask esatta a 14 giorni e round-trip gzip
+    expect(bundle.calendarStartDate, DateTime(2026, 12, 29));
+    final restored = TimetableBundle.fromGzipBytes(bundle.toGzipBytes());
+    expect(restored.calendarStartDate, DateTime(2026, 12, 29));
+    final restoredT68 =
+        restored.patterns.firstWhere((p) => p.routeId == '68U').trips.single;
+    // EXTRA_IN gira solo venerdì 2027-01-01 (offset 3), NON mercoledì 2026-12-30 (offset 1)
+    expect(
+      restoredT68.runsOnDate(DateTime(2027, 1, 1), restored.calendarStartDate),
+      isTrue,
+    );
+    expect(
+      restoredT68.runsOnDate(DateTime(2026, 12, 30), restored.calendarStartDate),
+      isFalse,
+    );
+    // T92: sabato 2027-01-02 rimosso (false), domenica 2027-01-03 attivo (true)
+    final restoredT92 =
+        restored.patterns.firstWhere((p) => p.routeId == '92U').trips.single;
+    expect(
+      restoredT92.runsOnDate(DateTime(2027, 1, 2), restored.calendarStartDate),
+      isFalse,
+    );
+    expect(
+      restoredT92.runsOnDate(DateTime(2027, 1, 3), restored.calendarStartDate),
+      isTrue,
+    );
+  });
 }

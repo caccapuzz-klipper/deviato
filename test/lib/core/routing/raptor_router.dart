@@ -344,7 +344,8 @@ class RaptorRouter {
               stopPos: pos,
               stopId: stop.id,
               minDepartureSec: neededDep,
-              serviceMask: serviceMask,
+              queryDate: dayStart,
+              calendarStart: timetable.calendarStartDate,
               realtime: realtime,
             );
             if (found != null &&
@@ -416,7 +417,8 @@ class RaptorRouter {
     required int stopPos,
     required String stopId,
     required int minDepartureSec,
-    required int serviceMask,
+    required DateTime queryDate,
+    required DateTime? calendarStart,
     required RealtimeDelayOverlay? realtime,
   }) {
     final trips = pattern.trips;
@@ -441,7 +443,7 @@ class RaptorRouter {
 
     for (var i = startIdx; i < trips.length; i++) {
       final trip = trips[i];
-      if (!trip.runsOnMask(serviceMask)) continue;
+      if (!trip.runsOnDate(queryDate, calendarStart)) continue;
       if (realtime != null && realtime.isCancelled(pattern, trip)) continue;
       final delay = realtime?.delaySecondsFor(
         pattern: pattern,
@@ -556,7 +558,8 @@ class RaptorRouter {
           pattern: pattern,
           stopPos: lbl.boardStopPos,
           boardTimeSec: lbl.boardTimeSec,
-          serviceMask: serviceMask,
+          queryDate: dayStart,
+          calendarStart: timetable.calendarStartDate,
         );
 
         final depTime = dayStart.add(Duration(seconds: lbl.boardTimeSec));
@@ -738,13 +741,14 @@ class RaptorRouter {
     required TimetablePattern pattern,
     required int stopPos,
     required int boardTimeSec,
-    required int serviceMask,
+    required DateTime queryDate,
+    required DateTime? calendarStart,
   }) {
     final minWin = boardTimeSec - 35 * 60;
     final maxWin = boardTimeSec + 35 * 60;
     final times = <int>[];
     for (final t in pattern.trips) {
-      if (!t.runsOnMask(serviceMask)) continue;
+      if (!t.runsOnDate(queryDate, calendarStart)) continue;
       final dep = t.departureMinutes[stopPos] * 60;
       if (dep >= minWin && dep <= maxWin) {
         times.add(dep);
@@ -770,7 +774,8 @@ class RaptorRouter {
     Point targetPt,
     double maxWalkMeters,
   ) {
-    final out = <({int stopIdx, double distMeters, int walkSec})>[];
+    final metroStops = <({int stopIdx, double distMeters, int walkSec})>[];
+    final surfaceStops = <({int stopIdx, double distMeters, int walkSec})>[];
     final metroMax = math.max(maxWalkMeters, 1200.0);
     for (final s in timetable.stops) {
       final d = s.position.meters.distanceTo(targetPt);
@@ -779,11 +784,21 @@ class RaptorRouter {
         final walkSec = (d / WalkingRouter.walkingSpeedMetersPerSec)
             .round()
             .clamp(15, 3600);
-        out.add((stopIdx: s.index, distMeters: d, walkSec: walkSec));
+        final entry = (stopIdx: s.index, distMeters: d, walkSec: walkSec);
+        if (s.isMetro) {
+          metroStops.add(entry);
+        } else {
+          surfaceStops.add(entry);
+        }
       }
     }
-    out.sort((a, b) => a.distMeters.compareTo(b.distMeters));
-    return out.length <= 25 ? out : out.sublist(0, 25);
+    metroStops.sort((a, b) => a.distMeters.compareTo(b.distMeters));
+    surfaceStops.sort((a, b) => a.distMeters.compareTo(b.distMeters));
+    final cappedSurface =
+        surfaceStops.length <= 25 ? surfaceStops : surfaceStops.sublist(0, 25);
+    final combined = [...metroStops, ...cappedSurface];
+    combined.sort((a, b) => a.distMeters.compareTo(b.distMeters));
+    return combined;
   }
 
   static double _polylineMeters(List<TransitStop> stops) {

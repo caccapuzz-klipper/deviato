@@ -43,6 +43,9 @@ import 'package:gtt_deviazioni/core/llm/llm_con_budget.dart';
 import 'package:gtt_deviazioni/core/llm/openai_compatible_client.dart';
 import 'package:gtt_deviazioni/core/models/notice.dart';
 import 'package:gtt_deviazioni/core/models/transit.dart';
+import 'package:gtt_deviazioni/core/pipeline/geocoder.dart';
+import 'package:gtt_deviazioni/core/pipeline/vie_locali.dart';
+import 'package:gtt_deviazioni/core/pipeline/vie_osm.dart';
 import 'package:gtt_deviazioni/core/publish/pubblicatore.dart';
 import 'package:gtt_deviazioni/core/ricostruzione/ricostruzione.dart';
 import 'package:gtt_deviazioni/core/routing/timetable_compiler.dart';
@@ -121,17 +124,28 @@ Future<void> main(List<String> args) async {
   );
   final algoritmo = AlgoritmoPercorsi.daTesto(env['ALGORITMO_PERCORSI']);
   _log('algoritmo dei percorsi: ${algoritmo.numero}');
+  // Le vie di OpenStreetMap dal file che prepara `vie.yml`, se c'e':
+  // senza, si chiedono a Overpass come prima.
+  final fileVie = _arg(args, '--vie');
+  final vieLocali = fileVie == null ? null : VieLocali.leggi(File(fileVie));
+  _log(vieLocali == null
+      ? 'vie: da Overpass${fileVie == null ? "" : " (il file non si legge)"}'
+      : 'vie: ${vieLocali.quante} dal file del ${vieLocali.data}');
+  final geocoder = Geocoder(locali: vieLocali);
+  final service = DeviationService(
+    index: index,
+    llm: llm,
+    geocoder: geocoder,
+    vie: ViePerNome(locali: vieLocali),
+    algoritmo: algoritmo,
+    rilettureCambioAlgoritmo:
+        int.tryParse(env['RILETTURE_CAMBIO_ALGORITMO'] ?? '') ?? 5,
+    // Anche il cambio di algoritmo si ferma: il resto al giro dopo.
+    scadenzaCambioAlgoritmo: scadenza,
+  );
   final giro = await Pubblicatore(
     index: index,
-    service: DeviationService(
-      index: index,
-      llm: llm,
-      algoritmo: algoritmo,
-      rilettureCambioAlgoritmo:
-          int.tryParse(env['RILETTURE_CAMBIO_ALGORITMO'] ?? '') ?? 5,
-      // Anche il cambio di algoritmo si ferma: il resto al giro dopo.
-      scadenzaCambioAlgoritmo: scadenza,
-    ),
+    service: service,
   ).calcola(avvisi: avvisi, precedenti: precedenti, log: _log);
 
   // 5. I file.
@@ -211,15 +225,15 @@ Future<void> main(List<String> args) async {
   // 6. Scioperi dei trasporti dal Ministero delle Infrastrutture e dei Trasporti.
   try {
     final scioperi = await ScioperiMitSource().fetchScioperi();
-    if (_scrivi(
-      uscita,
-      'stato/scioperi.json',
-      {
-        'aggiornato': DateTime.now().toIso8601String(),
-        'fonte': 'Ministero delle Infrastrutture e dei Trasporti (mit.gov.it)',
-        'scioperi': [for (final s in scioperi) s.toJson()],
-      },
-    )) {
+    final payload = {
+      'aggiornato': DateTime.now().toIso8601String(),
+      'fonte': 'Ministero delle Infrastrutture e dei Trasporti (mit.gov.it)',
+      'scioperi': [for (final s in scioperi) s.toJson()],
+    };
+    if (_scrivi(uscita, 'scioperi.json', payload)) {
+      scritti++;
+    }
+    if (_scrivi(uscita, 'stato/scioperi.json', payload)) {
       scritti++;
     }
     _log('scioperi MIT: ${scioperi.length}');
@@ -230,9 +244,15 @@ Future<void> main(List<String> args) async {
   _log('fatto in ${DateTime.now().difference(inizio).inSeconds} s: '
       '${giro.stati.length} linee, ${giro.avvisi} avvisi, '
       '${llm.richieste} richieste al modello, '
+      '${service.letteARegole > 0 ? "${service.letteARegole} letti a regole, " : ""}'
       '${giro.daRitentare} da ritentare, '
       '$scritti file cambiati'
       '${llm.fermoPer != null ? ", modello fermo: ${llm.fermoPer}" : ""}');
+  if (geocoder.giu) {
+    _log('::warning::Photon non ha risposto a ${Geocoder.maxSenzaRisposta} '
+        'ricerche di fila: per il resto del giro non lo si e\' chiamato'
+        '${vieLocali == null ? ", e gli avvisi rimasti si rifanno al giro dopo." : ": ${geocoder.dalFile} vie trovate nel file locale."}');
+  }
   if (giro.errori.isNotEmpty) {
     _log('linee con errori: ${giro.errori.length}');
   }

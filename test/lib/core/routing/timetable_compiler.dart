@@ -16,21 +16,29 @@ class TimetableCompiler {
   const TimetableCompiler({
     this.maxFootpathMeters = 400.0,
     this.walkSpeedMetersPerSec = 1.25,
+    this.walkDetourFactor = 1.25,
     this.metroAccessPenaltySeconds = 90,
   });
 
   final double maxFootpathMeters;
   final double walkSpeedMetersPerSec;
+  final double walkDetourFactor;
   final int metroAccessPenaltySeconds;
 
   Future<TimetableBundle> compile(
     Directory gtfsDir, {
     DateTime? generatedAt,
+    DateTime? referenceDate,
   }) async {
+    final ref = referenceDate ?? DateTime.now();
+    final calStart = DateTime(ref.year, ref.month, ref.day);
     final feedVersion = await _readFeedVersion(gtfsDir);
     final routes = await _readRoutes(gtfsDir);
     final rawStops = await _readStops(gtfsDir);
-    final serviceMasks = await _readServiceMasks(gtfsDir);
+    final serviceCalendars = await _readServiceCalendars(
+      gtfsDir,
+      windowStart: calStart,
+    );
     final tripsMeta = await _readTrips(gtfsDir, routes);
     final frequencies = await _readFrequencies(gtfsDir);
     final stopTimes = await _readStopTimes(gtfsDir, tripsMeta.keys.toSet());
@@ -51,12 +59,17 @@ class TimetableCompiler {
       List<int> depMins,
     ) {
       if (stopIds.length < 2) return;
+      final cal = serviceCalendars[meta.serviceId];
+      final mask = cal?.serviceMask ??
+          (serviceCalendars.isNotEmpty ? 0 : ServiceDayMask.all);
+      final dayBits = cal?.dayBitmask ??
+          (serviceCalendars.isNotEmpty ? 0 : ((1 << 14) - 1));
+      if (mask == 0 || dayBits == 0) return;
       final isMetro = routes[meta.routeId]?.routeType == 1;
       for (final sid in stopIds) {
         usedStopIds.add(sid);
         if (isMetro) metroStopIds.add(sid);
       }
-      final mask = serviceMasks[meta.serviceId] ?? ServiceDayMask.all;
       final key = '${meta.routeId}|${meta.directionId}|${stopIds.join(",")}';
       final group = patternGroups.putIfAbsent(
         key,
@@ -74,6 +87,7 @@ class TimetableCompiler {
           serviceMask: mask,
           departureMinutes: depMins,
           arrivalMinutes: arrMins,
+          dayBitmask: dayBits,
         ),
       );
     }
@@ -177,6 +191,7 @@ class TimetableCompiler {
     return TimetableBundle(
       feedVersion: feedVersion,
       generatedAt: generatedAt ?? DateTime.now(),
+      calendarStartDate: calStart,
       stops: stops,
       patterns: patterns,
       footpaths: footpaths,
@@ -210,12 +225,18 @@ class TimetableCompiler {
             final d = pa.distanceTo(pts[j]);
             if (d > maxFootpathMeters) continue;
             final b = stops[j];
-            var secs = (d / walkSpeedMetersPerSec).round().clamp(30, 1800);
+            final roadMeters = d * walkDetourFactor;
+            var secs =
+                (roadMeters / walkSpeedMetersPerSec).round().clamp(30, 1800);
             if (a.isMetro || b.isMetro) {
               secs += metroAccessPenaltySeconds;
             }
             footpaths[i].add(
-              Footpath(toStopIndex: j, walkSeconds: secs, distanceMeters: d),
+              Footpath(
+                toStopIndex: j,
+                walkSeconds: secs,
+                distanceMeters: roadMeters,
+              ),
             );
           }
         }
@@ -303,43 +324,94 @@ class TimetableCompiler {
     return out;
   }
 
-  Future<Map<String, int>> _readServiceMasks(Directory dir) async {
-    final masks = <String, int>{};
+  static DateTime? _parseYyyymmdd(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.length != 8) return null;
+    final y = int.tryParse(trimmed.substring(0, 4));
+    final m = int.tryParse(trimmed.substring(4, 6));
+    final d = int.tryParse(trimmed.substring(6, 8));
+    if (y == null || m == null || d == null) return null;
+    return DateTime(y, m, d);
+  }
+
+  Future<Map<String, ({int serviceMask, int dayBitmask})>>
+      _readServiceCalendars(
+    Directory dir, {
+    required DateTime windowStart,
+  }) async {
+    const windowDays = 14;
+    final dayBitsByService = <String, int>{};
+
+    const dayColumns = [
+      'monday',
+      'tuesday',
+      'wednesday',
+      'thursday',
+      'friday',
+      'saturday',
+      'sunday',
+    ];
+
     var cols = <String, int>{};
     await for (final row in _rows(dir, 'calendar.txt', (c) => cols = c)) {
       final sid = Csv.field(row, cols, 'service_id');
       if (sid == null) continue;
-      var mask = 0;
-      const weekdays = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday'];
-      if (weekdays.any((d) => Csv.field(row, cols, d) == '1')) {
-        mask |= ServiceDayMask.weekday;
+      final start = _parseYyyymmdd(Csv.field(row, cols, 'start_date'));
+      final end = _parseYyyymmdd(Csv.field(row, cols, 'end_date'));
+      final activeWeekdays = <int>{};
+      for (var w = 0; w < 7; w++) {
+        if (Csv.field(row, cols, dayColumns[w]) == '1') {
+          activeWeekdays.add(w + 1); // DateTime.monday == 1 .. sunday == 7
+        }
       }
-      if (Csv.field(row, cols, 'saturday') == '1') {
-        mask |= ServiceDayMask.saturday;
+
+      var bits = 0;
+      for (var i = 0; i < windowDays; i++) {
+        final d = windowStart.add(Duration(days: i));
+        if (start != null && d.isBefore(start)) continue;
+        if (end != null && d.isAfter(end)) continue;
+        if (activeWeekdays.contains(d.weekday)) {
+          bits |= (1 << i);
+        }
       }
-      if (Csv.field(row, cols, 'sunday') == '1') {
-        mask |= ServiceDayMask.sunday;
-      }
-      if (mask != 0) masks[sid] = mask;
+      dayBitsByService[sid] = bits;
     }
 
-    // Integra service_id definiti solo in calendar_dates.txt (exception_type=1).
+    // Integra eccezioni da calendar_dates.txt giorno per giorno (1=aggiunta, 2=rimozione).
     var dateCols = <String, int>{};
     await for (final row
         in _rows(dir, 'calendar_dates.txt', (c) => dateCols = c)) {
       final sid = Csv.field(row, dateCols, 'service_id');
       final rawDate = Csv.field(row, dateCols, 'date');
       final excType = Csv.field(row, dateCols, 'exception_type');
-      if (sid == null || rawDate == null || excType != '1') continue;
-      if (rawDate.length != 8) continue;
-      final y = int.tryParse(rawDate.substring(0, 4));
-      final m = int.tryParse(rawDate.substring(4, 6));
-      final d = int.tryParse(rawDate.substring(6, 8));
-      if (y == null || m == null || d == null) continue;
-      masks[sid] = (masks[sid] ?? 0) | ServiceDayMask.forDate(DateTime(y, m, d));
+      if (sid == null || rawDate == null) continue;
+      final date = _parseYyyymmdd(rawDate);
+      if (date == null) continue;
+      dayBitsByService.putIfAbsent(sid, () => 0);
+      final offset = date.difference(windowStart).inDays;
+      if (offset < 0 || offset >= windowDays) continue;
+
+      if (excType == '1') {
+        dayBitsByService[sid] = (dayBitsByService[sid] ?? 0) | (1 << offset);
+      } else if (excType == '2') {
+        dayBitsByService[sid] = (dayBitsByService[sid] ?? 0) & ~(1 << offset);
+      }
     }
 
-    return masks;
+    final result = <String, ({int serviceMask, int dayBitmask})>{};
+    for (final entry in dayBitsByService.entries) {
+      final bits = entry.value;
+      var mask = 0;
+      for (var i = 0; i < windowDays; i++) {
+        if ((bits & (1 << i)) != 0) {
+          final d = windowStart.add(Duration(days: i));
+          mask |= ServiceDayMask.forDate(d);
+        }
+      }
+      result[entry.key] = (serviceMask: mask, dayBitmask: bits);
+    }
+    return result;
   }
 
   Future<Map<String, _TripMeta>> _readTrips(

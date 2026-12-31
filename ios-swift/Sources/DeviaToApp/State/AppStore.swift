@@ -127,6 +127,14 @@ struct PrecomputedMapLine: Identifiable {
     let isDashed: Bool
 }
 
+struct InspectedDepartureMapOverlay: Equatable {
+    let line: TransitLine
+    let shape: RouteShape
+    let boardingStop: TransitStop
+    let color: Color
+    let skippedStopIds: Set<String>
+}
+
 // MARK: - Active Guidance State
 
 struct ActiveGuidanceState: Equatable {
@@ -180,6 +188,7 @@ enum SelectedSheetRoute: Identifiable, Equatable {
     case stop(TransitStop)
     case unifiedSearch(pickingOrigin: Bool, savingFavoritePreset: String? = nil)
     case tripPlanner
+    case qrScanner
     case settings
 
     var id: String {
@@ -188,6 +197,7 @@ enum SelectedSheetRoute: Identifiable, Equatable {
         case .stop(let s): return "stop-\(s.id)"
         case .unifiedSearch(let p, let f): return "search-\(p)-\(f ?? "")"
         case .tripPlanner: return "planner"
+        case .qrScanner: return "qr-scanner"
         case .settings: return "settings"
         }
     }
@@ -284,12 +294,20 @@ final class AppStore {
     var originPlace: PlaceSelection?
     var destinationPlace: PlaceSelection?
     var plannedDepartureDate: Date? = nil
+    var queryTimeMode: QueryTimeMode = .departNow
     var preferLessWalking = false {
         didSet { UserDefaults.standard.set(preferLessWalking, forKey: preferLessWalkingKey) }
     }
+    var avoidDeviations = false {
+        didSet { UserDefaults.standard.set(avoidDeviations, forKey: avoidDeviationsKey) }
+    }
     var isPlanningTrips = false
     var plannedOptions: [TripOption] = []
+
+    // MIT Strikes (`scioperi.json`)
+    var upcomingStrikes: [StrikeNotice] = []
     var selectedTripOption: TripOption?
+    var inspectedDepartureOverlay: InspectedDepartureMapOverlay?
     var walkingPolylinesByLegId: [String: [CLLocationCoordinate2D]] = [:]
 
     // Active persistent guidance
@@ -319,6 +337,7 @@ final class AppStore {
     private let includeScheduledKey = "deviato_setting_include_scheduled"
     private let mapStyleKey = "deviato_setting_map_style"
     private let preferLessWalkingKey = "deviato_setting_less_walking"
+    private let avoidDeviationsKey = "deviato_setting_avoid_deviations"
 
     private init() {
         self.planner = TripPlannerService(repository: repository, liveClient: liveClient)
@@ -459,7 +478,15 @@ final class AppStore {
 
     var isDataStale: Bool {
         guard let updated = dataUpdatedAt else { return false }
-        return Date().timeIntervalSince(updated) > 90 * 60
+        return StaleDataEvaluator.isStale(generatedAt: updated, now: Date())
+    }
+
+    var staleDataBannerText: String? {
+        guard let updated = dataUpdatedAt,
+              StaleDataEvaluator.isStale(generatedAt: updated, now: Date()) else {
+            return nil
+        }
+        return "Avvisi deviazioni fermi \(StaleDataEvaluator.sinceLabel(generatedAt: updated, now: Date())). Gli arrivi live alle paline restano aggiornati."
     }
 
     @discardableResult
@@ -467,12 +494,14 @@ final class AppStore {
         isLoadingIndex = true
         indexError = nil
         lastRefreshFailed = false
-        async let idxTask = try? repository.loadLineIndex(forceRefresh: force)
+        if force {
+            await repository.clearMemoryCache()
+        }
         async let devTask = repository.loadDeviationsSummary(forceRefresh: force)
-        async let stopsTask = try? repository.loadStopIndex(forceRefresh: force)
+        async let strikesTask = repository.loadStrikes(forceRefresh: force)
 
         var succeeded = false
-        if let idx = await idxTask {
+        if let idx = try? await repository.loadLineIndex(forceRefresh: force) {
             self.lines = idx.lines
             self.lineShortNameByRouteId = Dictionary(uniqueKeysWithValues: idx.lines.map { ($0.routeId, $0.shortName) })
             self.dataUpdatedAt = idx.generatedAt
@@ -487,7 +516,10 @@ final class AppStore {
         if let dev = await devTask {
             self.deviationsSummary = dev
         }
-        if let stops = await stopsTask {
+        let fetchedStrikes = await strikesTask
+        self.upcomingStrikes = fetchedStrikes.filter { $0.isUpcoming(daysAhead: 7) }
+        // Load stop index after line index so cachedIndex orders stop passages (Metro first).
+        if let stops = try? await repository.loadStopIndex(forceRefresh: force) {
             self.stopIndex = stops
             var routeMap: [String: [String]] = [:]
             routeMap.reserveCapacity(stops.stops.count)
@@ -595,16 +627,58 @@ final class AppStore {
         liveVehicles = []
     }
 
+    func openQRScanner() {
+        activeModal = .qrScanner
+    }
+
+    /// Resolves a GTT stop code scanned from a QR code (or typed manually) and opens its stop sheet.
+    @discardableResult
+    func openStopByQRCode(_ code: String) async -> Bool {
+        let clean = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return false }
+
+        if stopIndex.stops.isEmpty {
+            _ = await refreshIndex(force: false)
+        }
+
+        if guidance == nil {
+            clearMapSelection()
+        }
+
+        if let match = stopIndex.stops.first(where: { $0.stop.code == clean }) {
+            focusMap(on: [match.stop.coordinate])
+            activeModal = .stop(match.stop)
+            return true
+        }
+        if let fav = favoriteStops.first(where: { $0.code == clean }) {
+            let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
+            focusMap(on: [stop.coordinate])
+            activeModal = .stop(stop)
+            return true
+        }
+        // Fallback: open palina directly so live GTT arrivals can still be queried by palina code.
+        let directStop = TransitStop(id: clean, code: clean, name: "Palina \(clean)", coordinate: .turinCenter)
+        activeModal = .stop(directStop)
+        return true
+    }
+
     func handleDeepLink(_ url: URL) {
+        if let qrCode = GTTStopQRParser.extractStopCode(from: url.absoluteString),
+           url.scheme?.lowercased() != "deviato" {
+            Task { _ = await openStopByQRCode(qrCode) }
+            return
+        }
         guard url.scheme == "deviato" else { return }
         switch url.host {
         case "guidance":
             expandGuidance()
+        case "qr":
+            activeModal = .qrScanner
         case "widget-setup":
             activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: "WIDGET")
         case "stop":
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-            let code = comps?.queryItems?.first(where: { $0.name == "code" })?.value
+            let code = comps?.queryItems?.first(where: { $0.name == "code" || $0.name == "palina" })?.value
             let idParam = comps?.queryItems?.first(where: { $0.name == "id" })?.value
             let nameParam = comps?.queryItems?.first(where: { $0.name == "name" })?.value?.removingPercentEncoding
 
@@ -813,13 +887,17 @@ final class AppStore {
         let requestId = UUID()
         activePlanningRequestId = requestId
         isPlanningTrips = true
+        let effectiveDate = plannedDepartureDate ?? Date()
+        let effectiveMode: QueryTimeMode = plannedDepartureDate == nil ? .departNow : queryTimeMode
         let results = await planner.planTrips(
             from: originCoord,
             originName: originName,
             to: dest.coordinate,
             destinationName: dest.name,
-            at: plannedDepartureDate ?? Date(),
+            at: effectiveDate,
+            timeMode: effectiveMode,
             preferLessWalking: preferLessWalking,
+            avoidDeviations: avoidDeviations,
             includeScheduledTrips: includeScheduledTrips
         )
         guard activePlanningRequestId == requestId else { return }
@@ -854,6 +932,16 @@ final class AppStore {
             await loadFullRouteBackgroundShapes(for: option)
             await resolveWalkingRoutes(for: option)
         }
+    }
+
+    func setInspectedDepartureOverlay(_ overlay: InspectedDepartureMapOverlay) {
+        inspectedDepartureOverlay = overlay
+        let coords = overlay.shape.points.isEmpty ? [overlay.boardingStop.coordinate] : overlay.shape.points
+        focusMap(on: coords)
+    }
+
+    func clearInspectedDepartureOverlay() {
+        inspectedDepartureOverlay = nil
     }
 
     /// Precomputes active segment polylines & per-line colors once (zero work in Map `body`).
@@ -1267,6 +1355,9 @@ final class AppStore {
         }
         if d.object(forKey: preferLessWalkingKey) != nil {
             preferLessWalking = d.bool(forKey: preferLessWalkingKey)
+        }
+        if d.object(forKey: avoidDeviationsKey) != nil {
+            avoidDeviations = d.bool(forKey: avoidDeviationsKey)
         }
         if let rawStyle = d.string(forKey: mapStyleKey), let parsed = MapStyleChoice(rawValue: rawStyle) {
             mapStyleChoice = parsed

@@ -80,6 +80,7 @@ class TimetableTrip {
     required this.serviceMask,
     required List<int> departureMinutes,
     required List<int> arrivalMinutes,
+    this.dayBitmask,
   })  : departureMinutes = Uint16List.fromList(departureMinutes),
         arrivalMinutes = Uint16List.fromList(arrivalMinutes);
 
@@ -88,7 +89,26 @@ class TimetableTrip {
   final Uint16List departureMinutes;
   final Uint16List arrivalMinutes;
 
+  /// Bitmask esatta a 14 bit per i 14 giorni a partire da
+  /// [TimetableBundle.calendarStartDate] (bit i = giorno +i).
+  /// `null` nei bundle legacy: in quel caso si usa [serviceMask].
+  final int? dayBitmask;
+
   bool runsOnMask(int mask) => (serviceMask & mask) != 0;
+
+  bool runsOnDate(DateTime date, DateTime? calendarStart) {
+    final bits = dayBitmask;
+    if (bits != null && calendarStart != null) {
+      final d = DateTime(date.year, date.month, date.day);
+      final start =
+          DateTime(calendarStart.year, calendarStart.month, calendarStart.day);
+      final offset = d.difference(start).inDays;
+      if (offset >= 0 && offset < 14) {
+        return (bits & (1 << offset)) != 0;
+      }
+    }
+    return runsOnMask(ServiceDayMask.forDate(date));
+  }
 
   List<Object?> toCompactJson() {
     // Delta encoding rispetto alla partenza iniziale per compattare il JSON gzip.
@@ -105,7 +125,14 @@ class TimetableTrip {
       prevArr = a;
       prevDep = d;
     }
-    return [tripId, serviceMask, baseDep, arrDeltas, depDeltas];
+    return [
+      tripId,
+      serviceMask,
+      baseDep,
+      arrDeltas,
+      depDeltas,
+      if (dayBitmask != null) dayBitmask,
+    ];
   }
 
   factory TimetableTrip.fromCompactJson(List<dynamic> raw) {
@@ -114,6 +141,7 @@ class TimetableTrip {
     final baseDep = raw[2] as int;
     final arrDeltas = (raw[3] as List).cast<int>();
     final depDeltas = (raw[4] as List).cast<int>();
+    final dayBits = raw.length > 5 ? (raw[5] as num?)?.toInt() : null;
     final arr = List<int>.filled(arrDeltas.length, 0);
     final dep = List<int>.filled(depDeltas.length, 0);
     var prevA = baseDep;
@@ -129,6 +157,7 @@ class TimetableTrip {
       serviceMask: mask,
       departureMinutes: dep,
       arrivalMinutes: arr,
+      dayBitmask: dayBits,
     );
   }
 }
@@ -234,11 +263,13 @@ class TimetableBundle {
     required this.stops,
     required this.patterns,
     required this.footpaths,
+    this.calendarStartDate,
   })  : stopIndexById = {for (final s in stops) s.id: s.index},
         patternsByStop = _buildPatternsByStop(stops.length, patterns);
 
   final String? feedVersion;
   final DateTime generatedAt;
+  final DateTime? calendarStartDate;
   final List<TimetableStop> stops;
   final List<TimetablePattern> patterns;
   final List<List<Footpath>> footpaths;
@@ -270,6 +301,8 @@ class TimetableBundle {
         'v': 1,
         'feed': feedVersion,
         'gen': generatedAt.toUtc().toIso8601String(),
+        if (calendarStartDate != null)
+          'calStart': _formatYmd(calendarStartDate!),
         'stops': [for (final s in stops) s.toCompactJson()],
         'patterns': [for (final p in patterns) p.toCompactJson()],
         'footpaths': [
@@ -277,6 +310,22 @@ class TimetableBundle {
             [for (final f in list) f.toCompactJson()],
         ],
       };
+
+  static String _formatYmd(DateTime d) =>
+      '${d.year.toString().padLeft(4, "0")}-'
+      '${d.month.toString().padLeft(2, "0")}-'
+      '${d.day.toString().padLeft(2, "0")}';
+
+  static DateTime? _parseYmd(String? raw) {
+    if (raw == null) return null;
+    final parts = raw.trim().split('-');
+    if (parts.length != 3) return null;
+    final y = int.tryParse(parts[0]);
+    final m = int.tryParse(parts[1]);
+    final d = int.tryParse(parts[2]);
+    if (y == null || m == null || d == null) return null;
+    return DateTime(y, m, d);
+  }
 
   factory TimetableBundle.fromJson(Map<String, dynamic> j) {
     final rawStops = (j['stops'] as List).cast<List<dynamic>>();
@@ -300,6 +349,7 @@ class TimetableBundle {
       feedVersion: j['feed'] as String?,
       generatedAt:
           DateTime.tryParse(j['gen'] as String? ?? '')?.toLocal() ?? DateTime.now(),
+      calendarStartDate: _parseYmd(j['calStart'] as String?),
       stops: stops,
       patterns: patterns,
       footpaths: footpaths,

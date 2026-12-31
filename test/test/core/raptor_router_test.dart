@@ -304,4 +304,76 @@ void main() {
       isTrue,
     );
   });
+
+  test('mantiene la Metro M1 anche con oltre 25 fermate bus più vicine', () {
+    final manyStops = <TimetableStop>[];
+    for (var i = 0; i < 30; i++) {
+      // 30 fermate bus entro 250m dall'origine e dalla destinazione (non collegate).
+      manyStops.add(TimetableStop(
+        index: i,
+        id: 'BUS_$i',
+        code: 'B$i',
+        name: 'Bus Stop $i',
+        lat: 45.0700 + (i * 0.00005),
+        lon: 7.6800,
+      ));
+    }
+    // Due stazioni Metro a ~900m (oltre le 25 fermate bus più vicine).
+    manyStops.add(const TimetableStop(
+      index: 30,
+      id: 'M_A',
+      code: 'MA',
+      name: 'Metro Origine',
+      lat: 45.0620,
+      lon: 7.6800,
+      isMetro: true,
+    ));
+    manyStops.add(const TimetableStop(
+      index: 31,
+      id: 'M_B',
+      code: 'MB',
+      name: 'Metro Destinazione',
+      lat: 45.0420,
+      lon: 7.6800,
+      isMetro: true,
+    ));
+
+    final bundle = TimetableBundle(
+      feedVersion: '20261215',
+      generatedAt: DateTime(2026, 12, 15, 8, 0),
+      stops: manyStops,
+      footpaths: List.generate(manyStops.length, (_) => <Footpath>[]),
+      patterns: [
+        TimetablePattern(
+          patternId: 'M1:0:0',
+          routeId: 'METROU',
+          shortName: 'M1',
+          routeType: 1,
+          directionId: 0,
+          headsign: 'BENGASI',
+          stopIndices: const [30, 31],
+          trips: [
+            TimetableTrip(
+              tripId: 'M1_1',
+              serviceMask: ServiceDayMask.all,
+              departureMinutes: const [500, 505],
+              arrivalMinutes: const [500, 505],
+            ),
+          ],
+        ),
+      ],
+    );
+
+    final options = const RaptorRouter().route(
+      RaptorQuery(
+        origin: const GeoPoint(45.0700, 7.6800),
+        destination: const GeoPoint(45.0420, 7.6800),
+        time: DateTime(2026, 12, 15, 8, 0),
+      ),
+      timetable: bundle,
+    );
+
+    expect(options, isNotEmpty);
+    expect(options.first.transitLegs.first.line?.shortName, 'M1');
+  });
 }

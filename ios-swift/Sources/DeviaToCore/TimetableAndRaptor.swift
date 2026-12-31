@@ -47,16 +47,42 @@ public struct TimetableTrip: Sendable, Equatable {
     public let serviceMask: Int
     public let departureMinutes: [Int]
     public let arrivalMinutes: [Int]
+    /// Optional 14-day exact bitmask relative to `TimetableBundle.calendarStartDate` (bit `i` = day `+i`).
+    public let dayBitmask: Int?
 
-    public init(tripId: String, serviceMask: Int, departureMinutes: [Int], arrivalMinutes: [Int]) {
+    public init(
+        tripId: String,
+        serviceMask: Int,
+        departureMinutes: [Int],
+        arrivalMinutes: [Int],
+        dayBitmask: Int? = nil
+    ) {
         self.tripId = tripId
         self.serviceMask = serviceMask
         self.departureMinutes = departureMinutes
         self.arrivalMinutes = arrivalMinutes
+        self.dayBitmask = dayBitmask
     }
 
     public func runsOn(mask: Int) -> Bool {
         (serviceMask & mask) != 0
+    }
+
+    public func runsOn(
+        date: Date,
+        calendarStart: Date?,
+        fallbackMask: Int,
+        calendar: Calendar = .current
+    ) -> Bool {
+        if let dayBitmask, let calendarStart {
+            let d = calendar.startOfDay(for: date)
+            let start = calendar.startOfDay(for: calendarStart)
+            if let offset = calendar.dateComponents([.day], from: start, to: d).day,
+               offset >= 0 && offset < 14 {
+                return (dayBitmask & (1 << offset)) != 0
+            }
+        }
+        return runsOn(mask: fallbackMask)
     }
 }
 
@@ -126,6 +152,7 @@ public struct TimetableFootpath: Sendable, Equatable {
 public struct TimetableBundle: Sendable {
     public let feedVersion: String?
     public let generatedAt: Date
+    public let calendarStartDate: Date?
     public let stops: [TimetableStop]
     public let patterns: [TimetablePattern]
     public let footpaths: [[TimetableFootpath]]
@@ -135,12 +162,14 @@ public struct TimetableBundle: Sendable {
     public init(
         feedVersion: String? = nil,
         generatedAt: Date = Date(),
+        calendarStartDate: Date? = nil,
         stops: [TimetableStop],
         patterns: [TimetablePattern],
         footpaths: [[TimetableFootpath]]
     ) {
         self.feedVersion = feedVersion
         self.generatedAt = generatedAt
+        self.calendarStartDate = calendarStartDate
         self.stops = stops
         self.patterns = patterns
         self.footpaths = footpaths
@@ -159,7 +188,7 @@ public struct TimetableBundle: Sendable {
         self.patternsByStop = byStop
     }
 
-    public static func fromJSONData(_ data: Data) throws -> TimetableBundle {
+    public static func fromJSONData(_ data: Data, calendar: Calendar = .current) throws -> TimetableBundle {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawStops = root["stops"] as? [[Any]],
               let rawPatterns = root["patterns"] as? [[String: Any]] else {
@@ -168,6 +197,7 @@ public struct TimetableBundle: Sendable {
 
         let feed = root["feed"] as? String
         let gen = TimeFormatterUtil.parseISO8601(root["gen"] as? String) ?? Date()
+        let calStart = parseYMD(root["calStart"] as? String, calendar: calendar)
 
         let stops: [TimetableStop] = rawStops.enumerated().compactMap { (index, row) in
             guard row.count >= 5,
@@ -208,6 +238,7 @@ public struct TimetableBundle: Sendable {
                       let depDeltas = row[4] as? [NSNumber] else {
                     return nil
                 }
+                let dayBits = row.count > 5 ? (row[5] as? NSNumber)?.intValue : nil
                 var arr = Array(repeating: 0, count: arrDeltas.count)
                 var dep = Array(repeating: 0, count: depDeltas.count)
                 var prevA = baseDep
@@ -223,7 +254,8 @@ public struct TimetableBundle: Sendable {
                     tripId: tripId,
                     serviceMask: mask,
                     departureMinutes: dep,
-                    arrivalMinutes: arr
+                    arrivalMinutes: arr,
+                    dayBitmask: dayBits
                 )
             }
 
@@ -263,29 +295,51 @@ public struct TimetableBundle: Sendable {
         return TimetableBundle(
             feedVersion: feed,
             generatedAt: gen,
+            calendarStartDate: calStart,
             stops: stops,
             patterns: patterns,
             footpaths: footpaths
         )
     }
+
+    private static func parseYMD(_ raw: String?, calendar: Calendar) -> Date? {
+        guard let raw else { return nil }
+        let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "-")
+        guard parts.count == 3,
+              let y = Int(parts[0]),
+              let m = Int(parts[1]),
+              let d = Int(parts[2]) else {
+            return nil
+        }
+        return calendar.date(from: DateComponents(year: y, month: m, day: d))
+    }
 }
 
-// MARK: - RAPTOR Router (max 2 transfers, calendar-aware, Metro M1 1200m static)
+// MARK: - Enhanced RAPTOR Router (Range sweep, seconds precision, GTFS-RT, arriveBy, corridor grouping)
 
 public struct RaptorRouter: Sendable {
     public init() {}
 
     private struct Label: Sendable {
-        let arrivalMinute: Int
+        let arrivalSec: Int
         let prevStopIdx: Int?
         let prevRound: Int
+        let prevWasWalk: Bool
         let isWalk: Bool
         let patternIdx: Int?
         let tripIdx: Int?
         let boardStopPos: Int
         let alightStopPos: Int
         let walkMeters: Double
-        let boardMinute: Int
+        let boardSec: Int
+        let delaySec: Int?
+        let isRealtime: Bool
+    }
+
+    private struct ScoredOption {
+        let option: TripOption
+        let departureSec: Int
+        let arrivalSec: Int
     }
 
     public func plan(
@@ -294,9 +348,12 @@ public struct RaptorRouter: Sendable {
         to destination: GeoCoordinate,
         destinationName: String = "Destinazione",
         at departureDate: Date,
+        timeMode: QueryTimeMode = .departNow,
         timetable: TimetableBundle,
+        realtime: RealtimeDelayOverlay? = nil,
         deviations: NetworkDeviationsSummary? = nil,
         preferLessWalking: Bool = false,
+        avoidDeviations: Bool = false,
         maxTransfers: Int = GTTConfig.maxTransfers,
         calendar: Calendar = .current
     ) -> [TripOption] {
@@ -304,83 +361,240 @@ public struct RaptorRouter: Sendable {
         guard stopCount > 0 else { return [] }
 
         let dayMask = ServiceDayMask.forDate(departureDate, calendar: calendar)
-        let comps = calendar.dateComponents([.hour, .minute], from: departureDate)
-        let startMinute = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        let comps = calendar.dateComponents([.hour, .minute, .second], from: departureDate)
+        let querySec = (comps.hour ?? 0) * 3600 + (comps.minute ?? 0) * 60 + (comps.second ?? 0)
         let startOfDay = calendar.startOfDay(for: departureDate)
         let walkRadius = preferLessWalking ? 480.0 : GTTConfig.defaultWalkRadiusMeters
         let maxRounds = min(maxTransfers, GTTConfig.maxTransfers) + 1 // k=1..3 (0..2 transfers)
 
-        // Nearby origin stops (extended 1200m radius for Metro M1 stations!)
-        var originAccess: [(stopIdx: Int, walkMeters: Double, walkMinutes: Int)] = []
-        var destEgress: [Int: (walkMeters: Double, walkMinutes: Int)] = [:]
+        var collected: [ScoredOption] = []
+
+        // Direct walk-only option for short trips (<= 1800m straight-line).
+        let directDist = origin.distance(to: destination)
+        if directDist <= 1800.0 {
+            let roadDist = directDist * GTTConfig.walkDetourFactor
+            let walkSec = max(60, Int(ceil(roadDist / GTTConfig.walkingSpeedMetersPerSecond)))
+            let walkWeight = preferLessWalking ? 35.0 : 140.0
+            let walkScore = Double(walkSec) / 60.0 + roadDist / walkWeight
+            let depSec = timeMode == .arriveBy ? max(0, querySec - walkSec) : querySec
+            let arrSec = depSec + walkSec
+            let walkLeg = TripLeg(
+                type: .walk,
+                fromName: originName,
+                toName: destinationName,
+                points: [origin, destination],
+                distanceMeters: roadDist,
+                durationSeconds: walkSec
+            )
+            collected.append(
+                ScoredOption(
+                    option: TripOption(
+                        id: "walk-only-\(Int(roadDist))",
+                        legs: [walkLeg],
+                        totalDurationSeconds: walkSec,
+                        totalWalkMeters: roadDist,
+                        transfers: 0,
+                        scoreMinutes: walkScore,
+                        departureTime: startOfDay.addingTimeInterval(TimeInterval(depSec)),
+                        arrivalTime: startOfDay.addingTimeInterval(TimeInterval(arrSec))
+                    ),
+                    departureSec: depSec,
+                    arrivalSec: arrSec
+                )
+            )
+        }
+
+        // Nearby origin & destination stops (extended 1200m radius for Metro M1 + 90s access penalty).
+        var originAccess: [(stopIdx: Int, walkMeters: Double, walkSec: Int)] = []
+        var destEgress: [Int: (walkMeters: Double, walkSec: Int)] = [:]
 
         for stop in timetable.stops {
             let maxR = stop.isMetro ? GTTConfig.metroWalkRadiusMeters : walkRadius
             let dOrigin = origin.distance(to: stop.coordinate)
             if dOrigin <= maxR {
-                let wMin = max(1, Int((dOrigin / GTTConfig.walkingSpeedMetersPerSecond / 60.0).ceilOrZero()))
-                originAccess.append((stop.index, dOrigin, wMin))
+                let road = dOrigin < 15.0 ? dOrigin : dOrigin * GTTConfig.walkDetourFactor
+                let baseSec = dOrigin < 15.0 ? 0 : max(30, Int(ceil(road / GTTConfig.walkingSpeedMetersPerSecond)))
+                let metroPen = (stop.isMetro && dOrigin >= 15.0) ? GTTConfig.metroAccessPenaltySeconds : 0
+                originAccess.append((stop.index, road, baseSec + metroPen))
             }
             let dDest = stop.coordinate.distance(to: destination)
             if dDest <= maxR {
-                let wMin = max(1, Int((dDest / GTTConfig.walkingSpeedMetersPerSecond / 60.0).ceilOrZero()))
-                destEgress[stop.index] = (dDest, wMin)
+                let road = dDest < 15.0 ? dDest : dDest * GTTConfig.walkDetourFactor
+                let baseSec = dDest < 15.0 ? 0 : max(30, Int(ceil(road / GTTConfig.walkingSpeedMetersPerSecond)))
+                let metroPen = (stop.isMetro && dDest >= 15.0) ? GTTConfig.metroAccessPenaltySeconds : 0
+                destEgress[stop.index] = (road, baseSec + metroPen)
             }
         }
 
-        // If no stops in radius, expand to 1500m closest stops.
+        // If no stops in radius, expand to 4 closest stops.
         if originAccess.isEmpty {
             let nearest = timetable.stops
-                .map { ($0.index, origin.distance(to: $0.coordinate)) }
+                .map { ($0, origin.distance(to: $0.coordinate)) }
                 .sorted { $0.1 < $1.1 }
                 .prefix(4)
-            for (idx, d) in nearest {
-                originAccess.append((idx, d, max(1, Int(ceil(d / GTTConfig.walkingSpeedMetersPerSecond / 60.0)))))
+            for (stop, d) in nearest {
+                let road = d * GTTConfig.walkDetourFactor
+                let sec = max(30, Int(ceil(road / GTTConfig.walkingSpeedMetersPerSecond))) + (stop.isMetro ? GTTConfig.metroAccessPenaltySeconds : 0)
+                originAccess.append((stop.index, road, sec))
             }
         }
         if destEgress.isEmpty {
             let nearest = timetable.stops
-                .map { ($0.index, $0.coordinate.distance(to: destination)) }
+                .map { ($0, $0.coordinate.distance(to: destination)) }
                 .sorted { $0.1 < $1.1 }
                 .prefix(4)
-            for (idx, d) in nearest {
-                destEgress[idx] = (d, max(1, Int(ceil(d / GTTConfig.walkingSpeedMetersPerSecond / 60.0))))
+            for (stop, d) in nearest {
+                let road = d * GTTConfig.walkDetourFactor
+                let sec = max(30, Int(ceil(road / GTTConfig.walkingSpeedMetersPerSecond))) + (stop.isMetro ? GTTConfig.metroAccessPenaltySeconds : 0)
+                destEgress[stop.index] = (road, sec)
             }
         }
 
-        guard !originAccess.isEmpty, !destEgress.isEmpty else { return [] }
+        guard !originAccess.isEmpty, !destEgress.isEmpty else {
+            return deduplicateAndSort(collected.map(\.option))
+        }
 
+        // Dense range-RAPTOR departure sweep.
+        let windowStarts: [Int]
+        if timeMode == .arriveBy {
+            windowStarts = [-75, -55, -40, -28, -18, -10].map { max(0, querySec + $0 * 60) }
+        } else {
+            windowStarts = [0, 4, 9, 16, 25].map { querySec + $0 * 60 }
+        }
+
+        for winStartSec in windowStarts {
+            let pass = runSingleWindow(
+                originAccess: originAccess,
+                destEgress: destEgress,
+                origin: origin,
+                originName: originName,
+                destination: destination,
+                destinationName: destinationName,
+                startSec: winStartSec,
+                queryBaseSec: querySec,
+                timeMode: timeMode,
+                serviceDate: departureDate,
+                startOfDay: startOfDay,
+                dayMask: dayMask,
+                maxRounds: maxRounds,
+                timetable: timetable,
+                realtime: realtime,
+                deviations: deviations,
+                preferLessWalking: preferLessWalking,
+                avoidDeviations: avoidDeviations,
+                calendar: calendar
+            )
+            for item in pass {
+                if timeMode == .arriveBy && item.arrivalSec > querySec {
+                    continue
+                }
+                collected.append(item)
+            }
+        }
+
+        // Midnight wraparound (00:00..02:00): also match GTFS trips from yesterday encoded >= 24:00 (1440+ min).
+        if querySec < 2 * 3600, let yesterday = calendar.date(byAdding: .day, value: -1, to: departureDate) {
+            let yesterdayMask = ServiceDayMask.forDate(yesterday, calendar: calendar)
+            let yesterdayStartOfDay = calendar.startOfDay(for: yesterday)
+            let yesterdayBaseSec = querySec + 24 * 3600
+            let nightStarts: [Int] = timeMode == .arriveBy
+                ? [-60, -40, -25, -12].map { yesterdayBaseSec + $0 * 60 }
+                : [0, 6, 14].map { yesterdayBaseSec + $0 * 60 }
+
+            for winStartSec in nightStarts {
+                let pass = runSingleWindow(
+                    originAccess: originAccess,
+                    destEgress: destEgress,
+                    origin: origin,
+                    originName: originName,
+                    destination: destination,
+                    destinationName: destinationName,
+                    startSec: winStartSec,
+                    queryBaseSec: yesterdayBaseSec,
+                    timeMode: timeMode,
+                    serviceDate: yesterday,
+                    startOfDay: yesterdayStartOfDay,
+                    dayMask: yesterdayMask,
+                    maxRounds: maxRounds,
+                    timetable: timetable,
+                    realtime: realtime,
+                    deviations: deviations,
+                    preferLessWalking: preferLessWalking,
+                    avoidDeviations: avoidDeviations,
+                    calendar: calendar
+                )
+                for item in pass {
+                    if timeMode == .arriveBy && item.arrivalSec > yesterdayBaseSec {
+                        continue
+                    }
+                    collected.append(item)
+                }
+            }
+        }
+
+        let grouped = groupEquivalentOptions(collected)
+        return deduplicateAndSort(grouped.map(\.option))
+    }
+
+    private func runSingleWindow(
+        originAccess: [(stopIdx: Int, walkMeters: Double, walkSec: Int)],
+        destEgress: [Int: (walkMeters: Double, walkSec: Int)],
+        origin: GeoCoordinate,
+        originName: String,
+        destination: GeoCoordinate,
+        destinationName: String,
+        startSec: Int,
+        queryBaseSec: Int,
+        timeMode: QueryTimeMode,
+        serviceDate: Date,
+        startOfDay: Date,
+        dayMask: Int,
+        maxRounds: Int,
+        timetable: TimetableBundle,
+        realtime: RealtimeDelayOverlay?,
+        deviations: NetworkDeviationsSummary?,
+        preferLessWalking: Bool,
+        avoidDeviations: Bool,
+        calendar: Calendar
+    ) -> [ScoredOption] {
+        let stopCount = timetable.stops.count
         let inf = Int.max / 4
-        var earliestArrival = Array(repeating: inf, count: stopCount)
-        var roundArrival = Array(repeating: Array(repeating: inf, count: stopCount), count: maxRounds + 1)
-        var labels: [[Label?]] = Array(repeating: Array(repeating: nil, count: stopCount), count: maxRounds + 1)
+        var bestTransitArrival = Array(repeating: inf, count: stopCount)
+        var earliestAnyArrival = Array(repeating: inf, count: stopCount)
+        var roundTransitArrival = Array(repeating: Array(repeating: inf, count: stopCount), count: maxRounds + 1)
+        var roundWalkArrival = Array(repeating: Array(repeating: inf, count: stopCount), count: maxRounds + 1)
+        var transitLabels: [[Label?]] = Array(repeating: Array(repeating: nil, count: stopCount), count: maxRounds + 1)
+        var walkLabels: [[Label?]] = Array(repeating: Array(repeating: nil, count: stopCount), count: maxRounds + 1)
         var markedStops = Set<Int>()
 
         for access in originAccess {
-            let arr = startMinute + access.walkMinutes
-            if arr < roundArrival[0][access.stopIdx] {
-                roundArrival[0][access.stopIdx] = arr
-                earliestArrival[access.stopIdx] = min(earliestArrival[access.stopIdx], arr)
-                labels[0][access.stopIdx] = Label(
-                    arrivalMinute: arr,
+            let arr = startSec + access.walkSec
+            if arr < roundWalkArrival[0][access.stopIdx] {
+                roundWalkArrival[0][access.stopIdx] = arr
+                earliestAnyArrival[access.stopIdx] = min(earliestAnyArrival[access.stopIdx], arr)
+                walkLabels[0][access.stopIdx] = Label(
+                    arrivalSec: arr,
                     prevStopIdx: nil,
                     prevRound: 0,
+                    prevWasWalk: false,
                     isWalk: true,
                     patternIdx: nil,
                     tripIdx: nil,
                     boardStopPos: 0,
                     alightStopPos: 0,
                     walkMeters: access.walkMeters,
-                    boardMinute: startMinute
+                    boardSec: startSec,
+                    delaySec: nil,
+                    isRealtime: false
                 )
                 markedStops.insert(access.stopIdx)
             }
         }
 
-        var collectedOptions: [TripOption] = []
+        var collectedOptions: [ScoredOption] = []
+        let minTransferSec = GTTConfig.minTransferMinutes * 60
 
         for k in 1...maxRounds {
-            // Collect patterns serving marked stops at their earliest marked position.
             var queue: [Int: Int] = [:] // patternIdx -> earliest stopPos
             for stopIdx in markedStops {
                 for entry in timetable.patternsByStop[stopIdx] {
@@ -395,11 +609,14 @@ public struct RaptorRouter: Sendable {
             }
             markedStops.removeAll()
 
-            for (pIdx, startPos) in queue {
+            for (pIdx, startPos) in queue.sorted(by: { $0.key < $1.key }) {
                 let pattern = timetable.patterns[pIdx]
                 var activeTripIdx: Int?
                 var activeBoardPos = 0
-                var activeBoardMinute = 0
+                var activeBoardSec = 0
+                var activeBoardDelaySec: Int?
+                var activeBoardIsRt = false
+                var activeBoardPrevWasWalk = false
 
                 for pos in startPos..<pattern.stopIndices.count {
                     let sIdx = pattern.stopIndices[pos]
@@ -408,46 +625,86 @@ public struct RaptorRouter: Sendable {
                     let stopId = timetable.stops[sIdx].id
                     let stopBlocked = deviations?.isStopBlocked(routeId: pattern.routeId, stopId: stopId) ?? false
 
-                    // Drop off from active trip if it improves this round AND beats global earliest
-                    // (or ties within 4 min for Pareto-diverse destination alternatives).
+                    // 1. Alight from active trip if it improves this round AND beats best transit arrival
+                    //    (or ties within 10 min on destinations so 2-transfer / low-walk options survive).
                     if let tIdx = activeTripIdx, !stopBlocked, pos > activeBoardPos {
                         let trip = pattern.trips[tIdx]
-                        if pos < trip.arrivalMinutes.count {
-                            let arrMin = trip.arrivalMinutes[pos]
+                        let stopSkipped = realtime?.isStopSkipped(pattern: pattern, trip: trip, stopId: stopId) ?? false
+                        if !stopSkipped && pos < trip.arrivalMinutes.count {
+                            let delay = realtime?.delaySeconds(for: pattern, trip: trip, stopId: stopId)
+                            let arrSec = trip.arrivalMinutes[pos] * 60 + (delay ?? 0)
                             let isDest = destEgress[sIdx] != nil
-                            let improvesRound = arrMin < roundArrival[k][sIdx]
-                            let improvesGlobal = arrMin < earliestArrival[sIdx] || (isDest && arrMin <= earliestArrival[sIdx] + 6)
-                            if improvesRound && improvesGlobal {
-                                roundArrival[k][sIdx] = arrMin
-                                if arrMin < earliestArrival[sIdx] {
-                                    earliestArrival[sIdx] = arrMin
+                            let improvesRound = arrSec < roundTransitArrival[k][sIdx]
+                            let improvesGlobal = arrSec < bestTransitArrival[sIdx] || (isDest && arrSec <= bestTransitArrival[sIdx] + 600)
+                            if arrSec >= activeBoardSec && improvesRound && improvesGlobal {
+                                roundTransitArrival[k][sIdx] = arrSec
+                                if arrSec < bestTransitArrival[sIdx] {
+                                    bestTransitArrival[sIdx] = arrSec
                                 }
-                                labels[k][sIdx] = Label(
-                                    arrivalMinute: arrMin,
+                                if arrSec < earliestAnyArrival[sIdx] {
+                                    earliestAnyArrival[sIdx] = arrSec
+                                }
+                                transitLabels[k][sIdx] = Label(
+                                    arrivalSec: arrSec,
                                     prevStopIdx: pattern.stopIndices[activeBoardPos],
                                     prevRound: k - 1,
+                                    prevWasWalk: activeBoardPrevWasWalk,
                                     isWalk: false,
                                     patternIdx: pIdx,
                                     tripIdx: tIdx,
                                     boardStopPos: activeBoardPos,
                                     alightStopPos: pos,
                                     walkMeters: 0,
-                                    boardMinute: activeBoardMinute
+                                    boardSec: activeBoardSec,
+                                    delaySec: activeBoardDelaySec ?? delay,
+                                    isRealtime: !pattern.isMetro && (activeBoardIsRt || delay != nil)
                                 )
                                 markedStops.insert(sIdx)
                             }
                         }
                     }
 
-                    // Try boarding an earlier/new trip at this stop if reachable in round k-1.
-                    if !stopBlocked, let prevLabel = labels[k - 1][sIdx] {
-                        let minBoard = prevLabel.arrivalMinute + (k > 1 ? GTTConfig.minTransferMinutes : 0)
-                        if let foundIdx = findEarliestTrip(in: pattern, stopPos: pos, earliestMinute: minBoard, dayMask: dayMask) {
-                            let foundDep = pattern.trips[foundIdx].departureMinutes[pos]
-                            if activeTripIdx == nil || foundDep < pattern.trips[activeTripIdx!].departureMinutes[pos] {
-                                activeTripIdx = foundIdx
+                    // 2. Try boarding an earlier/new trip at this stop from round k-1.
+                    if !stopBlocked {
+                        var candidateSec = inf
+                        var candidateFromWalk = false
+                        if let prevTransit = transitLabels[k - 1][sIdx] {
+                            let buffer = k > 1 ? minTransferSec : 0
+                            candidateSec = prevTransit.arrivalSec + buffer
+                            candidateFromWalk = false
+                        }
+                        if let prevWalk = walkLabels[k - 1][sIdx] {
+                            if prevWalk.arrivalSec < candidateSec {
+                                candidateSec = prevWalk.arrivalSec
+                                candidateFromWalk = true
+                            }
+                        }
+                        if candidateSec < inf,
+                           let found = findEarliestTrip(
+                               in: pattern,
+                               stopPos: pos,
+                               stopId: stopId,
+                               earliestSec: candidateSec,
+                               serviceDate: serviceDate,
+                               calendarStart: timetable.calendarStartDate,
+                               dayMask: dayMask,
+                               realtime: realtime,
+                               calendar: calendar
+                           ) {
+                            var isEarlier = activeTripIdx == nil
+                            if let curIdx = activeTripIdx {
+                                let curTrip = pattern.trips[curIdx]
+                                let curDelay = realtime?.delaySeconds(for: pattern, trip: curTrip, stopId: stopId)
+                                let curDepAtPos = curTrip.departureMinutes[pos] * 60 + (curDelay ?? 0)
+                                isEarlier = found.effectiveDepSec < curDepAtPos
+                            }
+                            if isEarlier {
+                                activeTripIdx = found.tripIdx
                                 activeBoardPos = pos
-                                activeBoardMinute = foundDep
+                                activeBoardSec = found.effectiveDepSec
+                                activeBoardDelaySec = found.delaySec
+                                activeBoardIsRt = !pattern.isMetro && found.delaySec != nil
+                                activeBoardPrevWasWalk = candidateFromWalk
                             }
                         }
                     }
@@ -456,7 +713,7 @@ public struct RaptorRouter: Sendable {
 
             // Capture destinations reached in round k before expanding transfer footpaths.
             for (destStopIdx, egress) in destEgress {
-                if labels[k][destStopIdx] != nil {
+                if transitLabels[k][destStopIdx] != nil {
                     if let option = reconstructOption(
                         round: k,
                         destStopIdx: destStopIdx,
@@ -465,12 +722,19 @@ public struct RaptorRouter: Sendable {
                         originName: originName,
                         destination: destination,
                         destinationName: destinationName,
-                        startMinute: startMinute,
+                        startSec: startSec,
+                        queryBaseSec: queryBaseSec,
+                        timeMode: timeMode,
+                        serviceDate: serviceDate,
                         startOfDay: startOfDay,
-                        labels: labels,
+                        dayMask: dayMask,
+                        transitLabels: transitLabels,
+                        walkLabels: walkLabels,
                         timetable: timetable,
                         deviations: deviations,
-                        preferLessWalking: preferLessWalking
+                        preferLessWalking: preferLessWalking,
+                        avoidDeviations: avoidDeviations,
+                        calendar: calendar
                     ) {
                         collectedOptions.append(option)
                     }
@@ -478,27 +742,34 @@ public struct RaptorRouter: Sendable {
             }
 
             // Expand footpaths between stops for transfers in the next round.
+            // Separate walkLabels[k] from transitLabels[k] so 2-transfer chains stay intact
+            // and footpaths never chain walk -> walk (A -> B -> C).
             if k < maxRounds {
-                let newlyMarked = Array(markedStops)
-                for sIdx in newlyMarked {
-                    guard let baseLabel = labels[k][sIdx], !baseLabel.isWalk else { continue }
+                let transitMarked = markedStops.sorted()
+                for sIdx in transitMarked {
+                    guard let baseLabel = transitLabels[k][sIdx] else { continue }
                     for fp in timetable.footpaths[sIdx] {
-                        let fpMin = max(1, Int(ceil(Double(fp.walkSeconds) / 60.0)))
-                        let arr = baseLabel.arrivalMinute + fpMin
-                        if arr < roundArrival[k][fp.toStopIndex] && arr < earliestArrival[fp.toStopIndex] && fp.distanceMeters <= GTTConfig.transferWalkRadiusMeters {
-                            roundArrival[k][fp.toStopIndex] = arr
-                            earliestArrival[fp.toStopIndex] = arr
-                            labels[k][fp.toStopIndex] = Label(
-                                arrivalMinute: arr,
+                        guard fp.distanceMeters <= GTTConfig.transferWalkRadiusMeters else { continue }
+                        let arr = baseLabel.arrivalSec + max(30, fp.walkSeconds)
+                        if arr < roundWalkArrival[k][fp.toStopIndex] &&
+                           arr < earliestAnyArrival[fp.toStopIndex] &&
+                           arr < bestTransitArrival[fp.toStopIndex] {
+                            roundWalkArrival[k][fp.toStopIndex] = arr
+                            earliestAnyArrival[fp.toStopIndex] = arr
+                            walkLabels[k][fp.toStopIndex] = Label(
+                                arrivalSec: arr,
                                 prevStopIdx: sIdx,
                                 prevRound: k,
+                                prevWasWalk: false,
                                 isWalk: true,
                                 patternIdx: nil,
                                 tripIdx: nil,
                                 boardStopPos: 0,
                                 alightStopPos: 0,
                                 walkMeters: fp.distanceMeters,
-                                boardMinute: baseLabel.arrivalMinute
+                                boardSec: baseLabel.arrivalSec,
+                                delaySec: nil,
+                                isRealtime: false
                             )
                             markedStops.insert(fp.toStopIndex)
                         }
@@ -507,63 +778,163 @@ public struct RaptorRouter: Sendable {
             }
         }
 
-        return deduplicateAndSort(collectedOptions)
+        return collectedOptions
     }
 
     private func findEarliestTrip(
         in pattern: TimetablePattern,
         stopPos: Int,
-        earliestMinute: Int,
-        dayMask: Int
-    ) -> Int? {
-        var bestIdx: Int?
-        var bestDep = Int.max
-        for (idx, trip) in pattern.trips.enumerated() {
-            guard trip.runsOn(mask: dayMask), stopPos < trip.departureMinutes.count else { continue }
-            let dep = trip.departureMinutes[stopPos]
-            if dep >= earliestMinute && dep < bestDep && dep <= earliestMinute + 120 {
-                bestDep = dep
-                bestIdx = idx
+        stopId: String,
+        earliestSec: Int,
+        serviceDate: Date,
+        calendarStart: Date?,
+        dayMask: Int,
+        realtime: RealtimeDelayOverlay?,
+        calendar: Calendar
+    ) -> (tripIdx: Int, effectiveDepSec: Int, delaySec: Int?)? {
+        let trips = pattern.trips
+        guard !trips.isEmpty else { return nil }
+        let maxDepSec = earliestSec + 120 * 60
+
+        // Binary search on larger sorted patterns with a -600s margin for early RT vehicles.
+        var startIndex = 0
+        if trips.count > 8,
+           stopPos < trips.first!.departureMinutes.count,
+           stopPos < trips.last!.departureMinutes.count,
+           trips.first!.departureMinutes[stopPos] <= trips.last!.departureMinutes[stopPos] {
+            let minSchedSec = earliestSec - 600
+            var lo = 0
+            var hi = trips.count - 1
+            startIndex = trips.count
+            while lo <= hi {
+                let mid = (lo + hi) >> 1
+                if stopPos < trips[mid].departureMinutes.count &&
+                   trips[mid].departureMinutes[stopPos] * 60 >= minSchedSec {
+                    startIndex = mid
+                    hi = mid - 1
+                } else {
+                    lo = mid + 1
+                }
             }
         }
-        return bestIdx
+
+        var bestIdx: Int?
+        var bestDepSec = Int.max
+        var bestDelaySec: Int?
+
+        for idx in startIndex..<trips.count {
+            let trip = trips[idx]
+            guard stopPos < trip.departureMinutes.count,
+                  trip.runsOn(date: serviceDate, calendarStart: calendarStart, fallbackMask: dayMask, calendar: calendar) else {
+                continue
+            }
+            if let realtime {
+                if realtime.isCancelled(pattern: pattern, trip: trip) { continue }
+                if realtime.isStopSkipped(pattern: pattern, trip: trip, stopId: stopId) { continue }
+            }
+            let schedSec = trip.departureMinutes[stopPos] * 60
+            // Stop scanning sorted schedules far beyond the search horizon.
+            if startIndex > 0 && schedSec > maxDepSec + 600 {
+                break
+            }
+            let delay = realtime?.delaySeconds(for: pattern, trip: trip, stopId: stopId)
+            let effDep = schedSec + (delay ?? 0)
+            if effDep >= earliestSec && effDep <= maxDepSec && effDep < bestDepSec {
+                bestDepSec = effDep
+                bestIdx = idx
+                bestDelaySec = delay
+            }
+        }
+
+        guard let bestIdx else { return nil }
+        return (bestIdx, bestDepSec, bestDelaySec)
+    }
+
+    private func scheduledUpcomingDepartures(
+        for pattern: TimetablePattern,
+        boardStopIdx: Int,
+        selectedMinute: Int,
+        serviceDate: Date,
+        startOfDay: Date,
+        dayMask: Int,
+        timetable: TimetableBundle,
+        calendar: Calendar
+    ) -> [UpcomingDeparture] {
+        var minutesSet = Set<Int>()
+        for entry in timetable.patternsByStop[boardStopIdx] {
+            let candidate = timetable.patterns[entry.patternIdx]
+            guard candidate.routeId == pattern.routeId && candidate.directionId == pattern.directionId else { continue }
+            let pos = entry.stopPos
+            for trip in candidate.trips where pos < trip.departureMinutes.count &&
+                trip.runsOn(date: serviceDate, calendarStart: timetable.calendarStartDate, fallbackMask: dayMask, calendar: calendar) {
+                let m = trip.departureMinutes[pos]
+                if m >= selectedMinute && m <= selectedMinute + 120 {
+                    minutesSet.insert(m)
+                }
+            }
+        }
+        minutesSet.insert(selectedMinute)
+        return minutesSet.sorted().prefix(5).map { m in
+            UpcomingDeparture(
+                timeLabel: TimeFormatterUtil.formatMinutesOfDay(m),
+                departureDate: startOfDay.addingTimeInterval(TimeInterval(m * 60)),
+                isRealtime: false,
+                isSelected: m == selectedMinute
+            )
+        }
     }
 
     private func reconstructOption(
         round: Int,
         destStopIdx: Int,
-        egress: (walkMeters: Double, walkMinutes: Int),
+        egress: (walkMeters: Double, walkSec: Int),
         origin: GeoCoordinate,
         originName: String,
         destination: GeoCoordinate,
         destinationName: String,
-        startMinute: Int,
+        startSec: Int,
+        queryBaseSec: Int,
+        timeMode: QueryTimeMode,
+        serviceDate: Date,
         startOfDay: Date,
-        labels: [[Label?]],
+        dayMask: Int,
+        transitLabels: [[Label?]],
+        walkLabels: [[Label?]],
         timetable: TimetableBundle,
         deviations: NetworkDeviationsSummary?,
-        preferLessWalking: Bool
-    ) -> TripOption? {
+        preferLessWalking: Bool,
+        avoidDeviations: Bool,
+        calendar: Calendar
+    ) -> ScoredOption? {
         var chain: [(stopIdx: Int, label: Label)] = []
         var curRound = round
         var curStop: Int? = destStopIdx
+        var curIsWalk = false
         var safety = 0
 
         while let sIdx = curStop, safety < 16 {
             safety += 1
-            guard let lbl = labels[curRound][sIdx] else { break }
+            guard let lbl = curIsWalk ? walkLabels[curRound][sIdx] : transitLabels[curRound][sIdx] else { break }
             chain.append((stopIdx: sIdx, label: lbl))
             if lbl.prevStopIdx == nil { break }
             curStop = lbl.prevStopIdx
             curRound = lbl.prevRound
+            curIsWalk = lbl.prevWasWalk
         }
         chain.reverse()
         guard !chain.isEmpty else { return nil }
 
+        // Tighten departure time so user doesn't leave earlier than needed for the first transit leg.
+        let initialWalkSec = chain.first?.label.isWalk == true
+            ? max(0, (chain.first!.label.arrivalSec - chain.first!.label.boardSec))
+            : 0
+        let firstTransitBoardSec = chain.first(where: { !$0.label.isWalk })?.label.boardSec ?? startSec
+        let effectiveStartSec = max(startSec, firstTransitBoardSec - initialWalkSec)
+
         var legs: [TripLeg] = []
         var totalWalk = 0.0
         var hasDeviation = false
-        var prevMinute = startMinute
+        var prevSec = effectiveStartSec
 
         for (i, item) in chain.enumerated() {
             let stop = timetable.stops[item.stopIdx]
@@ -571,37 +942,53 @@ public struct RaptorRouter: Sendable {
             if lbl.isWalk {
                 let fromCoord = i == 0 ? origin : timetable.stops[lbl.prevStopIdx ?? item.stopIdx].coordinate
                 let fromLabel = i == 0 ? originName : timetable.stops[lbl.prevStopIdx ?? item.stopIdx].name
-                let walkSec = max(60, (lbl.arrivalMinute - prevMinute) * 60)
-                totalWalk += lbl.walkMeters
-                legs.append(
-                    TripLeg(
-                        type: .walk,
-                        fromName: fromLabel,
-                        toName: stop.name,
-                        toStop: stop.toTransitStop(),
-                        points: [fromCoord, stop.coordinate],
-                        distanceMeters: lbl.walkMeters,
-                        durationSeconds: walkSec
+                let walkSec = max(30, lbl.arrivalSec - lbl.boardSec)
+                if lbl.walkMeters >= 20 {
+                    totalWalk += lbl.walkMeters
+                    legs.append(
+                        TripLeg(
+                            type: .walk,
+                            fromName: fromLabel,
+                            toName: stop.name,
+                            fromStop: i == 0 ? nil : timetable.stops[lbl.prevStopIdx ?? item.stopIdx].toTransitStop(),
+                            toStop: stop.toTransitStop(),
+                            points: [fromCoord, stop.coordinate],
+                            distanceMeters: lbl.walkMeters,
+                            durationSeconds: walkSec
+                        )
                     )
-                )
-                prevMinute = lbl.arrivalMinute
+                }
+                prevSec = i == 0 ? effectiveStartSec + walkSec : lbl.arrivalSec
             } else if let pIdx = lbl.patternIdx, let tIdx = lbl.tripIdx {
                 let pattern = timetable.patterns[pIdx]
                 let trip = pattern.trips[tIdx]
-                let boardStop = timetable.stops[pattern.stopIndices[lbl.boardStopPos]].toTransitStop()
+                let boardStopIdx = pattern.stopIndices[lbl.boardStopPos]
+                let boardStop = timetable.stops[boardStopIdx].toTransitStop()
                 let alightStop = stop.toTransitStop()
-                let depMin = lbl.boardMinute
-                let arrMin = lbl.arrivalMinute
-                let waitSec = max(0, (depMin - prevMinute) * 60)
-                let rideSec = max(60, (arrMin - depMin) * 60)
+                let depSec = lbl.boardSec
+                let arrSec = lbl.arrivalSec
+                let waitSec = max(0, depSec - prevSec)
+                let rideSec = max(60, arrSec - depSec)
                 let totalLegSec = waitSec + rideSec
 
-                let depDate = startOfDay.addingTimeInterval(TimeInterval(depMin * 60))
-                let arrDate = startOfDay.addingTimeInterval(TimeInterval(arrMin * 60))
+                let depDate = startOfDay.addingTimeInterval(TimeInterval(depSec))
+                let arrDate = startOfDay.addingTimeInterval(TimeInterval(arrSec))
                 let line = pattern.toTransitLine()
                 let devSummary = deviations?.byRoute[pattern.routeId]
                 let legDev = devSummary?.hasActiveDeviation ?? false
                 if legDev { hasDeviation = true }
+
+                let depMin = depSec / 60
+                let upcoming = scheduledUpcomingDepartures(
+                    for: pattern,
+                    boardStopIdx: boardStopIdx,
+                    selectedMinute: depMin,
+                    serviceDate: serviceDate,
+                    startOfDay: startOfDay,
+                    dayMask: dayMask,
+                    timetable: timetable,
+                    calendar: calendar
+                )
 
                 let dist = boardStop.coordinate.distance(to: alightStop.coordinate)
                 legs.append(
@@ -612,6 +999,7 @@ public struct RaptorRouter: Sendable {
                         fromStop: boardStop,
                         toStop: alightStop,
                         line: line,
+                        alternativeLines: [line],
                         directionId: pattern.directionId,
                         headsign: pattern.headsign.isEmpty ? nil : pattern.headsign,
                         points: [boardStop.coordinate, alightStop.coordinate],
@@ -622,20 +1010,23 @@ public struct RaptorRouter: Sendable {
                         scheduledArrival: arrDate,
                         departureTimeLabel: TimeFormatterUtil.formatMinutesOfDay(depMin),
                         stopCount: max(1, lbl.alightStopPos - lbl.boardStopPos),
-                        isRealtime: false,
+                        isRealtime: lbl.isRealtime,
+                        realtimeDelaySeconds: lbl.delaySec,
                         isMetroStatic: pattern.isMetro,
                         hasDeviation: legDev,
-                        deviationSummary: devSummary?.shortReason
+                        deviationSummary: devSummary?.shortReason,
+                        upcomingDepartures: upcoming
                     )
                 )
-                prevMinute = arrMin
-                _ = trip // keep explicit reference readable
+                prevSec = arrSec
+                _ = trip
             }
         }
 
         // Final walk leg to destination.
         let destStop = timetable.stops[destStopIdx]
-        if egress.walkMeters > 25 {
+        var finalArrSec = prevSec
+        if egress.walkMeters >= 20 {
             totalWalk += egress.walkMeters
             legs.append(
                 TripLeg(
@@ -645,27 +1036,52 @@ public struct RaptorRouter: Sendable {
                     fromStop: destStop.toTransitStop(),
                     points: [destStop.coordinate, destination],
                     distanceMeters: egress.walkMeters,
-                    durationSeconds: max(60, egress.walkMinutes * 60)
+                    durationSeconds: max(30, egress.walkSec)
                 )
             )
-            prevMinute += egress.walkMinutes
+            finalArrSec += max(30, egress.walkSec)
+        } else if egress.walkSec > 0 {
+            finalArrSec += egress.walkSec
         }
 
         let transitCount = legs.filter { $0.type == .transit }.count
         guard transitCount > 0 else { return nil }
         let transfers = max(0, transitCount - 1)
-        let totalMinutes = max(1, prevMinute - startMinute)
+        let totalSec = max(60, finalArrSec - effectiveStartSec)
         let walkWeight = preferLessWalking ? 35.0 : 140.0
-        let score = Double(totalMinutes) + Double(transfers) * 4.0 + totalWalk / walkWeight
+        var devPenalty = 0.0
+        if hasDeviation {
+            devPenalty = avoidDeviations
+                ? GTTConfig.avoidDeviationsPenaltyMinutes
+                : GTTConfig.deviationBasePenaltyMinutes
+        }
 
-        let startDate = startOfDay.addingTimeInterval(TimeInterval(startMinute * 60))
-        let endDate = startOfDay.addingTimeInterval(TimeInterval(prevMinute * 60))
+        let score: Double
+        if timeMode == .arriveBy {
+            // In "Arriva entro", prefer trips that arrive close to the deadline (departing later).
+            let earlyBufferMin = Double(max(0, queryBaseSec - finalArrSec)) / 60.0
+            score = Double(totalSec) / 60.0
+                + Double(transfers) * 4.0
+                + totalWalk / walkWeight
+                + devPenalty
+                + earlyBufferMin * 0.35
+        } else {
+            let waitFromQueryMin = Double(max(0, effectiveStartSec - queryBaseSec)) / 60.0
+            score = Double(totalSec) / 60.0
+                + waitFromQueryMin * 0.45
+                + Double(transfers) * 4.0
+                + totalWalk / walkWeight
+                + devPenalty
+        }
+
+        let startDate = startOfDay.addingTimeInterval(TimeInterval(effectiveStartSec))
+        let endDate = startOfDay.addingTimeInterval(TimeInterval(finalArrSec))
         let sig = legs.compactMap { $0.line?.normalizedKey }.joined(separator: "-")
 
-        return TripOption(
-            id: "\(sig)-\(startMinute)-\(prevMinute)-\(Int(totalWalk))",
+        let option = TripOption(
+            id: "\(sig)-\(effectiveStartSec)-\(finalArrSec)-\(Int(totalWalk))",
             legs: legs,
-            totalDurationSeconds: totalMinutes * 60,
+            totalDurationSeconds: totalSec,
             totalWalkMeters: totalWalk,
             transfers: transfers,
             hasAnyDeviation: hasDeviation,
@@ -674,13 +1090,87 @@ public struct RaptorRouter: Sendable {
             departureTime: startDate,
             arrivalTime: endDate
         )
+        return ScoredOption(option: option, departureSec: effectiveStartSec, arrivalSec: finalArrSec)
+    }
+
+    /// Merges equivalent corridor options (e.g. `59` and `59/`) sharing the exact same
+    /// boarding/alighting stop pairs within the same 5-minute arrival bucket.
+    private func groupEquivalentOptions(_ items: [ScoredOption]) -> [ScoredOption] {
+        var grouped: [String: ScoredOption] = [:]
+
+        for item in items {
+            let opt = item.option
+            let tLegs = opt.transitLegs
+            if tLegs.isEmpty {
+                grouped[opt.id] = item
+                continue
+            }
+            let stopChain = tLegs.map { "\($0.fromStop?.id ?? "")->\($0.toStop?.id ?? "")" }.joined(separator: "|")
+            let bucket = item.arrivalSec / 300
+            let key = "\(stopChain)@\(bucket)"
+
+            guard let existing = grouped[key] else {
+                grouped[key] = item
+                continue
+            }
+
+            let exTransit = existing.option.transitLegs
+            guard exTransit.count == tLegs.count else {
+                if opt.scoreMinutes < existing.option.scoreMinutes {
+                    grouped[key] = item
+                }
+                continue
+            }
+
+            let base = opt.scoreMinutes < existing.option.scoreMinutes ? item : existing
+            let other = opt.scoreMinutes < existing.option.scoreMinutes ? existing : item
+            let otherTransit = other.option.transitLegs
+
+            var mergedLegs: [TripLeg] = []
+            var otherIdx = 0
+            for leg in base.option.legs {
+                guard leg.type == .transit else {
+                    mergedLegs.append(leg)
+                    continue
+                }
+                var alts = leg.alternativeLines
+                if otherIdx < otherTransit.count {
+                    for alt in otherTransit[otherIdx].alternativeLines {
+                        if !alts.contains(where: { $0.normalizedKey == alt.normalizedKey }) {
+                            alts.append(alt)
+                        }
+                    }
+                }
+                otherIdx += 1
+                mergedLegs.append(leg.updating(alternativeLines: alts))
+            }
+
+            grouped[key] = ScoredOption(
+                option: TripOption(
+                    id: base.option.id,
+                    legs: mergedLegs,
+                    totalDurationSeconds: base.option.totalDurationSeconds,
+                    totalWalkMeters: base.option.totalWalkMeters,
+                    transfers: base.option.transfers,
+                    hasAnyDeviation: base.option.hasAnyDeviation,
+                    hasSkippedStop: base.option.hasSkippedStop,
+                    scoreMinutes: base.option.scoreMinutes,
+                    departureTime: base.option.departureTime,
+                    arrivalTime: base.option.arrivalTime
+                ),
+                departureSec: base.departureSec,
+                arrivalSec: base.arrivalSec
+            )
+        }
+
+        return Array(grouped.values)
     }
 
     /// Removes dominated duplicate itineraries that use the exact same sequence of lines.
     public func deduplicateAndSort(_ options: [TripOption]) -> [TripOption] {
         var bestBySig: [String: TripOption] = [:]
         for opt in options {
-            let sig = opt.routeSignature
+            let sig = opt.transitLegs.isEmpty ? "WALK_ONLY" : opt.routeSignature
             guard !sig.isEmpty else { continue }
             if let existing = bestBySig[sig] {
                 if opt.scoreMinutes < existing.scoreMinutes {
@@ -696,11 +1186,5 @@ public struct RaptorRouter: Sendable {
             }
             return lhs.totalDurationSeconds < rhs.totalDurationSeconds
         }
-    }
-}
-
-private extension Double {
-    func ceilOrZero() -> Double {
-        self <= 0 ? 0 : Foundation.ceil(self)
     }
 }
