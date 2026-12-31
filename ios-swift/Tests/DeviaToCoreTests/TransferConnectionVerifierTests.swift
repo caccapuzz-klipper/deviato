@@ -21,13 +21,12 @@ final class TransferConnectionVerifierTests: XCTestCase {
     }
 
     func testPreventsImpossibleTransferLike72To10AtXVIIIDicembre() async {
-        // Real scenario from user report:
         // Now = 16:52. Bus 72 departs at 16:57, rides 12 min -> arrives XVIII Dicembre at 17:09.
         // Tram 10 has a departure at 16:59 (IMPOSSIBLE!) and another at 17:14 (+5 min -> COMFORTABLE).
         let now = at(16, 52)
-        let stop72 = TransitStop(id: "S72", code: "1001", name: "C.so Regina 191", coordinate: GeoCoordinate(latitude: 45.080, longitude: 7.665))
+        let stop72 = TransitStop(id: "S72", code: "1001", name: "Corso Francia", coordinate: GeoCoordinate(latitude: 45.076, longitude: 7.658))
         let stopXVIII = TransitStop(id: "SXVIII", code: "1002", name: "XVIII Dicembre", coordinate: GeoCoordinate(latitude: 45.072, longitude: 7.667))
-        let stopPoli = TransitStop(id: "SPOLI", code: "1003", name: "Politecnico", coordinate: GeoCoordinate(latitude: 45.062, longitude: 7.662))
+        let stopEnd = TransitStop(id: "SPN", code: "1003", name: "Porta Nuova", coordinate: GeoCoordinate(latitude: 45.062, longitude: 7.678))
 
         let line72 = TransitLine(routeId: "72U", shortName: "72")
         let line10 = TransitLine(routeId: "10U", shortName: "10", routeType: 0)
@@ -51,12 +50,12 @@ final class TransferConnectionVerifierTests: XCTestCase {
         let leg2 = TripLeg(
             type: .transit,
             fromName: stopXVIII.name,
-            toName: stopPoli.name,
+            toName: stopEnd.name,
             fromStop: stopXVIII,
-            toStop: stopPoli,
+            toStop: stopEnd,
             line: line10,
             headsign: "Settembrini",
-            points: [stopXVIII.coordinate, stopPoli.coordinate],
+            points: [stopXVIII.coordinate, stopEnd.coordinate],
             distanceMeters: 1500,
             durationSeconds: 8 * 60,
             scheduledDeparture: at(16, 59), // impossible!
@@ -147,11 +146,11 @@ final class TransferConnectionVerifierTests: XCTestCase {
 
     func testNoUpcomingFirstDepartureRespectsIncludeScheduledTripsFlag() async {
         let now = at(16, 00)
-        let stop = TransitStop(id: "S67", code: "3001", name: "Don Bosco", coordinate: .turinCenter)
+        let stop = TransitStop(id: "S67", code: "3001", name: "Piazza Statuto", coordinate: .turinCenter)
         let opt = TripOption(
             id: "opt-67",
             legs: [
-                TripLeg(type: .transit, fromName: "Don Bosco", toName: "Arbarello", fromStop: stop, line: TransitLine(routeId: "67", shortName: "67"), points: [], distanceMeters: 1200, durationSeconds: 420),
+                TripLeg(type: .transit, fromName: "Piazza Statuto", toName: "Arbarello", fromStop: stop, line: TransitLine(routeId: "67", shortName: "67"), points: [], distanceMeters: 1200, durationSeconds: 420),
             ],
             totalDurationSeconds: 420,
             totalWalkMeters: 0,
@@ -548,5 +547,62 @@ final class TransferConnectionVerifierTests: XCTestCase {
             arrivalShortDirection: "NAPOLI CAP",
             expectedHeadsign: "Napoli"
         ))
+    }
+
+    func testVerifierCatchesEarlierLiveBusWhenRaptorTightenedDepartureTime() async {
+        // User queries at 16:00 with a 2-min walk (120s) to the stop.
+        // RAPTOR matched a scheduled 16:12 bus and tightened departureTime to 16:10.
+        // A live bus actually arrives at 16:04 (reachable by leaving at 16:02!).
+        let now = at(16, 00)
+        let stopA = TransitStop(id: "SA", code: "8001", name: "Via Po", coordinate: .turinCenter)
+        let stopB = TransitStop(id: "SB", code: "8002", name: "Piazza Vittorio", coordinate: .turinCenter)
+
+        let walkLeg = TripLeg(
+            type: .walk,
+            fromName: "Origine",
+            toName: stopA.name,
+            toStop: stopA,
+            points: [.turinCenter, stopA.coordinate],
+            distanceMeters: 150,
+            durationSeconds: 120
+        )
+        let transitLeg = TripLeg(
+            type: .transit,
+            fromName: stopA.name,
+            toName: stopB.name,
+            fromStop: stopA,
+            toStop: stopB,
+            line: TransitLine(routeId: "15U", shortName: "15", routeType: 0),
+            points: [],
+            distanceMeters: 1500,
+            durationSeconds: 600,
+            scheduledDeparture: at(16, 12),
+            scheduledArrival: at(16, 22),
+            departureTimeLabel: "16:12"
+        )
+        let opt = TripOption(
+            id: "opt-tightened",
+            legs: [walkLeg, transitLeg],
+            totalDurationSeconds: 720,
+            totalWalkMeters: 150,
+            transfers: 0,
+            scoreMinutes: 14,
+            departureTime: at(16, 10),
+            arrivalTime: at(16, 22)
+        )
+        let mock = MockLiveClient(responses: [
+            "8001": StopArrivalsResponse(stopCode: "8001", lines: [
+                LineArrivals(linea: "15", direzione: "SASSI", passaggi: [
+                    StopArrival(orario: "16:04", isRealtime: true),
+                    StopArrival(orario: "16:12", isRealtime: false),
+                ]),
+            ]),
+        ])
+
+        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
+        XCTAssertEqual(verified.transitLegs.first?.departureTimeLabel, "16:04")
+        XCTAssertTrue(verified.transitLegs.first?.isRealtime ?? false)
+        XCTAssertEqual(verified.departureTime, at(16, 02))
+        XCTAssertEqual(verified.arrivalTime, at(16, 14))
     }
 }

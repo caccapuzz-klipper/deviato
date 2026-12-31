@@ -181,6 +181,20 @@ enum HomeSheetDetent: Equatable {
     case expanded
 }
 
+enum HomeTab: String, CaseIterable {
+    case favorites = "Preferiti"
+    case allLines = "Tutte le linee"
+}
+
+enum HomeLineModeFilter: String, CaseIterable, Identifiable {
+    case all = "Tutte"
+    case deviated = "Deviate"
+    case rail = "Metro & Tram"
+    case bus = "Bus"
+
+    var id: String { rawValue }
+}
+
 // MARK: - Central App Store
 
 enum SelectedSheetRoute: Identifiable, Equatable {
@@ -314,9 +328,12 @@ final class AppStore {
     var guidance: ActiveGuidanceState?
     private var notifiedTransferStopIds: Set<String> = []
 
-    // Single clean root modal sheet & native Home sheet detent
+    // Single clean root modal sheet & persistent Home sheet state
     var activeModal: SelectedSheetRoute?
+    var isTransitioningModal = false
     var homeSheetDetent: HomeSheetDetent = .medium
+    var homeSelectedTab: HomeTab = .favorites
+    var homeLineModeFilter: HomeLineModeFilter = .all
     var requestDeviatedLinesFilterTrigger = 0
     var collapseSheetTrigger = 0
     var cameraFocusRequest: (coordinates: [GeoCoordinate], id: UUID)?
@@ -324,6 +341,7 @@ final class AppStore {
     private let locationManager = CLLocationManager()
     private let locationDelegate = LocationDelegate()
     private var vehiclePollingTask: Task<Void, Never>?
+    private var modalTransitionTask: Task<Void, Never>?
     private var activePlanningRequestId = UUID()
 
     private let savedLinesKey = "deviato_saved_lines_v2"
@@ -627,8 +645,46 @@ final class AppStore {
         liveVehicles = []
     }
 
+    /// Safely presents or transitions to a modal sheet without UIKit presentation conflicts.
+    func presentModal(_ route: SelectedSheetRoute) {
+        modalTransitionTask?.cancel()
+        modalTransitionTask = nil
+        if activeModal == nil {
+            isTransitioningModal = false
+            activeModal = route
+            return
+        }
+        if activeModal?.id == route.id {
+            isTransitioningModal = false
+            return
+        }
+        isTransitioningModal = true
+        activeModal = nil
+        modalTransitionTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled, let self else { return }
+            self.activeModal = route
+            self.isTransitioningModal = false
+        }
+    }
+
+    func dismissModal() {
+        modalTransitionTask?.cancel()
+        modalTransitionTask = nil
+        isTransitioningModal = false
+        activeModal = nil
+    }
+
+    func openDeviatedLinesFilter() {
+        dismissModal()
+        homeSelectedTab = .allLines
+        homeLineModeFilter = .deviated
+        homeSheetDetent = .expanded
+        requestDeviatedLinesFilterTrigger += 1
+    }
+
     func openQRScanner() {
-        activeModal = .qrScanner
+        presentModal(.qrScanner)
     }
 
     /// Resolves a GTT stop code scanned from a QR code (or typed manually) and opens its stop sheet.
@@ -647,18 +703,18 @@ final class AppStore {
 
         if let match = stopIndex.stops.first(where: { $0.stop.code == clean }) {
             focusMap(on: [match.stop.coordinate])
-            activeModal = .stop(match.stop)
+            presentModal(.stop(match.stop))
             return true
         }
         if let fav = favoriteStops.first(where: { $0.code == clean }) {
             let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
             focusMap(on: [stop.coordinate])
-            activeModal = .stop(stop)
+            presentModal(.stop(stop))
             return true
         }
         // Fallback: open palina directly so live GTT arrivals can still be queried by palina code.
         let directStop = TransitStop(id: clean, code: clean, name: "Palina \(clean)", coordinate: .turinCenter)
-        activeModal = .stop(directStop)
+        presentModal(.stop(directStop))
         return true
     }
 
@@ -673,52 +729,54 @@ final class AppStore {
         case "guidance":
             expandGuidance()
         case "qr":
-            activeModal = .qrScanner
+            presentModal(.qrScanner)
         case "widget-setup":
-            activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: "WIDGET")
+            presentModal(.unifiedSearch(pickingOrigin: false, savingFavoritePreset: "WIDGET"))
         case "stop":
             let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let code = comps?.queryItems?.first(where: { $0.name == "code" || $0.name == "palina" })?.value
             let idParam = comps?.queryItems?.first(where: { $0.name == "id" })?.value
             let nameParam = comps?.queryItems?.first(where: { $0.name == "name" })?.value?.removingPercentEncoding
 
-            // Clear stale route overlays when jumping to a specific stop from Widget.
-            if guidance == nil {
-                clearMapSelection()
-            }
-
-            // Priority 1: Exact palina CODE match (prevents code "40" matching stop id "40" = Pianezza!).
-            if let code, !code.isEmpty,
-               let byCode = stopIndex.stops.first(where: { $0.stop.code == code }) {
-                focusMap(on: [byCode.stop.coordinate])
-                activeModal = .stop(byCode.stop)
-                return
-            }
-            if let code, !code.isEmpty,
-               let fav = favoriteStops.first(where: { $0.code == code }) {
-                let s = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
-                focusMap(on: [s.coordinate])
-                activeModal = .stop(s)
-                return
-            }
-            if let idParam, !idParam.isEmpty,
-               let byId = stopIndex.stops.first(where: { $0.stop.id == idParam }) {
-                focusMap(on: [byId.stop.coordinate])
-                activeModal = .stop(byId.stop)
-                return
-            }
-            if let code, !code.isEmpty {
-                // Cold-start fallback before fermate.json finishes loading
-                let fallbackStop = TransitStop(
-                    id: idParam ?? code,
-                    code: code,
-                    name: (nameParam?.isEmpty == false ? nameParam! : "Palina \(code)"),
-                    coordinate: .turinCenter
-                )
-                activeModal = .stop(fallbackStop)
+            Task { @MainActor in
+                if stopIndex.stops.isEmpty {
+                    _ = await refreshIndex(force: false)
+                }
+                if guidance == nil {
+                    clearMapSelection()
+                }
+                // Priority 1: Exact palina CODE match (prevents code "40" matching stop id "40").
+                if let code, !code.isEmpty,
+                   let byCode = stopIndex.stops.first(where: { $0.stop.code == code }) {
+                    focusMap(on: [byCode.stop.coordinate])
+                    presentModal(.stop(byCode.stop))
+                    return
+                }
+                if let code, !code.isEmpty,
+                   let fav = favoriteStops.first(where: { $0.code == code }) {
+                    let s = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
+                    focusMap(on: [s.coordinate])
+                    presentModal(.stop(s))
+                    return
+                }
+                if let idParam, !idParam.isEmpty,
+                   let byId = stopIndex.stops.first(where: { $0.stop.id == idParam }) {
+                    focusMap(on: [byId.stop.coordinate])
+                    presentModal(.stop(byId.stop))
+                    return
+                }
+                if let code, !code.isEmpty {
+                    let fallbackStop = TransitStop(
+                        id: idParam ?? code,
+                        code: code,
+                        name: (nameParam?.isEmpty == false ? nameParam! : "Palina \(code)"),
+                        coordinate: .turinCenter
+                    )
+                    presentModal(.stop(fallbackStop))
+                }
             }
         default:
-            activeModal = nil
+            dismissModal()
         }
     }
 
@@ -835,7 +893,7 @@ final class AppStore {
     func startDirections(to stop: TransitStop) {
         let place = PlaceSelection(
             id: "stop-\(stop.id)",
-            name: stop.name,
+            name: stop.cleanName,
             subtitle: stop.code.map { "Palina \($0)" },
             coordinate: stop.coordinate,
             stop: stop
@@ -857,11 +915,11 @@ final class AppStore {
     }
 
     func openDestinationSearch() {
-        activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: nil)
+        presentModal(.unifiedSearch(pickingOrigin: false, savingFavoritePreset: nil))
     }
 
     func openSearchToAddFavorite(presetLabel: String? = nil) {
-        activeModal = .unifiedSearch(pickingOrigin: false, savingFavoritePreset: presetLabel ?? "Preferito")
+        presentModal(.unifiedSearch(pickingOrigin: false, savingFavoritePreset: presetLabel ?? "Preferito"))
     }
 
     func applyPlaceSelection(_ place: PlaceSelection, pickingOrigin: Bool, openPlanner: Bool = true) {
@@ -872,7 +930,7 @@ final class AppStore {
             destinationPlace = place
         }
         if openPlanner && activeModal != .tripPlanner {
-            activeModal = .tripPlanner
+            presentModal(.tripPlanner)
         }
         if destinationPlace != nil {
             Task { await computeTrips() }
@@ -898,7 +956,8 @@ final class AppStore {
             timeMode: effectiveMode,
             preferLessWalking: preferLessWalking,
             avoidDeviations: avoidDeviations,
-            includeScheduledTrips: includeScheduledTrips
+            includeScheduledTrips: includeScheduledTrips,
+            calendar: TimeFormatterUtil.turinCalendar
         )
         guard activePlanningRequestId == requestId else { return }
         for opt in results {
@@ -1074,7 +1133,7 @@ final class AppStore {
         selectedTripOption = option
         selectedLineStatus = nil
         guidance = ActiveGuidanceState(option: option, currentStepIndex: 0, isCollapsed: false)
-        activeModal = nil
+        dismissModal()
         rebuildPrecomputedTripLines(for: option)
         GuidanceLiveActivityManager.start(option: option, stepIndex: 0)
         focusCurrentGuidanceLeg()
@@ -1249,7 +1308,7 @@ final class AppStore {
             coordinate: journey.destinationCoordinate,
             stop: nil
         )
-        activeModal = .tripPlanner
+        presentModal(.tripPlanner)
         Task { await computeTrips() }
     }
 

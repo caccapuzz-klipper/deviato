@@ -266,11 +266,12 @@ public struct DepartureScheduleService: Sendable {
         let todayStart = calendar.startOfDay(for: referenceDate)
         let todayMask = ServiceDayMask.forDate(referenceDate, calendar: calendar)
 
-        var queries: [(dayMask: Int, startOfDay: Date, baseMin: Int)] = [
-            (todayMask, todayStart, refMinute),
+        var queries: [(serviceDate: Date, dayMask: Int, startOfDay: Date, baseMin: Int)] = [
+            (referenceDate, todayMask, todayStart, refMinute),
         ]
         if refMinute < 120, let yesterday = calendar.date(byAdding: .day, value: -1, to: referenceDate) {
             queries.append((
+                yesterday,
                 ServiceDayMask.forDate(yesterday, calendar: calendar),
                 calendar.startOfDay(for: yesterday),
                 refMinute + 1440
@@ -291,7 +292,12 @@ public struct DepartureScheduleService: Sendable {
                 if let directionId, pattern.directionId != directionId { continue }
 
                 let boardPos = entry.stopPos
-                for trip in pattern.trips where trip.runsOn(mask: q.dayMask) {
+                for trip in pattern.trips where trip.runsOn(
+                    date: q.serviceDate,
+                    calendarStart: timetable.calendarStartDate,
+                    fallbackMask: q.dayMask,
+                    calendar: calendar
+                ) {
                     guard boardPos < trip.departureMinutes.count else { continue }
                     let depMin = trip.departureMinutes[boardPos]
                     guard depMin >= minBound && depMin <= maxBound else { continue }

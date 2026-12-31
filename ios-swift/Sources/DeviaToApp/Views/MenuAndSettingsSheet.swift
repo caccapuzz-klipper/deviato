@@ -50,8 +50,8 @@ struct MenuAndSettingsSheet: View {
                             Text(store.dataUpdatedAt.map { "Rete GTT aggiornata alle \(TimeFormatterUtil.hhmm($0))" } ?? "Torino · Rete GTT")
                                 .font(.caption)
                                 .foregroundStyle(store.isDataStale ? DeviaToTheme.statusTightAmber : .secondary)
-                            if store.isDataStale {
-                                Text("Dati non aggiornati da oltre 90 min")
+                            if store.isDataStale, let updated = store.dataUpdatedAt {
+                                Text("Avvisi fermi \(StaleDataEvaluator.sinceLabel(generatedAt: updated))")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(DeviaToTheme.statusTightAmber)
                             }
@@ -62,8 +62,7 @@ struct MenuAndSettingsSheet: View {
 
                     if deviatedCount > 0 {
                         Button {
-                            dismiss()
-                            store.requestDeviatedLinesFilterTrigger += 1
+                            store.openDeviatedLinesFilter()
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "exclamationmark.triangle.fill")
@@ -108,7 +107,6 @@ struct MenuAndSettingsSheet: View {
                     } else {
                         ForEach(store.favoritePlaces) { place in
                             Button {
-                                dismiss()
                                 store.startDirections(to: place)
                             } label: {
                                 HStack(spacing: 12) {
@@ -357,14 +355,14 @@ struct MenuAndSettingsSheet: View {
             .navigationDestination(for: SettingsNavRoute.self) { route in
                 switch route {
                 case .pickWidgetStop:
-                    PlaceSearchListView(pickingOrigin: false, savingFavoritePreset: "WIDGET") { selection in
+                    PlaceSearchListView(pickingOrigin: false, savingFavoritePreset: "WIDGET", showQRButton: false) { selection in
                         if let stop = selection.stop {
                             store.setWidgetStop(stop, arrivals: nil)
                         }
                         navPath.removeAll()
                     }
                 case .pickFavorite(let preset):
-                    PlaceSearchListView(pickingOrigin: false, savingFavoritePreset: preset) { selection in
+                    PlaceSearchListView(pickingOrigin: false, savingFavoritePreset: preset, showQRButton: false) { selection in
                         let icon = preset == "Casa" ? "house.fill" : (preset == "Lavoro" ? "briefcase.fill" : "star.fill")
                         let label = preset == "Preferito" ? selection.name : preset
                         store.saveFavoritePlace(selection, label: label, icon: icon)

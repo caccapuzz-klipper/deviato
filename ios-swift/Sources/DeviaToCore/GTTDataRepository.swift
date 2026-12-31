@@ -136,7 +136,7 @@ public actor GTTDataRepository {
         } else {
             jsonData = gzData
         }
-        guard let bundle = try? TimetableBundle.fromJSONData(jsonData) else {
+        guard let bundle = try? TimetableBundle.fromJSONData(jsonData, calendar: TimeFormatterUtil.turinCalendar) else {
             return cachedTimetable
         }
         cachedTimetable = bundle

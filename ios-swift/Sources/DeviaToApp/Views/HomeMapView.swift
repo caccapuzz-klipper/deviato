@@ -4,18 +4,6 @@ import MapKit
 import SwiftUI
 import UIKit
 
-private enum ActiveRootSheet: Identifiable, Equatable {
-    case home
-    case modal(SelectedSheetRoute)
-
-    var id: String {
-        switch self {
-        case .home: return "root-home"
-        case .modal(let route): return "root-modal-\(route.id)"
-        }
-    }
-}
-
 struct HomeMapView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -31,26 +19,13 @@ struct HomeMapView: View {
     @State private var refreshSpinCount = 0
     @State private var showStopGuidanceConfirm = false
     @State private var dismissedStaleBanner = false
-    @State private var selectedSheetDetent: PresentationDetent = .medium
-    @ScaledMetric(relativeTo: .body) private var scaledCollapsedHeight: CGFloat = 104
 
-    private var collapsedDetent: PresentationDetent {
-        .height(min(156, max(100, scaledCollapsedHeight)))
-    }
-
-    /// Single non-stacking root sheet binding: modals replace the Home sheet directly over Apple Maps
-    /// so `.presentationBackgroundInteraction(.enabled)` always talks to the live map underneath!
-    private var activeRootSheetBinding: Binding<ActiveRootSheet?> {
+    private var modalBinding: Binding<SelectedSheetRoute?> {
         Binding(
-            get: {
-                if let modal = store.activeModal {
-                    return .modal(modal)
-                }
-                return store.guidance == nil ? .home : nil
-            },
+            get: { store.activeModal },
             set: { newVal in
-                if newVal == nil && store.activeModal != nil {
-                    store.activeModal = nil
+                if store.activeModal != newVal {
+                    store.activeModal = newVal
                 }
             }
         )
@@ -62,26 +37,33 @@ struct HomeMapView: View {
                 .ignoresSafeArea()
 
             // Top floating controls & Active Guidance
-            VStack(spacing: 10) {
-                HStack(alignment: .top, spacing: 10) {
-                    if let guidance = store.guidance {
-                        ActiveGuidanceOverlay(guidance: guidance)
-                    } else {
-                        topBarControls
-                        Spacer(minLength: 0)
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 8)
-
-                if store.guidance == nil {
-                    if let activeLine = store.selectedLineStatus {
-                        HStack {
-                            activeLineContextPill(activeLine)
-                            Spacer(minLength: 0)
-                        }
+            VStack(spacing: 8) {
+                if let guidance = store.guidance {
+                    ActiveGuidanceOverlay(guidance: guidance)
                         .padding(.horizontal, 14)
+                        .padding(.top, 8)
+                } else {
+                    HStack(alignment: .top, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            topBarControls
+
+                            if let activeLine = store.selectedLineStatus {
+                                activeLineContextPill(activeLine)
+                            }
+
+                            if store.showLiveVehicles {
+                                liveTrackingHudPill
+                            }
+                        }
+
+                        Spacer(minLength: 0)
+
+                        floatingMapControls
+                            .opacity(store.homeSheetDetent == .expanded ? 0 : 1)
+                            .allowsHitTesting(store.homeSheetDetent != .expanded)
                     }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 8)
 
                     if let locMsg = store.locationStatusMessage {
                         statusAlertBanner(
@@ -121,23 +103,14 @@ struct HomeMapView: View {
                         )
                         .padding(.horizontal, 14)
                     }
-
-                    HStack(alignment: .top, spacing: 10) {
-                        if store.showLiveVehicles {
-                            liveTrackingHudPill
-                        }
-                        Spacer(minLength: 0)
-                        floatingMapControls
-                            .opacity(selectedSheetDetent == .large ? 0 : 1)
-                            .allowsHitTesting(selectedSheetDetent != .large)
-                    }
-                    .padding(.horizontal, 14)
                 }
-                Spacer()
+                Spacer(minLength: 0)
             }
             .zIndex(2)
 
-            // During active guidance: bottom trip summary bar + GPS recenter button
+            // During active guidance: bottom trip summary bar + GPS recenter button.
+            // Outside guidance: persistent 120Hz bottom sheet (smoothly hidden while a modal sheet is open
+            // so modal `.presentationBackgroundInteraction(.enabled)` interacts directly with Apple Maps!).
             if let guidance = store.guidance {
                 VStack(spacing: 10) {
                     HStack {
@@ -161,6 +134,13 @@ struct HomeMapView: View {
                         .padding(.bottom, 8)
                 }
                 .zIndex(3)
+            } else {
+                let showHomeSheet = store.activeModal == nil && !store.isTransitioningModal
+                HomeSheetRootView()
+                    .opacity(showHomeSheet ? 1 : 0)
+                    .allowsHitTesting(showHomeSheet)
+                    .animation(reduceMotion ? .none : .easeOut(duration: 0.16), value: showHomeSheet)
+                    .zIndex(3)
             }
         }
         .mapScope(mapScope)
@@ -170,30 +150,9 @@ struct HomeMapView: View {
                 cameraPosition = regionFitting(coords, forGuidance: store.guidance != nil)
             }
         }
-        .onChange(of: store.homeSheetDetent) { _, newDetent in
-            let target = presentationDetent(for: newDetent)
-            if selectedSheetDetent != target {
-                withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
-                    selectedSheetDetent = target
-                }
-            }
-        }
         .onChange(of: store.collapseSheetTrigger) { _, _ in
-            store.homeSheetDetent = .collapsed
             withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
-                selectedSheetDetent = collapsedDetent
-            }
-        }
-        .onChange(of: store.requestDeviatedLinesFilterTrigger) { _, _ in
-            store.homeSheetDetent = .expanded
-            withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
-                selectedSheetDetent = .large
-            }
-        }
-        .onChange(of: selectedSheetDetent) { _, newVal in
-            let mapped = homeDetent(for: newVal)
-            if store.homeSheetDetent != mapped {
-                store.homeSheetDetent = mapped
+                store.homeSheetDetent = .collapsed
             }
         }
         .confirmationDialog(
@@ -210,39 +169,10 @@ struct HomeMapView: View {
         } message: {
             Text("La guida passo passo e la Live Activity verranno chiuse.")
         }
-        // Single non-stacking sheet over Apple Maps (Home sheet OR active detail/planner modal)
-        .sheet(item: activeRootSheetBinding) { sheet in
-            switch sheet {
-            case .home:
-                HomeSheetRootView(
-                    selectedDetent: $selectedSheetDetent,
-                    collapsedDetent: collapsedDetent
-                )
+        .sheet(item: modalBinding) { route in
+            HomeModalRouterView(route: route)
                 .environment(store)
-                .presentationDetents([collapsedDetent, .medium, .large], selection: $selectedSheetDetent)
-                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .presentationDragIndicator(.visible)
-                .presentationCornerRadius(26)
-                .interactiveDismissDisabled(true)
-            case .modal(let route):
-                HomeModalRouterView(route: route)
-                    .environment(store)
-            }
         }
-    }
-
-    private func presentationDetent(for detent: HomeSheetDetent) -> PresentationDetent {
-        switch detent {
-        case .collapsed: collapsedDetent
-        case .medium: .medium
-        case .expanded: .large
-        }
-    }
-
-    private func homeDetent(for detent: PresentationDetent) -> HomeSheetDetent {
-        if detent == .large { return .expanded }
-        if detent == .medium { return .medium }
-        return .collapsed
     }
 
     // MARK: - Top Bar & Floating Controls (Liquid Glass grouped)
@@ -266,7 +196,7 @@ struct HomeMapView: View {
         let hasTripOnlyOverlay = store.selectedTripOption != nil && store.selectedLineStatus == nil
         return HStack(spacing: 10) {
             Button {
-                store.activeModal = .settings
+                store.presentModal(.settings)
             } label: {
                 Image(systemName: "line.3.horizontal")
                     .font(.body.weight(.semibold))
@@ -310,7 +240,7 @@ struct HomeMapView: View {
 
         return HStack(spacing: 6) {
             Button {
-                store.activeModal = .line(status.line)
+                store.presentModal(.line(status.line))
             } label: {
                 HStack(spacing: 8) {
                     LineBadgeView(
@@ -526,7 +456,7 @@ struct HomeMapView: View {
             Spacer(minLength: 4)
 
             Button {
-                store.activeModal = .tripPlanner
+                store.presentModal(.tripPlanner)
             } label: {
                 Text("Alternative")
                     .font(.caption.weight(.semibold))
@@ -579,7 +509,9 @@ struct HomeMapView: View {
 
         return Button {
             if devCount > 0 {
-                store.requestDeviatedLinesFilterTrigger += 1
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
+                    store.openDeviatedLinesFilter()
+                }
             } else {
                 store.requestLocationRecenter()
             }
@@ -799,7 +731,7 @@ struct HomeMapView: View {
                 ForEach(deduplicatedStopsAlongDeviation(for: lineStatus, shapes: shapes)) { stop in
                     Annotation(stop.cleanName, coordinate: stop.coordinate.clCoordinate) {
                         Button {
-                            store.activeModal = .stop(stop)
+                            store.presentModal(.stop(stop))
                         } label: {
                             Circle()
                                 .fill(Color(.systemBackground))
@@ -818,7 +750,7 @@ struct HomeMapView: View {
                 ForEach(deduplicatedMapStops(for: lineStatus, shapes: shapes)) { item in
                     Annotation(item.stop.cleanName, coordinate: item.stop.coordinate.clCoordinate) {
                         Button {
-                            store.activeModal = .stop(item.stop)
+                            store.presentModal(.stop(item.stop))
                         } label: {
                             Circle()
                                 .fill(item.isSkipped ? DeviaToTheme.statusAlertRed : Color(.systemBackground))
@@ -875,13 +807,6 @@ struct HomeMapView: View {
         }
         .mapStyle(activeMapStyle)
         .mapControls { }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12).onChanged { _ in
-                if store.guidance == nil && store.homeSheetDetent != .collapsed {
-                    store.homeSheetDetent = .collapsed
-                }
-            }
-        )
     }
 
     @MapContentBuilder
@@ -1045,82 +970,138 @@ private struct HomeModalRouterView: View {
     }
 }
 
-// MARK: - Native Apple-Maps-Style Persistent Home Sheet
-
-enum HomeTab: String, CaseIterable {
-    case favorites = "Preferiti"
-    case allLines = "Tutte le linee"
-}
-
-private enum LineModeFilter: String, CaseIterable, Identifiable {
-    case all = "Tutte"
-    case deviated = "Deviate"
-    case rail = "Metro & Tram"
-    case bus = "Bus"
-
-    var id: String { rawValue }
-}
+// MARK: - Isolated 120Hz Persistent Home Bottom Sheet (zero UIKit modal-swap conflicts!)
 
 private struct HomeSheetRootView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Binding var selectedDetent: PresentationDetent
-    let collapsedDetent: PresentationDetent
 
-    @State private var selectedTab: HomeTab = .favorites
     @State private var lineFilter = ""
-    @State private var modeFilter: LineModeFilter = .all
     @State private var cachedFilteredLines: [TransitLine] = []
+    @GestureState private var sheetDragY: CGFloat = 0
     @FocusState private var isLineFilterFocused: Bool
     @Namespace private var tabNS
 
     private var isCollapsed: Bool {
-        selectedDetent != .medium && selectedDetent != .large
+        store.homeSheetDetent == .collapsed
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            sheetHeaderBar
-                .padding(.top, 14)
-                .padding(.bottom, isCollapsed ? 8 : 10)
+        GeometryReader { geo in
+            let safeH = geo.size.height
+            let bottomInset = geo.safeAreaInsets.bottom
+            let collapsedH: CGFloat = 94 + bottomInset
+            let mediumH: CGFloat = max(310, safeH * 0.45) + bottomInset
+            let expandedH: CGFloat = safeH * 0.89 + bottomInset
 
-            if !isCollapsed {
-                if selectedTab == .favorites {
-                    favoritesList
-                } else {
-                    allLinesList
-                }
-            } else {
-                Spacer(minLength: 0)
+            let baseH: CGFloat = switch store.homeSheetDetent {
+            case .collapsed: collapsedH
+            case .medium: mediumH
+            case .expanded: expandedH
             }
+            let currentH = max(collapsedH, min(expandedH, baseH - sheetDragY))
+
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+
+                VStack(spacing: 0) {
+                    // Draggable grabber + header area (120Hz fluid snap!)
+                    VStack(spacing: 0) {
+                        Capsule()
+                            .fill(Color.secondary.opacity(0.42))
+                            .frame(width: 40, height: 5)
+                            .padding(.top, 9)
+                            .padding(.bottom, 8)
+                            .accessibilityHidden(true)
+
+                        sheetHeaderBar
+                            .padding(.bottom, isCollapsed ? 8 : 10)
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 6)
+                            .updating($sheetDragY) { value, state, _ in
+                                state = value.translation.height
+                            }
+                            .onEnded { value in
+                                let predictedH = baseH - value.predictedEndTranslation.height
+                                let target: HomeSheetDetent
+                                let dCollapsed = abs(predictedH - collapsedH)
+                                let dMedium = abs(predictedH - mediumH)
+                                let dExpanded = abs(predictedH - expandedH)
+                                if dCollapsed <= dMedium && dCollapsed <= dExpanded {
+                                    target = .collapsed
+                                } else if dExpanded <= dMedium {
+                                    target = .expanded
+                                } else {
+                                    target = .medium
+                                }
+                                if target != .expanded {
+                                    isLineFilterFocused = false
+                                }
+                                withAnimation(reduceMotion ? .none : .snappy(duration: 0.26)) {
+                                    store.homeSheetDetent = target
+                                }
+                            }
+                    )
+
+                    if !isCollapsed {
+                        if store.homeSelectedTab == .favorites {
+                            favoritesList
+                        } else {
+                            allLinesList
+                        }
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: currentH, alignment: .top)
+                .padding(.bottom, 0)
+                .background(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 26,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 26,
+                        style: .continuous
+                    )
+                    .fill(Color(.systemGroupedBackground))
+                    .shadow(color: .black.opacity(0.18), radius: 16, y: -4)
+                )
+                .clipShape(
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: 26,
+                        bottomLeadingRadius: 0,
+                        bottomTrailingRadius: 0,
+                        topTrailingRadius: 26,
+                        style: .continuous
+                    )
+                )
+            }
+            .ignoresSafeArea(.container, edges: .bottom)
         }
-        .background(Color(.systemGroupedBackground))
         .onAppear {
             recomputeFilteredLines()
         }
-        .onChange(of: store.requestDeviatedLinesFilterTrigger) { _, _ in
-            selectedTab = .allLines
-            modeFilter = .deviated
+        .onChange(of: store.homeLineModeFilter) { _, _ in
             recomputeFilteredLines()
         }
         .onChange(of: lineFilter) { _, _ in
-            recomputeFilteredLines()
-        }
-        .onChange(of: modeFilter) { _, _ in
             recomputeFilteredLines()
         }
         .onChange(of: store.lines.count) { _, _ in
             recomputeFilteredLines()
         }
         .onChange(of: store.totalDeviatedLinesCount) { _, _ in
-            if modeFilter == .deviated {
+            if store.homeLineModeFilter == .deviated {
                 recomputeFilteredLines()
             }
         }
         .onChange(of: isLineFilterFocused) { _, focused in
-            if focused && selectedDetent != .large {
+            if focused && store.homeSheetDetent != .expanded {
                 withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
-                    selectedDetent = .large
+                    store.homeSheetDetent = .expanded
                 }
             }
         }
@@ -1128,7 +1109,7 @@ private struct HomeSheetRootView: View {
 
     private func recomputeFilteredLines() {
         var base = store.lines
-        switch modeFilter {
+        switch store.homeLineModeFilter {
         case .all:
             break
         case .deviated:
@@ -1187,7 +1168,7 @@ private struct HomeSheetRootView: View {
                 .accessibilityLabel("Scansiona QR code della palina GTT")
 
                 Button {
-                    store.activeModal = .tripPlanner
+                    store.presentModal(.tripPlanner)
                 } label: {
                     Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
                         .font(.body.weight(.semibold))
@@ -1204,12 +1185,12 @@ private struct HomeSheetRootView: View {
             if !isCollapsed {
                 HStack(spacing: 6) {
                     ForEach(HomeTab.allCases, id: \.self) { tab in
-                        let isSelected = selectedTab == tab
+                        let isSelected = store.homeSelectedTab == tab
                         Button {
                             withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
-                                selectedTab = tab
-                                if tab == .allLines && selectedDetent == .medium {
-                                    selectedDetent = .large
+                                store.homeSelectedTab = tab
+                                if tab == .allLines && store.homeSheetDetent == .medium {
+                                    store.homeSheetDetent = .expanded
                                 }
                             }
                         } label: {
@@ -1346,9 +1327,9 @@ private struct HomeSheetRootView: View {
                         Spacer()
                         Button("+ Aggiungi") {
                             withAnimation(reduceMotion ? .none : .snappy(duration: 0.22)) {
-                                selectedTab = .allLines
-                                if selectedDetent == .medium {
-                                    selectedDetent = .large
+                                store.homeSelectedTab = .allLines
+                                if store.homeSheetDetent == .medium {
+                                    store.homeSheetDetent = .expanded
                                 }
                             }
                         }
@@ -1360,6 +1341,7 @@ private struct HomeSheetRootView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .contentMargins(.top, 6, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .refreshable {
             _ = await store.refreshIndex(force: true)
@@ -1421,15 +1403,19 @@ private struct HomeSheetRootView: View {
                     store.openSearchToAddFavorite(presetLabel: "Casa")
                 } label: {
                     Label("Aggiungi Casa", systemImage: "house.fill")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
-                .buttonStyle(DeviaToPrimaryButtonStyle())
+                .buttonStyle(DeviaToPrimaryButtonStyle(fullWidth: true))
 
                 Button {
                     store.openDestinationSearch()
                 } label: {
                     Text("Cerca fermata")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
-                .buttonStyle(DeviaToSecondaryButtonStyle())
+                .buttonStyle(DeviaToSecondaryButtonStyle(fullWidth: true))
             }
             .padding(.top, 4)
         }
@@ -1481,7 +1467,7 @@ private struct HomeSheetRootView: View {
         let stop = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate)
         let status = store.stopServiceStatus(stopId: fav.id, knownLines: fav.lines)
         return Button {
-            store.activeModal = .stop(stop)
+            store.presentModal(.stop(stop))
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: store.widgetStopId == fav.id ? "rectangle.inset.filled" : "mappin.circle.fill")
@@ -1540,7 +1526,7 @@ private struct HomeSheetRootView: View {
         let status = store.stopServiceStatus(stopId: entry.stop.id, knownLines: entry.routeIds)
         let previewLines = entry.routeIds.prefix(4).map { store.displayShortName(forRouteId: $0) }
         return Button {
-            store.activeModal = .stop(entry.stop)
+            store.presentModal(.stop(entry.stop))
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "bus.fill")
@@ -1640,14 +1626,14 @@ private struct HomeSheetRootView: View {
             // Quick Mode & Deviation Filter Chips (44 pt touch target height)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(LineModeFilter.allCases) { filter in
-                        let isSelected = modeFilter == filter
+                    ForEach(HomeLineModeFilter.allCases) { filter in
+                        let isSelected = store.homeLineModeFilter == filter
                         let isDeviatedChip = filter == .deviated
                         let devCount = store.totalDeviatedLinesCount
                         let label: String = isDeviatedChip && devCount > 0 ? "\(filter.rawValue) (\(devCount))" : filter.rawValue
                         Button {
                             withAnimation(reduceMotion ? .none : .snappy(duration: 0.2)) {
-                                modeFilter = filter
+                                store.homeLineModeFilter = filter
                             }
                         } label: {
                             HStack(spacing: 5) {
@@ -1715,13 +1701,13 @@ private struct HomeSheetRootView: View {
                 } else if cachedFilteredLines.isEmpty {
                     Section {
                         VStack(spacing: 10) {
-                            Text(modeFilter == .deviated ? "Nessuna linea deviata al momento." : "Nessuna linea trovata.")
+                            Text(store.homeLineModeFilter == .deviated ? "Nessuna linea deviata al momento." : "Nessuna linea trovata.")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                            if modeFilter != .all || !lineFilter.isEmpty {
+                            if store.homeLineModeFilter != .all || !lineFilter.isEmpty {
                                 Button("Mostra tutte le linee") {
                                     lineFilter = ""
-                                    modeFilter = .all
+                                    store.homeLineModeFilter = .all
                                 }
                                 .buttonStyle(DeviaToSecondaryButtonStyle())
                             }
@@ -1747,6 +1733,7 @@ private struct HomeSheetRootView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .contentMargins(.top, 6, for: .scrollContent)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
@@ -1762,8 +1749,7 @@ private struct HomeSheetRootView: View {
 
         return HStack(spacing: 10) {
             Button {
-                store.activeModal = .line(line)
-                Task { await store.selectLineOnMap(line) }
+                store.presentModal(.line(line))
             } label: {
                 HStack(spacing: 12) {
                     LineBadgeView(
@@ -1806,7 +1792,6 @@ private struct HomeSheetRootView: View {
                         let turnedOn = store.toggleLiveVehicles(for: line)
                         if turnedOn {
                             store.homeSheetDetent = .collapsed
-                            selectedDetent = collapsedDetent
                         }
                     }
                 } label: {

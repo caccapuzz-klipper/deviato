@@ -21,10 +21,10 @@ final class TimetableAndRaptorTests: XCTestCase {
         XCTAssertEqual(ServiceDayMask.forDate(tuesday, calendar: cetCalendar), ServiceDayMask.weekday)
         XCTAssertEqual(ServiceDayMask.forDate(sunday, calendar: cetCalendar), ServiceDayMask.sunday)
 
-        let s0 = TimetableStop(index: 0, id: "S0", code: "1", name: "Don Bosco", coordinate: GeoCoordinate(latitude: 45.080, longitude: 7.665))
+        let s0 = TimetableStop(index: 0, id: "S0", code: "1", name: "Piazza Statuto", coordinate: GeoCoordinate(latitude: 45.076, longitude: 7.670))
         let s1 = TimetableStop(index: 1, id: "S1", code: "2", name: "Centro", coordinate: GeoCoordinate(latitude: 45.068, longitude: 7.680))
 
-        // Line 67 only runs on Sunday at Don Bosco in this fixture!
+        // Line 67 only runs on Sunday in this fixture!
         let sundayOnlyTrip = TimetableTrip(
             tripId: "t67_sun",
             serviceMask: ServiceDayMask.sunday,

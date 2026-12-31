@@ -41,7 +41,8 @@ public actor TripPlannerService {
         timeMode: QueryTimeMode = .departNow,
         preferLessWalking: Bool = false,
         avoidDeviations: Bool = false,
-        includeScheduledTrips: Bool = true
+        includeScheduledTrips: Bool = true,
+        calendar: Calendar = .current
     ) async -> [TripOption] {
         let isNearNow = timeMode == .departNow || abs(date.timeIntervalSinceNow) <= 45 * 60
         async let deviationsTask = repository.loadDeviationsSummary()
@@ -66,7 +67,8 @@ public actor TripPlannerService {
                 deviations: deviations,
                 preferLessWalking: preferLessWalking,
                 avoidDeviations: avoidDeviations,
-                maxTransfers: GTTConfig.maxTransfers
+                maxTransfers: GTTConfig.maxTransfers,
+                calendar: calendar
             )
         }
 
@@ -91,7 +93,7 @@ public actor TripPlannerService {
         let enriched: [TripOption] = await withTaskGroup(of: (Int, TripOption).self) { group in
             for (idx, opt) in topCandidates.enumerated() {
                 group.addTask {
-                    let hydrated = await self.hydrateGeometryAndStatus(option: opt)
+                    let hydrated = await self.hydrateGeometryAndStatus(option: opt, avoidDeviations: avoidDeviations)
                     return (idx, hydrated)
                 }
             }
@@ -161,7 +163,7 @@ public actor TripPlannerService {
         }
     }
 
-    private func hydrateGeometryAndStatus(option: TripOption) async -> TripOption {
+    private func hydrateGeometryAndStatus(option: TripOption, avoidDeviations: Bool = false) async -> TripOption {
         var updatedLegs: [TripLeg] = []
         var anyDev = false
         var anySkipped = option.hasSkippedStop
@@ -221,6 +223,14 @@ public actor TripPlannerService {
             )
         }
 
+        // If route-level summary penalized this option for a deviation that only affects the opposite direction,
+        // refund that penalty so unaffected directions rank fairly.
+        if option.hasAnyDeviation && !anyDev {
+            scorePenalty -= avoidDeviations
+                ? GTTConfig.avoidDeviationsPenaltyMinutes
+                : GTTConfig.deviationBasePenaltyMinutes
+        }
+
         return TripOption(
             id: option.id,
             legs: updatedLegs,
@@ -229,7 +239,7 @@ public actor TripPlannerService {
             transfers: option.transfers,
             hasAnyDeviation: anyDev,
             hasSkippedStop: anySkipped,
-            scoreMinutes: option.scoreMinutes + scorePenalty,
+            scoreMinutes: max(1.0, option.scoreMinutes + scorePenalty),
             departureTime: option.departureTime,
             arrivalTime: option.arrivalTime
         )

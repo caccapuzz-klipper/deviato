@@ -169,7 +169,7 @@ struct ActiveGuidanceOverlay: View {
                                 .font(.caption)
                                 .foregroundStyle(.primary.opacity(0.84))
                                 .lineLimit(1)
-                            Text("Scendi a \(toClean) (\(leg.stopCount) \(leg.stopCount == 1 ? "fermata" : "fermate"))")
+                            Text(leg.stopCount > 0 ? "Scendi a \(toClean) (\(leg.stopCount) \(leg.stopCount == 1 ? "fermata" : "fermate"))" : "Scendi a \(toClean)")
                                 .font(.caption)
                                 .foregroundStyle(.primary.opacity(0.84))
                                 .lineLimit(1)

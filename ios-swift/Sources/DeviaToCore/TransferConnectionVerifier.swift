@@ -21,7 +21,8 @@ public struct TransferConnectionVerifier: Sendable {
         guard !option.transitLegs.isEmpty else { return (option, cache) }
 
         var localCache = cache
-        let startTime = option.departureTime ?? now
+        var startTime = option.departureTime ?? now
+        let initialWalkSeconds: Int = (option.legs.first?.type == .walk) ? (option.legs.first?.durationSeconds ?? 0) : 0
         var cursorTime = startTime
         var updatedLegs: [TripLeg] = []
         var transitIndex = 0
@@ -130,10 +131,17 @@ public struct TransferConnectionVerifier: Sendable {
 
             if isFirstTransit {
                 // PHASE 1: Validate boarding departure at origin stop.
-                let earliest = cursorTime.addingTimeInterval(-60)
+                // Allow catching an earlier live bus arriving right after `now + initialWalkSeconds`
+                // even when RAPTOR tightened `option.departureTime` forward for a later scheduled run.
+                let earliestStopArrival = min(cursorTime, now.addingTimeInterval(TimeInterval(initialWalkSeconds)))
+                let earliest = earliestStopArrival.addingTimeInterval(-60)
                 let matches = findDepartures(in: arrivi, line: line, expectedHeadsign: leg.headsign, earliestBoardTime: earliest, refNow: now)
                 if let match = matches.first {
                     let dep = match.departure
+                    if dep < cursorTime {
+                        startTime = max(now, dep.addingTimeInterval(TimeInterval(-initialWalkSeconds)))
+                        cursorTime = startTime.addingTimeInterval(TimeInterval(initialWalkSeconds))
+                    }
                     let arr = dep.addingTimeInterval(TimeInterval(rideSec))
                     let newWait = max(0, Int(dep.timeIntervalSince(cursorTime)))
                     let merged = mergeUpcomingDepartures(

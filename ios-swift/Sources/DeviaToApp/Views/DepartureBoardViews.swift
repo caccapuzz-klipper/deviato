@@ -152,7 +152,8 @@ struct LegDeparturesListView: View {
             for: leg,
             at: referenceDate,
             repository: store.repository,
-            liveClient: store.liveClient
+            liveClient: store.liveClient,
+            calendar: TimeFormatterUtil.turinCalendar
         )
         board = loaded
         isLoading = false

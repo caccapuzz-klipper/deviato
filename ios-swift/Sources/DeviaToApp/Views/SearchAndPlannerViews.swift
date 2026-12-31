@@ -50,6 +50,7 @@ struct PlaceSearchListView: View {
     @Environment(AppStore.self) private var store
     let pickingOrigin: Bool
     var savingFavoritePreset: String? = nil
+    var showQRButton: Bool = true
     let onPicked: (PlaceSelection) -> Void
 
     @State private var query = ""
@@ -93,7 +94,7 @@ struct PlaceSearchListView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Cancella testo ricerca")
-                } else if savingFavoritePreset == nil {
+                } else if showQRButton && savingFavoritePreset == nil {
                     Button {
                         isSearchFocused = false
                         store.openQRScanner()
@@ -246,7 +247,7 @@ struct PlaceSearchListView: View {
                     let presetName = savingFavoritePreset ?? "Preferito"
                     let promptText = isWidgetMode
                         ? "Cerca una fermata GTT (per nome o numero palina) e toccala per mostrarla nel Widget Home."
-                        : "Cerca l'indirizzo (es. Corso Regina Margherita 191) e toccalo per salvarlo come «\(presetName)»."
+                        : "Cerca l'indirizzo (es. Via Po 14 o Piazza Castello) e toccalo per salvarlo come «\(presetName)»."
                     Section {
                         Text(promptText)
                             .font(.subheadline)
@@ -536,6 +537,7 @@ struct TripPlannerSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var navPath: [PlannerNavRoute] = []
     @State private var activeDeparturesBoard: LegDeparturesBoard?
+    @State private var selectedDetent: PresentationDetent = .fraction(0.62)
     @State private var swapCount = 0
     @State private var showDeparturePicker = false
     @State private var draftDepartureDate = Date()
@@ -736,12 +738,12 @@ struct TripPlannerSheet: View {
             .navigationDestination(for: PlannerNavRoute.self) { route in
                 switch route {
                 case .pickOrigin:
-                    PlaceSearchListView(pickingOrigin: true) { place in
+                    PlaceSearchListView(pickingOrigin: true, showQRButton: false) { place in
                         store.applyPlaceSelection(place, pickingOrigin: true, openPlanner: false)
                         navPath.removeAll()
                     }
                 case .pickDestination:
-                    PlaceSearchListView(pickingOrigin: false) { place in
+                    PlaceSearchListView(pickingOrigin: false, showQRButton: false) { place in
                         store.applyPlaceSelection(place, pickingOrigin: false, openPlanner: false)
                         navPath.removeAll()
                     }
@@ -794,10 +796,15 @@ struct TripPlannerSheet: View {
                 }
             }
         }
-        .presentationDetents([.fraction(0.24), .fraction(0.62), .large])
+        .presentationDetents([.fraction(0.26), .fraction(0.62), .large], selection: $selectedDetent)
         .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.62)))
         .presentationDragIndicator(.visible)
         .onChange(of: navPath) { _, newPath in
+            if !newPath.isEmpty && selectedDetent != .large {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
+                    selectedDetent = .large
+                }
+            }
             let isInspectingDepartures = newPath.contains { route in
                 switch route {
                 case .legDepartures, .departureRun: return true
@@ -957,7 +964,9 @@ struct TripPlannerSheet: View {
                             .lineLimit(1)
                         Spacer()
                     }
-                    .padding(12)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -1520,7 +1529,7 @@ private struct TripOptionCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Top row: Duration + Live/Programmato pill (never wraps!)
+            // Top row: Duration + Live/Programmato pill + compact map/deviation status (never overflows 375pt)
             HStack(alignment: .center, spacing: 6) {
                 Text("\(option.totalMinutes) min")
                     .font(.title3.weight(.bold))
@@ -1537,11 +1546,14 @@ private struct TripOptionCardView: View {
                     StatusPillView(label: "Programmato", color: DeviaToTheme.routeOutboundBlue, icon: "clock")
                 }
                 Spacer(minLength: 4)
-                if isSelected {
-                    StatusPillView(label: "Sulla mappa", color: DeviaToTheme.interactiveTint, icon: "map.fill")
-                }
                 if option.hasAnyDeviation {
                     StatusPillView(label: "Deviata", color: DeviaToTheme.statusAlertRed, icon: "exclamationmark.triangle.fill")
+                }
+                if isSelected {
+                    Image(systemName: "map.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(DeviaToTheme.interactiveTint)
+                        .accessibilityLabel("Percorso mostrato sulla mappa")
                 }
             }
 

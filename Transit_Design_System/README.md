@@ -59,8 +59,8 @@ L'eccellenza funzionale è arricchita dalla personalità visiva: il font proprie
 
 ## 🚀 Guida Rapida alla Consultazione
 
-- **Per progettare l'interfaccia o un nuovo componente:** consultare [04_Layout_Spaziatura_e_Geometria.md](file:///c:/Users/marco/Desktop/New%20folder/Transit_Design_System/04_Layout_Spaziatura_e_Geometria.md) e [05_Componenti_UI_e_Pattern.md](file:///c:/Users/marco/Desktop/New%20folder/Transit_Design_System/05_Componenti_UI_e_Pattern.md).
-- **Per implementare colori e contrasto:** consultare [01_Fondamenti_Visivi_e_Colori.md](file:///c:/Users/marco/Desktop/New%20folder/Transit_Design_System/01_Fondamenti_Visivi_e_Colori.md) e il file token [tokens/transit_color_palette.json](file:///c:/Users/marco/Desktop/New%20folder/Transit_Design_System/tokens/transit_color_palette.json).
-- **Per implementare la tipografia:** consultare [02_Tipografia_PuffinTransit.md](file:///c:/Users/marco/Desktop/New%20folder/Transit_Design_System/02_Tipografia_PuffinTransit.md).
-- **Per feedback aptici, suoni e animazioni:** consultare [06_Microinterazioni_Aptiche_e_Suono.md](file:///c:/Users/marco/Desktop/New%20folder/Transit_Design_System/06_Microinterazioni_Aptiche_e_Suono.md).
-- **Per esportare i token in Figma, iOS (SwiftUI) o Web (CSS/Tailwind):** consultare la cartella [tokens/](file:///c:/Users/marco/Desktop/New%20folder/Transit_Design_System/tokens/).
+- **Per progettare l'interfaccia o un nuovo componente:** consultare [04_Layout_Spaziatura_e_Geometria.md](04_Layout_Spaziatura_e_Geometria.md) e [05_Componenti_UI_e_Pattern.md](05_Componenti_UI_e_Pattern.md).
+- **Per implementare colori e contrasto:** consultare [01_Fondamenti_Visivi_e_Colori.md](01_Fondamenti_Visivi_e_Colori.md) e il file token [tokens/transit_color_palette.json](tokens/transit_color_palette.json).
+- **Per implementare la tipografia:** consultare [02_Tipografia_PuffinTransit.md](02_Tipografia_PuffinTransit.md).
+- **Per feedback aptici, suoni e animazioni:** consultare [06_Microinterazioni_Aptiche_e_Suono.md](06_Microinterazioni_Aptiche_e_Suono.md).
+- **Per esportare i token in Figma, iOS (SwiftUI) o Web (CSS/Tailwind):** consultare la cartella [tokens/](tokens/).

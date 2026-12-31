@@ -12,6 +12,7 @@ enum DetailNavDestination: Hashable {
 struct LineDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     let line: TransitLine
+    @State private var sheetDetent: PresentationDetent = .medium
 
     var body: some View {
         NavigationStack {
@@ -30,7 +31,7 @@ struct LineDetailSheet: View {
                     }
                 }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $sheetDetent)
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         .presentationDragIndicator(.visible)
     }
@@ -395,12 +396,11 @@ struct LineDetailContentView: View {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 6) {
                                     ForEach(report.stopsAlongDeviation) { alongStop in
-                                        Button {
-                                            store.activeModal = .stop(alongStop)
-                                        } label: {
+                                        NavigationLink(value: DetailNavDestination.stop(alongStop)) {
                                             HStack(spacing: 4) {
                                                 Text(alongStop.cleanName)
                                                     .font(.caption.weight(.medium))
+                                                    .foregroundStyle(.primary)
                                                 if let code = alongStop.code {
                                                     Text("(\(code))")
                                                         .font(.caption2)
@@ -565,7 +565,6 @@ struct LineDetailContentView: View {
                     .padding(.horizontal, 12)
                     .contextMenu {
                         Button {
-                            onDismissSheet()
                             store.startDirections(to: stop)
                         } label: {
                             Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
@@ -591,6 +590,7 @@ struct LineDetailContentView: View {
 struct StopDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     let stop: TransitStop
+    @State private var sheetDetent: PresentationDetent = .medium
 
     var body: some View {
         NavigationStack {
@@ -609,7 +609,7 @@ struct StopDetailSheet: View {
                     }
                 }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $sheetDetent)
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         .presentationDragIndicator(.visible)
     }
@@ -811,7 +811,6 @@ struct StopDetailContentView: View {
                 }
 
                 Button {
-                    onDismissSheet()
                     store.startDirections(to: stop)
                 } label: {
                     Label("Direzioni verso questa fermata", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
@@ -825,6 +824,7 @@ struct StopDetailContentView: View {
                         PlaceSearchListView(
                             pickingOrigin: false,
                             savingFavoritePreset: "WIDGET",
+                            showQRButton: false,
                             onPicked: { selection in
                                 if let chosen = selection.stop {
                                     store.setWidgetStop(chosen, arrivals: nil)

@@ -1310,6 +1310,13 @@ public struct WidgetStopPayload: Sendable, Codable, Equatable {
 // MARK: - Formatting helpers
 
 public enum TimeFormatterUtil {
+    /// Torino (`Europe/Rome`) Gregorian calendar for GTFS / GTT local times regardless of device timezone.
+    public static var turinCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Europe/Rome") ?? TimeZone(secondsFromGMT: 3600)!
+        return cal
+    }
+
     public static func hhmm(_ date: Date, calendar: Calendar = .current) -> String {
         let comps = calendar.dateComponents([.hour, .minute], from: date)
         let h = comps.hour ?? 0
