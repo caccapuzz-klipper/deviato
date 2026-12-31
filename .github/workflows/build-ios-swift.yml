@@ -11,7 +11,7 @@ on:
 jobs:
   build-ios-swift:
     name: Test Core & Build Unsigned IPA
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 25
     defaults:
       run:
@@ -32,7 +32,10 @@ jobs:
       - name: Install XcodeGen
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.42.0/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen
+            chmod +x /tmp/xcodegen/xcodegen/bin/xcodegen
+            echo "/tmp/xcodegen/xcodegen/bin" >> "$GITHUB_PATH"
           fi
 
       - name: Generate Xcode project
