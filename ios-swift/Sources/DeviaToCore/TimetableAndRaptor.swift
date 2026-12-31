@@ -364,7 +364,8 @@ public struct RaptorRouter: Sendable {
         let comps = calendar.dateComponents([.hour, .minute, .second], from: departureDate)
         let querySec = (comps.hour ?? 0) * 3600 + (comps.minute ?? 0) * 60 + (comps.second ?? 0)
         let startOfDay = calendar.startOfDay(for: departureDate)
-        let walkRadius = preferLessWalking ? 480.0 : GTTConfig.defaultWalkRadiusMeters
+        let walkRadius = preferLessWalking ? 450.0 : GTTConfig.defaultWalkRadiusMeters
+        let metroRadius = preferLessWalking ? 550.0 : GTTConfig.metroWalkRadiusMeters
         let maxRounds = min(maxTransfers, GTTConfig.maxTransfers) + 1 // k=1..3 (0..2 transfers)
 
         var collected: [ScoredOption] = []
@@ -409,7 +410,7 @@ public struct RaptorRouter: Sendable {
         var destEgress: [Int: (walkMeters: Double, walkSec: Int)] = [:]
 
         for stop in timetable.stops {
-            let maxR = stop.isMetro ? GTTConfig.metroWalkRadiusMeters : walkRadius
+            let maxR = stop.isMetro ? metroRadius : walkRadius
             let dOrigin = origin.distance(to: stop.coordinate)
             if dOrigin <= maxR {
                 let road = dOrigin < 15.0 ? dOrigin : dOrigin * GTTConfig.walkDetourFactor
@@ -533,7 +534,7 @@ public struct RaptorRouter: Sendable {
         }
 
         let grouped = groupEquivalentOptions(collected)
-        return deduplicateAndSort(grouped.map(\.option))
+        return pruneDominatedOptions(deduplicateAndSort(grouped.map(\.option)))
     }
 
     private func runSingleWindow(
@@ -749,11 +750,12 @@ public struct RaptorRouter: Sendable {
             // Separate walkLabels[k] from transitLabels[k] so 2-transfer chains stay intact
             // and footpaths never chain walk -> walk (A -> B -> C).
             if k < maxRounds {
+                let maxTransferWalkMeters = preferLessWalking ? 250.0 : GTTConfig.transferWalkRadiusMeters
                 let transitMarked = markedStops.sorted()
                 for sIdx in transitMarked {
                     guard let baseLabel = transitLabels[k][sIdx] else { continue }
                     for fp in timetable.footpaths[sIdx] {
-                        guard fp.distanceMeters <= GTTConfig.transferWalkRadiusMeters else { continue }
+                        guard fp.distanceMeters <= maxTransferWalkMeters else { continue }
                         let arr = baseLabel.arrivalSec + max(30, fp.walkSeconds)
                         if arr < roundWalkArrival[k][fp.toStopIndex] &&
                            arr < earliestAnyArrival[fp.toStopIndex] &&
@@ -1185,6 +1187,44 @@ public struct RaptorRouter: Sendable {
             }
         }
         return bestBySig.values.sorted { lhs, rhs in
+            if lhs.scoreMinutes != rhs.scoreMinutes {
+                return lhs.scoreMinutes < rhs.scoreMinutes
+            }
+            return lhs.totalDurationSeconds < rhs.totalDurationSeconds
+        }
+    }
+
+    /// Removes strictly dominated itineraries (e.g. a slow 2-transfer route when a faster
+    /// 0/1-transfer option exists with comparable or less walking).
+    public func pruneDominatedOptions(_ options: [TripOption]) -> [TripOption] {
+        let walkOnly = options.filter { $0.transitLegs.isEmpty }
+        let transit = options.filter { !$0.transitLegs.isEmpty }
+        guard transit.count > 1 else { return options }
+
+        let filtered = transit.filter { candidate in
+            let isDominated = transit.contains { other in
+                guard other.id != candidate.id else { return false }
+                guard !other.hasSkippedStop, !other.hasNoUpcomingFirstDeparture else { return false }
+                if other.transfers <= candidate.transfers &&
+                   other.totalDurationSeconds <= candidate.totalDurationSeconds - 180 &&
+                   other.totalWalkMeters <= candidate.totalWalkMeters + 100.0 {
+                    if other.transfers < candidate.transfers ||
+                       other.totalDurationSeconds <= candidate.totalDurationSeconds - 480 {
+                        return true
+                    }
+                }
+                if candidate.transfers >= 2 && other.transfers <= 1 &&
+                   other.totalDurationSeconds <= candidate.totalDurationSeconds - 240 &&
+                   other.totalWalkMeters <= candidate.totalWalkMeters + 250.0 {
+                    return true
+                }
+                return false
+            }
+            return !isDominated
+        }
+
+        let keptTransit = filtered.isEmpty ? [transit[0]] : filtered
+        return (walkOnly + keptTransit).sorted { lhs, rhs in
             if lhs.scoreMinutes != rhs.scoreMinutes {
                 return lhs.scoreMinutes < rhs.scoreMinutes
             }

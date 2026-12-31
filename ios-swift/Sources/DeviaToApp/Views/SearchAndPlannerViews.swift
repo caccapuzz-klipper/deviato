@@ -1502,7 +1502,11 @@ private struct TripOptionCardView: View {
     @State private var startFeedback = 0
 
     private var isLiveOption: Bool {
-        option.transitLegs.contains { $0.isRealtime && !$0.isMetroStatic }
+        option.transitLegs.first.map { $0.isRealtime && !$0.isMetroStatic } ?? false
+    }
+
+    private var isFirstLegMetroStatic: Bool {
+        option.transitLegs.first?.isMetroStatic == true
     }
 
     private func countdownText(for leg: TripLeg) -> String {
@@ -1527,6 +1531,8 @@ private struct TripOptionCardView: View {
                     StatusPillView(label: "A piedi", color: DeviaToTheme.statusLiveGreen, icon: "figure.walk")
                 } else if isLiveOption {
                     StatusPillView(label: "Live", color: DeviaToTheme.statusLiveGreen, pulse: true)
+                } else if isFirstLegMetroStatic {
+                    StatusPillView(label: "Metro M1", color: DeviaToTheme.metroRed, icon: "tram.fill.tunnel")
                 } else {
                     StatusPillView(label: "Programmato", color: DeviaToTheme.routeOutboundBlue, icon: "clock")
                 }

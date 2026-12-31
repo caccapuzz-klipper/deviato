@@ -124,10 +124,11 @@ public actor TripPlannerService {
             verified = enriched
         }
 
-        return verified.sorted { lhs, rhs in
+        let sorted = verified.sorted { lhs, rhs in
             if lhs.scoreMinutes != rhs.scoreMinutes { return lhs.scoreMinutes < rhs.scoreMinutes }
             return lhs.totalDurationSeconds < rhs.totalDurationSeconds
         }
+        return raptor.pruneDominatedOptions(sorted)
     }
 
     private func selectTopCandidates(from options: [TripOption], limit: Int = 12) -> [TripOption] {
@@ -138,7 +139,12 @@ public actor TripPlannerService {
         if existingTwoTransfers >= desiredTwoTransfers {
             return selected
         }
-        let extraTwoTransfers = Array(options.dropFirst(limit).filter { $0.transfers == 2 }.prefix(desiredTwoTransfers - existingTwoTransfers))
+        let cutoffScore = (selected.last?.scoreMinutes ?? .infinity) + 6.0
+        let extraTwoTransfers = Array(
+            options.dropFirst(limit)
+                .filter { $0.transfers == 2 && $0.scoreMinutes <= cutoffScore }
+                .prefix(desiredTwoTransfers - existingTwoTransfers)
+        )
         guard !extraTwoTransfers.isEmpty else { return selected }
 
         var needed = extraTwoTransfers.count
@@ -233,15 +239,17 @@ public actor TripPlannerService {
         around point: GeoCoordinate,
         stopIdx: StopIndex,
         linesById: [String: TransitLine],
-        walkRadius: Double
+        walkRadius: Double,
+        preferLessWalking: Bool
     ) -> [(SearchableStop, Double)] {
         var metroStops: [(SearchableStop, Double)] = []
         var surfaceStops: [(SearchableStop, Double)] = []
+        let metroRadius = preferLessWalking ? 550.0 : GTTConfig.metroWalkRadiusMeters
 
         for item in stopIdx.stops {
             let isMetro = item.passages.contains { linesById[$0.routeId]?.isMetro == true }
             let d = point.distance(to: item.stop.coordinate)
-            if isMetro && d <= GTTConfig.metroWalkRadiusMeters {
+            if isMetro && d <= metroRadius {
                 metroStops.append((item, d))
             } else if !isMetro && d <= walkRadius {
                 surfaceStops.append((item, d))
@@ -254,7 +262,7 @@ public actor TripPlannerService {
     }
 
     /// Fallback planner using `fermate.json` + real `percorsi/<routeId>.json` when `orari.bin.gz` is absent.
-    /// Supports direct routes and 1-transfer hubs (including <= 350m pedestrian transfers), always slicing real road polylines.
+    /// Supports direct, 1-transfer, and 2-transfer routes, prioritizing lines closest to origin/destination.
     private func fallbackPlanFromStops(
         from origin: GeoCoordinate,
         originName: String,
@@ -271,10 +279,22 @@ public actor TripPlannerService {
         }
 
         let linesById = Dictionary(uniqueKeysWithValues: lineIdx.lines.map { ($0.routeId, $0) })
-        let walkRadius = preferLessWalking ? 500.0 : GTTConfig.defaultWalkRadiusMeters
+        let walkRadius = preferLessWalking ? 450.0 : GTTConfig.defaultWalkRadiusMeters
 
-        let nearOrigin = nearbyFallbackStops(around: origin, stopIdx: stopIdx, linesById: linesById, walkRadius: walkRadius)
-        let nearDest = nearbyFallbackStops(around: destination, stopIdx: stopIdx, linesById: linesById, walkRadius: walkRadius)
+        let nearOrigin = nearbyFallbackStops(
+            around: origin,
+            stopIdx: stopIdx,
+            linesById: linesById,
+            walkRadius: walkRadius,
+            preferLessWalking: preferLessWalking
+        )
+        let nearDest = nearbyFallbackStops(
+            around: destination,
+            stopIdx: stopIdx,
+            linesById: linesById,
+            walkRadius: walkRadius,
+            preferLessWalking: preferLessWalking
+        )
 
         var shapesCache: [String: [RouteShape]] = [:]
 
@@ -315,12 +335,16 @@ public actor TripPlannerService {
                     let sliced = PolylineSlicer.slice(points: matchedShape.points, from: oItem.stop.coordinate, to: dItem.stop.coordinate)
                         ?? [oItem.stop.coordinate, dItem.stop.coordinate]
                     let roadLen = PolylineSlicer.length(of: sliced)
-                    let walk1Sec = max(60, Int(ceil(oDist / GTTConfig.walkingSpeedMetersPerSecond)))
-                    let walk2Sec = max(60, Int(ceil(dDist / GTTConfig.walkingSpeedMetersPerSecond)))
+                    let road1 = oDist * GTTConfig.walkDetourFactor
+                    let road2 = dDist * GTTConfig.walkDetourFactor
+                    let metroPen = line.isMetro ? GTTConfig.metroAccessPenaltySeconds : 0
+                    let walk1Sec = max(60, Int(ceil(road1 / GTTConfig.walkingSpeedMetersPerSecond))) + metroPen
+                    let walk2Sec = max(60, Int(ceil(road2 / GTTConfig.walkingSpeedMetersPerSecond))) + metroPen
+                    let initialWait = line.isMetro ? 180 : 300
                     let rideSpeed = line.isMetro ? 8.8 : 4.2 // m/s
                     let rideSec = max(180, Int((roadLen / rideSpeed).rounded()))
-                    let totalSec = walk1Sec + rideSec + walk2Sec
-                    let depDate = date.addingTimeInterval(TimeInterval(walk1Sec))
+                    let totalSec = walk1Sec + initialWait + rideSec + walk2Sec
+                    let depDate = date.addingTimeInterval(TimeInterval(walk1Sec + initialWait))
                     let arrDate = depDate.addingTimeInterval(TimeInterval(rideSec))
                     let dev = deviations?.hasDeviation(routeId: line.routeId) ?? false
 
@@ -331,7 +355,7 @@ public actor TripPlannerService {
                             toName: oItem.stop.name,
                             toStop: oItem.stop,
                             points: [origin, oItem.stop.coordinate],
-                            distanceMeters: oDist,
+                            distanceMeters: road1,
                             durationSeconds: walk1Sec
                         ),
                         TripLeg(
@@ -345,7 +369,8 @@ public actor TripPlannerService {
                             headsign: matchedShape.headsign.isEmpty ? nil : matchedShape.headsign,
                             points: sliced,
                             distanceMeters: roadLen,
-                            durationSeconds: rideSec,
+                            durationSeconds: initialWait + rideSec,
+                            waitSeconds: initialWait,
                             scheduledDeparture: depDate,
                             scheduledArrival: arrDate,
                             departureTimeLabel: TimeFormatterUtil.hhmm(depDate),
@@ -361,11 +386,11 @@ public actor TripPlannerService {
                             toName: destinationName,
                             fromStop: dItem.stop,
                             points: [dItem.stop.coordinate, destination],
-                            distanceMeters: dDist,
+                            distanceMeters: road2,
                             durationSeconds: walk2Sec
                         ),
                     ]
-                    let walkTotal = (oDist + dDist) * GTTConfig.walkDetourFactor
+                    let walkTotal = road1 + road2
                     let devPen = dev ? (avoidDeviations ? GTTConfig.avoidDeviationsPenaltyMinutes : GTTConfig.deviationBasePenaltyMinutes) : 0.0
                     let score = Double(totalSec) / 60.0 + walkTotal / (preferLessWalking ? 35.0 : 140.0) + devPen
                     let candidate = TripOption(
@@ -393,21 +418,56 @@ public actor TripPlannerService {
         var options: [TripOption] = Array(bestDirectByRoute.values)
         var seenRoutes = Set(bestDirectByRoute.keys)
 
-        // Also check 1-transfer routes (prioritizing Metro M1 + deterministic line order) with pedestrian transfers <= 350m.
+        // Sort routes serving nearOrigin / nearDest by proximity (NOT by line number!)
+        // so lines like 72 / 72/ right at the user's stop are never pushed out by distant low-number lines.
+        var minOriginDistByRoute: [String: Double] = [:]
+        for (item, dist) in nearOrigin {
+            for p in item.passages {
+                if let cur = minOriginDistByRoute[p.routeId] {
+                    if dist < cur { minOriginDistByRoute[p.routeId] = dist }
+                } else {
+                    minOriginDistByRoute[p.routeId] = dist
+                }
+            }
+        }
+        var minDestDistByRoute: [String: Double] = [:]
+        for (item, dist) in nearDest {
+            for p in item.passages {
+                if let cur = minDestDistByRoute[p.routeId] {
+                    if dist < cur { minDestDistByRoute[p.routeId] = dist }
+                } else {
+                    minDestDistByRoute[p.routeId] = dist
+                }
+            }
+        }
+
+        let sortedOriginRoutes = minOriginDistByRoute.keys
+            .compactMap { linesById[$0] }
+            .sorted { lhs, rhs in
+                let dl = minOriginDistByRoute[lhs.routeId] ?? .infinity
+                let dr = minOriginDistByRoute[rhs.routeId] ?? .infinity
+                if abs(dl - dr) > 35.0 { return dl < dr }
+                return TransitLine.compare(lhs, rhs)
+            }
+            .map(\.routeId)
+
+        let sortedDestRoutes = minDestDistByRoute.keys
+            .compactMap { linesById[$0] }
+            .sorted { lhs, rhs in
+                let dl = minDestDistByRoute[lhs.routeId] ?? .infinity
+                let dr = minDestDistByRoute[rhs.routeId] ?? .infinity
+                if abs(dl - dr) > 35.0 { return dl < dr }
+                return TransitLine.compare(lhs, rhs)
+            }
+            .map(\.routeId)
+
+        // Check 1-transfer routes across up to 20 closest origin/destination lines (no early break at 8!).
         if options.count < 8 {
-            let originRoutes = Set(nearOrigin.flatMap { $0.0.passages.map(\.routeId) })
-                .compactMap { linesById[$0] }
-                .sorted(by: TransitLine.compare)
-                .map(\.routeId)
-                .prefix(12)
-            let destRoutes = Set(nearDest.flatMap { $0.0.passages.map(\.routeId) })
-                .compactMap { linesById[$0] }
-                .sorted(by: TransitLine.compare)
-                .map(\.routeId)
-                .prefix(12)
+            let originRoutes = Array(sortedOriginRoutes.prefix(20))
+            let destRoutes = Array(sortedDestRoutes.prefix(20))
             var transferAdded = 0
 
-            for oRouteId in originRoutes where transferAdded < 8 {
+            for oRouteId in originRoutes where transferAdded < 24 {
                 guard let oLine = linesById[oRouteId] else { continue }
                 let oShapes: [RouteShape]
                 if let hit = shapesCache[oRouteId] {
@@ -418,7 +478,7 @@ public actor TripPlannerService {
                     oShapes = loaded
                 }
                 guard !oShapes.isEmpty else { continue }
-                for dRouteId in destRoutes where dRouteId != oRouteId && transferAdded < 8 {
+                for dRouteId in destRoutes where dRouteId != oRouteId && transferAdded < 24 {
                     guard let dLine = linesById[dRouteId] else { continue }
                     let sig = "\(oLine.normalizedKey)→\(dLine.normalizedKey)"
                     if seenRoutes.contains(sig) { continue }
@@ -445,7 +505,8 @@ public actor TripPlannerService {
                         destinationName: destinationName,
                         date: date,
                         deviations: deviations,
-                        preferLessWalking: preferLessWalking
+                        preferLessWalking: preferLessWalking,
+                        avoidDeviations: avoidDeviations
                     ) {
                         seenRoutes.insert(sig)
                         options.append(built)
@@ -455,22 +516,10 @@ public actor TripPlannerService {
             }
         }
 
-        // Also check 2-transfer routes (oLine -> midLine -> dLine, prioritizing Metro M1 + major connectors).
+        // Also check 2-transfer routes (oLine -> midLine -> dLine, using closest routes).
         if options.filter({ $0.transfers == 2 }).count < 4 {
-            let topOriginIds = Array(
-                Set(nearOrigin.flatMap { $0.0.passages.map(\.routeId) })
-                    .compactMap { linesById[$0] }
-                    .sorted(by: TransitLine.compare)
-                    .map(\.routeId)
-                    .prefix(6)
-            )
-            let topDestIds = Array(
-                Set(nearDest.flatMap { $0.0.passages.map(\.routeId) })
-                    .compactMap { linesById[$0] }
-                    .sorted(by: TransitLine.compare)
-                    .map(\.routeId)
-                    .prefix(6)
-            )
+            let topOriginIds = Array(sortedOriginRoutes.prefix(8))
+            let topDestIds = Array(sortedDestRoutes.prefix(8))
 
             for rId in topOriginIds + topDestIds where shapesCache[rId] == nil {
                 shapesCache[rId] = (try? await repository.loadShapes(routeId: rId)) ?? []
@@ -537,7 +586,8 @@ public actor TripPlannerService {
                             destinationName: destinationName,
                             date: date,
                             deviations: deviations,
-                            preferLessWalking: preferLessWalking
+                            preferLessWalking: preferLessWalking,
+                            avoidDeviations: avoidDeviations
                         ) {
                             seenRoutes.insert(sig)
                             options.append(built)
@@ -548,7 +598,7 @@ public actor TripPlannerService {
             }
         }
 
-        return raptor.deduplicateAndSort(options)
+        return raptor.pruneDominatedOptions(raptor.deduplicateAndSort(options))
     }
 
     private func buildTwoTransferFallback(
@@ -566,10 +616,11 @@ public actor TripPlannerService {
         destinationName: String,
         date: Date,
         deviations: NetworkDeviationsSummary?,
-        preferLessWalking: Bool
+        preferLessWalking: Bool,
+        avoidDeviations: Bool = false
     ) -> TripOption? {
         var bestOption: TripOption?
-        let maxTransferWalkMeters = 350.0
+        let maxTransferWalkMeters = preferLessWalking ? 250.0 : 350.0
 
         func bestLink(from stopsA: ArraySlice<TransitStop>, to stopsB: ArraySlice<TransitStop>) -> (idxA: Int, stopA: TransitStop, idxB: Int, stopB: TransitStop, dist: Double)? {
             var best: (idxA: Int, stopA: TransitStop, idxB: Int, stopB: TransitStop, dist: Double)?
@@ -625,47 +676,55 @@ public actor TripPlannerService {
                             let lenMid = PolylineSlicer.length(of: ptsMid)
                             let len2 = PolylineSlicer.length(of: pts2)
 
-                            let w1 = max(60, Int(ceil(oDist / GTTConfig.walkingSpeedMetersPerSecond)))
-                            let xfer1Sec = link1.dist > 1.0 ? max(45, Int(ceil(link1.dist / GTTConfig.walkingSpeedMetersPerSecond))) : 0
-                            let xfer2Sec = link2.dist > 1.0 ? max(45, Int(ceil(link2.dist / GTTConfig.walkingSpeedMetersPerSecond))) : 0
-                            let w2 = max(60, Int(ceil(dDist / GTTConfig.walkingSpeedMetersPerSecond)))
+                            let road1 = oDist * GTTConfig.walkDetourFactor
+                            let roadXfer1 = link1.dist * GTTConfig.walkDetourFactor
+                            let roadXfer2 = link2.dist * GTTConfig.walkDetourFactor
+                            let road2 = dDist * GTTConfig.walkDetourFactor
+                            let metroOrigPen = oLine.isMetro ? GTTConfig.metroAccessPenaltySeconds : 0
+                            let metroDestPen = dLine.isMetro ? GTTConfig.metroAccessPenaltySeconds : 0
+                            let w1 = max(60, Int(ceil(road1 / GTTConfig.walkingSpeedMetersPerSecond))) + metroOrigPen
+                            let xfer1Sec = link1.dist > 1.0 ? max(45, Int(ceil(roadXfer1 / GTTConfig.walkingSpeedMetersPerSecond))) : 0
+                            let xfer2Sec = link2.dist > 1.0 ? max(45, Int(ceil(roadXfer2 / GTTConfig.walkingSpeedMetersPerSecond))) : 0
+                            let w2 = max(60, Int(ceil(road2 / GTTConfig.walkingSpeedMetersPerSecond))) + metroDestPen
 
                             let r1 = max(180, Int((len1 / (oLine.isMetro ? 8.8 : 4.2)).rounded()))
                             let rMid = max(180, Int((lenMid / (midLine.isMetro ? 8.8 : 4.2)).rounded()))
                             let r2 = max(180, Int((len2 / (dLine.isMetro ? 8.8 : 4.2)).rounded()))
 
+                            let initialWait = oLine.isMetro ? 180 : 300
                             let wait1 = (oLine.isMetro || midLine.isMetro) ? 240 : 300
                             let wait2 = (midLine.isMetro || dLine.isMetro) ? 240 : 300
-                            let totalSec = w1 + r1 + xfer1Sec + wait1 + rMid + xfer2Sec + wait2 + r2 + w2
+                            let totalSec = w1 + initialWait + r1 + xfer1Sec + wait1 + rMid + xfer2Sec + wait2 + r2 + w2
 
-                            let walkTotal = oDist + link1.dist + link2.dist + dDist
-                            let score = Double(totalSec) / 60.0 + 8.0 + walkTotal / (preferLessWalking ? 35.0 : 140.0)
+                            let walkTotal = road1 + roadXfer1 + roadXfer2 + road2
+                            let dev1 = deviations?.hasDeviation(routeId: oLine.routeId) ?? false
+                            let devMid = deviations?.hasDeviation(routeId: midLine.routeId) ?? false
+                            let dev2 = deviations?.hasDeviation(routeId: dLine.routeId) ?? false
+                            let hasDev = dev1 || devMid || dev2
+                            let devPen = hasDev ? (avoidDeviations ? GTTConfig.avoidDeviationsPenaltyMinutes : GTTConfig.deviationBasePenaltyMinutes) : 0.0
+                            let score = Double(totalSec) / 60.0 + 8.0 + walkTotal / (preferLessWalking ? 35.0 : 140.0) + devPen
                             if let current = bestOption, score >= current.scoreMinutes { continue }
 
-                            let dep1 = date.addingTimeInterval(TimeInterval(w1))
+                            let dep1 = date.addingTimeInterval(TimeInterval(w1 + initialWait))
                             let arr1 = dep1.addingTimeInterval(TimeInterval(r1))
                             let depMid = arr1.addingTimeInterval(TimeInterval(xfer1Sec + wait1))
                             let arrMid = depMid.addingTimeInterval(TimeInterval(rMid))
                             let dep2 = arrMid.addingTimeInterval(TimeInterval(xfer2Sec + wait2))
                             let arr2 = dep2.addingTimeInterval(TimeInterval(r2))
 
-                            let dev1 = deviations?.hasDeviation(routeId: oLine.routeId) ?? false
-                            let devMid = deviations?.hasDeviation(routeId: midLine.routeId) ?? false
-                            let dev2 = deviations?.hasDeviation(routeId: dLine.routeId) ?? false
-
                             var legs: [TripLeg] = [
-                                TripLeg(type: .walk, fromName: originName, toName: oItem.stop.name, toStop: oItem.stop, points: [origin, oItem.stop.coordinate], distanceMeters: oDist, durationSeconds: w1),
-                                TripLeg(type: .transit, fromName: oItem.stop.name, toName: link1.stopA.name, fromStop: oItem.stop, toStop: link1.stopA, line: oLine, directionId: oShape.directionId, headsign: oShape.headsign, points: pts1, distanceMeters: len1, durationSeconds: r1, scheduledDeparture: dep1, scheduledArrival: arr1, departureTimeLabel: TimeFormatterUtil.hhmm(dep1), stopCount: link1.idxA - boardIdx, isMetroStatic: oLine.isMetro, hasDeviation: dev1, deviationSummary: deviations?.byRoute[oLine.routeId]?.shortReason),
+                                TripLeg(type: .walk, fromName: originName, toName: oItem.stop.name, toStop: oItem.stop, points: [origin, oItem.stop.coordinate], distanceMeters: road1, durationSeconds: w1),
+                                TripLeg(type: .transit, fromName: oItem.stop.name, toName: link1.stopA.name, fromStop: oItem.stop, toStop: link1.stopA, line: oLine, directionId: oShape.directionId, headsign: oShape.headsign, points: pts1, distanceMeters: len1, durationSeconds: initialWait + r1, waitSeconds: initialWait, scheduledDeparture: dep1, scheduledArrival: arr1, departureTimeLabel: TimeFormatterUtil.hhmm(dep1), stopCount: link1.idxA - boardIdx, isMetroStatic: oLine.isMetro, hasDeviation: dev1, deviationSummary: deviations?.byRoute[oLine.routeId]?.shortReason),
                             ]
                             if xfer1Sec > 0 {
-                                legs.append(TripLeg(type: .walk, fromName: link1.stopA.name, toName: link1.stopB.name, fromStop: link1.stopA, toStop: link1.stopB, points: [link1.stopA.coordinate, link1.stopB.coordinate], distanceMeters: link1.dist, durationSeconds: xfer1Sec))
+                                legs.append(TripLeg(type: .walk, fromName: link1.stopA.name, toName: link1.stopB.name, fromStop: link1.stopA, toStop: link1.stopB, points: [link1.stopA.coordinate, link1.stopB.coordinate], distanceMeters: roadXfer1, durationSeconds: xfer1Sec))
                             }
                             legs.append(TripLeg(type: .transit, fromName: link1.stopB.name, toName: link2.stopA.name, fromStop: link1.stopB, toStop: link2.stopA, line: midLine, directionId: midShape.directionId, headsign: midShape.headsign, points: ptsMid, distanceMeters: lenMid, durationSeconds: rMid + wait1, waitSeconds: wait1, scheduledDeparture: depMid, scheduledArrival: arrMid, departureTimeLabel: TimeFormatterUtil.hhmm(depMid), stopCount: link2.idxA - link1.idxB, isMetroStatic: midLine.isMetro, hasDeviation: devMid, deviationSummary: deviations?.byRoute[midLine.routeId]?.shortReason))
                             if xfer2Sec > 0 {
-                                legs.append(TripLeg(type: .walk, fromName: link2.stopA.name, toName: link2.stopB.name, fromStop: link2.stopA, toStop: link2.stopB, points: [link2.stopA.coordinate, link2.stopB.coordinate], distanceMeters: link2.dist, durationSeconds: xfer2Sec))
+                                legs.append(TripLeg(type: .walk, fromName: link2.stopA.name, toName: link2.stopB.name, fromStop: link2.stopA, toStop: link2.stopB, points: [link2.stopA.coordinate, link2.stopB.coordinate], distanceMeters: roadXfer2, durationSeconds: xfer2Sec))
                             }
                             legs.append(TripLeg(type: .transit, fromName: link2.stopB.name, toName: dItem.stop.name, fromStop: link2.stopB, toStop: dItem.stop, line: dLine, directionId: dShape.directionId, headsign: dShape.headsign, points: pts2, distanceMeters: len2, durationSeconds: r2 + wait2, waitSeconds: wait2, scheduledDeparture: dep2, scheduledArrival: arr2, departureTimeLabel: TimeFormatterUtil.hhmm(dep2), stopCount: alightIdx - link2.idxB, isMetroStatic: dLine.isMetro, hasDeviation: dev2, deviationSummary: deviations?.byRoute[dLine.routeId]?.shortReason))
-                            legs.append(TripLeg(type: .walk, fromName: dItem.stop.name, toName: destinationName, fromStop: dItem.stop, points: [dItem.stop.coordinate, destination], distanceMeters: dDist, durationSeconds: w2))
+                            legs.append(TripLeg(type: .walk, fromName: dItem.stop.name, toName: destinationName, fromStop: dItem.stop, points: [dItem.stop.coordinate, destination], distanceMeters: road2, durationSeconds: w2))
 
                             bestOption = TripOption(
                                 id: "fb2-\(oLine.normalizedKey)-\(midLine.normalizedKey)-\(dLine.normalizedKey)-\(link1.stopA.id)-\(link2.stopA.id)",
@@ -699,10 +758,11 @@ public actor TripPlannerService {
         destinationName: String,
         date: Date,
         deviations: NetworkDeviationsSummary?,
-        preferLessWalking: Bool
+        preferLessWalking: Bool,
+        avoidDeviations: Bool = false
     ) -> TripOption? {
         var bestOption: TripOption?
-        let maxTransferWalkMeters = 350.0
+        let maxTransferWalkMeters = preferLessWalking ? 250.0 : 350.0
 
         for (oItem, oDist) in nearOrigin {
             for oShape in oShapes {
@@ -740,42 +800,50 @@ public actor TripPlannerService {
                                 ?? [hub2.coordinate, dItem.stop.coordinate]
                             let len1 = PolylineSlicer.length(of: leg1Pts)
                             let len2 = PolylineSlicer.length(of: leg2Pts)
-                            let w1 = max(60, Int(ceil(oDist / GTTConfig.walkingSpeedMetersPerSecond)))
-                            let w2 = max(60, Int(ceil(dDist / GTTConfig.walkingSpeedMetersPerSecond)))
-                            let xferWalkSec = xferDist > 1.0 ? max(45, Int(ceil(xferDist / GTTConfig.walkingSpeedMetersPerSecond))) : 0
+                            let road1 = oDist * GTTConfig.walkDetourFactor
+                            let roadXfer = xferDist * GTTConfig.walkDetourFactor
+                            let road2 = dDist * GTTConfig.walkDetourFactor
+                            let metroOrigPen = oLine.isMetro ? GTTConfig.metroAccessPenaltySeconds : 0
+                            let metroDestPen = dLine.isMetro ? GTTConfig.metroAccessPenaltySeconds : 0
+                            let w1 = max(60, Int(ceil(road1 / GTTConfig.walkingSpeedMetersPerSecond))) + metroOrigPen
+                            let w2 = max(60, Int(ceil(road2 / GTTConfig.walkingSpeedMetersPerSecond))) + metroDestPen
+                            let xferWalkSec = xferDist > 1.0 ? max(45, Int(ceil(roadXfer / GTTConfig.walkingSpeedMetersPerSecond))) : 0
                             let r1 = max(180, Int((len1 / (oLine.isMetro ? 8.8 : 4.2)).rounded()))
                             let r2 = max(180, Int((len2 / (dLine.isMetro ? 8.8 : 4.2)).rounded()))
+                            let initialWait = oLine.isMetro ? 180 : 300
                             let transferWait = (oLine.isMetro || dLine.isMetro) ? 240 : 300
-                            let totalSec = w1 + r1 + xferWalkSec + transferWait + r2 + w2
+                            let totalSec = w1 + initialWait + r1 + xferWalkSec + transferWait + r2 + w2
 
-                            let dep1 = date.addingTimeInterval(TimeInterval(w1))
+                            let dep1 = date.addingTimeInterval(TimeInterval(w1 + initialWait))
                             let arr1 = dep1.addingTimeInterval(TimeInterval(r1))
                             let dep2 = arr1.addingTimeInterval(TimeInterval(xferWalkSec + transferWait))
                             let arr2 = dep2.addingTimeInterval(TimeInterval(r2))
 
                             let dev1 = deviations?.hasDeviation(routeId: oLine.routeId) ?? false
                             let dev2 = deviations?.hasDeviation(routeId: dLine.routeId) ?? false
-                            let walkTotal = oDist + xferDist + dDist
-                            let score = Double(totalSec) / 60.0 + 4.0 + walkTotal / (preferLessWalking ? 35.0 : 140.0)
+                            let hasDev = dev1 || dev2
+                            let devPen = hasDev ? (avoidDeviations ? GTTConfig.avoidDeviationsPenaltyMinutes : GTTConfig.deviationBasePenaltyMinutes) : 0.0
+                            let walkTotal = road1 + roadXfer + road2
+                            let score = Double(totalSec) / 60.0 + 4.0 + walkTotal / (preferLessWalking ? 35.0 : 140.0) + devPen
 
                             if let currentBest = bestOption, score >= currentBest.scoreMinutes {
                                 continue
                             }
 
                             var legs: [TripLeg] = [
-                                TripLeg(type: .walk, fromName: originName, toName: oItem.stop.name, toStop: oItem.stop, points: [origin, oItem.stop.coordinate], distanceMeters: oDist, durationSeconds: w1),
-                                TripLeg(type: .transit, fromName: oItem.stop.name, toName: hub.name, fromStop: oItem.stop, toStop: hub, line: oLine, directionId: oShape.directionId, headsign: oShape.headsign, points: leg1Pts, distanceMeters: len1, durationSeconds: r1, scheduledDeparture: dep1, scheduledArrival: arr1, departureTimeLabel: TimeFormatterUtil.hhmm(dep1), stopCount: tIdx - boardIdx, isMetroStatic: oLine.isMetro, hasDeviation: dev1, deviationSummary: deviations?.byRoute[oLine.routeId]?.shortReason),
+                                TripLeg(type: .walk, fromName: originName, toName: oItem.stop.name, toStop: oItem.stop, points: [origin, oItem.stop.coordinate], distanceMeters: road1, durationSeconds: w1),
+                                TripLeg(type: .transit, fromName: oItem.stop.name, toName: hub.name, fromStop: oItem.stop, toStop: hub, line: oLine, directionId: oShape.directionId, headsign: oShape.headsign, points: leg1Pts, distanceMeters: len1, durationSeconds: initialWait + r1, waitSeconds: initialWait, scheduledDeparture: dep1, scheduledArrival: arr1, departureTimeLabel: TimeFormatterUtil.hhmm(dep1), stopCount: tIdx - boardIdx, isMetroStatic: oLine.isMetro, hasDeviation: dev1, deviationSummary: deviations?.byRoute[oLine.routeId]?.shortReason),
                             ]
                             if xferWalkSec > 0 {
                                 legs.append(
-                                    TripLeg(type: .walk, fromName: hub.name, toName: hub2.name, fromStop: hub, toStop: hub2, points: [hub.coordinate, hub2.coordinate], distanceMeters: xferDist, durationSeconds: xferWalkSec)
+                                    TripLeg(type: .walk, fromName: hub.name, toName: hub2.name, fromStop: hub, toStop: hub2, points: [hub.coordinate, hub2.coordinate], distanceMeters: roadXfer, durationSeconds: xferWalkSec)
                                 )
                             }
                             legs.append(
                                 TripLeg(type: .transit, fromName: hub2.name, toName: dItem.stop.name, fromStop: hub2, toStop: dItem.stop, line: dLine, directionId: dShape.directionId, headsign: dShape.headsign, points: leg2Pts, distanceMeters: len2, durationSeconds: r2 + transferWait, waitSeconds: transferWait, scheduledDeparture: dep2, scheduledArrival: arr2, departureTimeLabel: TimeFormatterUtil.hhmm(dep2), stopCount: alightIdx - matchedHub2.idx, isMetroStatic: dLine.isMetro, hasDeviation: dev2, deviationSummary: deviations?.byRoute[dLine.routeId]?.shortReason)
                             )
                             legs.append(
-                                TripLeg(type: .walk, fromName: dItem.stop.name, toName: destinationName, fromStop: dItem.stop, points: [dItem.stop.coordinate, destination], distanceMeters: dDist, durationSeconds: w2)
+                                TripLeg(type: .walk, fromName: dItem.stop.name, toName: destinationName, fromStop: dItem.stop, points: [dItem.stop.coordinate, destination], distanceMeters: road2, durationSeconds: w2)
                             )
 
                             bestOption = TripOption(

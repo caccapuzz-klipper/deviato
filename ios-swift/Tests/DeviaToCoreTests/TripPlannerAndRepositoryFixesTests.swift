@@ -455,4 +455,91 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         XCTAssertNotNil(twoTransfer, "Fallback planner must build 2-transfer Bus 15 -> Metro M1 -> Bus 68 route")
         XCTAssertEqual(twoTransfer?.transitLegs.map { $0.line?.shortName }, ["15", "M1", "68"])
     }
+
+    func testFallbackPrioritizesNearbyHighNumberRoutesLike72OverDistantLowNumberRoutes() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        // 15 low-numbered lines (3..35) slightly farther from origin (380m), PLUS high-numbered 72/ right at origin (60m),
+        // transferring to 10 at XVIII Dicembre -> Politecnico.
+        var lineeArray: [[String: Any]] = []
+        var dummyRoutes: [String] = []
+        for idx in 1...15 {
+            let num = "\(idx * 2 + 1)" // 3, 5, 7, ..., 31
+            let rid = "\(num)U"
+            dummyRoutes.append(rid)
+            lineeArray.append(["id": rid, "nome": num, "lungo": "Dummy \(num)", "tipo": 3, "ordine": idx])
+        }
+        lineeArray.append(["id": "10U", "nome": "10", "lungo": "XVIII Dicembre - Politecnico", "tipo": 0, "ordine": 20])
+        lineeArray.append(["id": "72BU", "nome": "72/", "lungo": "Corso Regina - Centro", "tipo": 3, "ordine": 30])
+
+        let indice: [String: Any] = ["feed": "test-feed", "generato": "2026-12-29T10:00:00Z", "linee": lineeArray]
+        try writeFile(try JSONSerialization.data(withJSONObject: indice), to: cacheDir.appendingPathComponent("indice.json"))
+
+        let origin = GeoCoordinate(latitude: 45.0830, longitude: 7.6650)
+        let dest = GeoCoordinate(latitude: 45.0620, longitude: 7.6620)
+        let xferStopCoord = GeoCoordinate(latitude: 45.0720, longitude: 7.6660)
+
+        let fermateDict: [String: [String: Any]] = [
+            "O_72": ["c": "192", "n": "Regina Margherita", "p": [45.0825, 7.6651], "l": [["72BU", 0]]],
+            "O_LOW": ["c": "900", "n": "Fermata Lontana", "p": [45.0862, 7.6650], "l": dummyRoutes.map { [$0, 0] }],
+            "X_18": ["c": "40", "n": "XVIII Dicembre", "p": [xferStopCoord.latitude, xferStopCoord.longitude], "l": [["72BU", 0], ["10U", 0]]],
+            "D_POLI": ["c": "41", "n": "Politecnico", "p": [dest.latitude, dest.longitude], "l": [["10U", 0]]],
+        ]
+        try writeFile(
+            try JSONSerialization.data(withJSONObject: ["feed": "test-feed", "fermate": fermateDict]),
+            to: cacheDir.appendingPathComponent("fermate.json")
+        )
+
+        let p72 = PolylineCodec.encode([GeoCoordinate(latitude: 45.0825, longitude: 7.6651), xferStopCoord])
+        let p10 = PolylineCodec.encode([xferStopCoord, dest])
+        let route72: [String: Any] = [
+            "linea": ["id": "72BU", "nome": "72/", "tipo": 3],
+            "fermate": ["O_72": fermateDict["O_72"]!, "X_18": fermateDict["X_18"]!],
+            "percorsi": [["id": "72_0", "dir": 0, "capolinea": "Centro", "corse": 60, "punti": p72, "fermate": ["O_72", "X_18"]]],
+        ]
+        let route10: [String: Any] = [
+            "linea": ["id": "10U", "nome": "10", "tipo": 0],
+            "fermate": ["X_18": fermateDict["X_18"]!, "D_POLI": fermateDict["D_POLI"]!],
+            "percorsi": [["id": "10_0", "dir": 0, "capolinea": "Caio Mario", "corse": 80, "punti": p10, "fermate": ["X_18", "D_POLI"]]],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: route72), to: cacheDir.appendingPathComponent("percorsi/72BU.json"))
+        try writeFile(try JSONSerialization.data(withJSONObject: route10), to: cacheDir.appendingPathComponent("percorsi/10U.json"))
+
+        let emptyStatus = Data("{\"avvisi\":[]}".utf8)
+        for rid in dummyRoutes + ["10U", "72BU"] {
+            if rid != "10U" && rid != "72BU" {
+                let pDummy = PolylineCodec.encode([GeoCoordinate(latitude: 45.0862, longitude: 7.6650), GeoCoordinate(latitude: 45.0950, longitude: 7.6650)])
+                let rDummy: [String: Any] = [
+                    "linea": ["id": rid, "nome": rid.replacingOccurrences(of: "U", with: ""), "tipo": 3],
+                    "fermate": ["O_LOW": fermateDict["O_LOW"]!],
+                    "percorsi": [["id": "\(rid)_0", "dir": 0, "capolinea": "Nord", "corse": 20, "punti": pDummy, "fermate": ["O_LOW"]]],
+                ]
+                try writeFile(try JSONSerialization.data(withJSONObject: rDummy), to: cacheDir.appendingPathComponent("percorsi/\(rid).json"))
+            }
+            try writeFile(emptyStatus, to: cacheDir.appendingPathComponent("stato/\(rid).json"))
+        }
+
+        let deadSession = makeMockSession { _ in
+            (HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let repo = GTTDataRepository(
+            primaryBaseURL: URL(string: "https://example.com/v1/")!,
+            fallbackBaseURL: URL(string: "https://example.com/v1/")!,
+            cacheDirectory: cacheDir,
+            session: deadSession
+        )
+        let planner = TripPlannerService(repository: repo, liveClient: RecordingLiveClient())
+        let options = await planner.planTrips(
+            from: origin,
+            to: dest,
+            at: Date().addingTimeInterval(3600),
+            preferLessWalking: true
+        )
+
+        XCTAssertTrue(
+            options.contains(where: { $0.transitLegs.map { $0.line?.shortName } == ["72/", "10"] }),
+            "Fallback must find nearby 72/ -> 10 instead of cutting off after low-numbered lines"
+        )
+    }
 }

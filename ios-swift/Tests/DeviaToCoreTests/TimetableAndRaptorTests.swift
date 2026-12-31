@@ -485,4 +485,84 @@ final class TimetableAndRaptorTests: XCTestCase {
         let resJan1 = RaptorRouter().plan(from: bundle.stops[0].coordinate, to: bundle.stops[1].coordinate, at: jan1, timetable: bundle, calendar: cetCalendar)
         XCTAssertEqual(resJan1.filter { !$0.transitLegs.isEmpty }.count, 1)
     }
+
+    func testPreferLessWalkingShrinksMetroRadiusAndFavorsNearbyBusOverFarMetro() {
+        let queryTime = makeDate(hour: 8, minute: 0)
+        let origin = GeoCoordinate(latitude: 45.0820, longitude: 7.6650)
+        let dest = GeoCoordinate(latitude: 45.0620, longitude: 7.6780)
+        // Metro M1 ~850m south (> 550m preferLessWalking cap, < 1200m default cap).
+        let metroCoord = GeoCoordinate(latitude: 45.0748, longitude: 7.6660)
+        // Bus 72/ right at ~110m from origin.
+        let busStopCoord = GeoCoordinate(latitude: 45.0811, longitude: 7.6653)
+
+        let sMetroStart = TimetableStop(index: 0, id: "M_PA", code: "M1", name: "Principi d'Acaja", coordinate: metroCoord, isMetro: true)
+        let sMetroEnd = TimetableStop(index: 1, id: "M_PN", code: "M2", name: "Porta Nuova", coordinate: dest, isMetro: true)
+        let sBusStart = TimetableStop(index: 2, id: "B72_0", code: "192", name: "Livorno", coordinate: busStopCoord)
+        let sBusEnd = TimetableStop(index: 3, id: "B72_1", code: "40", name: "Porta Nuova Bus", coordinate: dest)
+
+        let pM1 = TimetablePattern(
+            patternId: "pM1",
+            routeId: "METROU",
+            shortName: "M1",
+            routeType: 1,
+            directionId: 0,
+            headsign: "Bengasi",
+            stopIndices: [0, 1],
+            trips: [TimetableTrip(tripId: "m1", serviceMask: ServiceDayMask.all, departureMinutes: [490, 496], arrivalMinutes: [490, 496])]
+        )
+        let p72 = TimetablePattern(
+            patternId: "p72",
+            routeId: "72BU",
+            shortName: "72/",
+            directionId: 0,
+            headsign: "Centro",
+            stopIndices: [2, 3],
+            trips: [TimetableTrip(tripId: "b72", serviceMask: ServiceDayMask.all, departureMinutes: [485, 502], arrivalMinutes: [485, 502])]
+        )
+        let bundle = TimetableBundle(stops: [sMetroStart, sMetroEnd, sBusStart, sBusEnd], patterns: [pM1, p72], footpaths: [[], [], [], []])
+
+        let options = RaptorRouter().plan(
+            from: origin,
+            to: dest,
+            at: queryTime,
+            timetable: bundle,
+            preferLessWalking: true,
+            calendar: cetCalendar
+        )
+
+        let transitRoutes = options.compactMap { $0.transitLegs.first?.line?.shortName }
+        XCTAssertEqual(transitRoutes, ["72/"])
+    }
+
+    func testParetoPruningRemovesDominatedSlowTwoTransferOption() {
+        let now = makeDate(hour: 14, minute: 20)
+        let oneXfer = TripOption(
+            id: "one-xfer",
+            legs: [
+                TripLeg(type: .transit, fromName: "A", toName: "B", line: TransitLine(routeId: "72BU", shortName: "72/"), points: [], distanceMeters: 1500, durationSeconds: 900),
+                TripLeg(type: .transit, fromName: "B", toName: "C", line: TransitLine(routeId: "10U", shortName: "10"), points: [], distanceMeters: 1500, durationSeconds: 660),
+            ],
+            totalDurationSeconds: 26 * 60,
+            totalWalkMeters: 250,
+            transfers: 1,
+            scoreMinutes: 31.8,
+            departureTime: now
+        )
+        let slowTwoXfer = TripOption(
+            id: "two-xfer-slow",
+            legs: [
+                TripLeg(type: .transit, fromName: "A", toName: "X", line: TransitLine(routeId: "16CU", shortName: "16 CS"), points: [], distanceMeters: 800, durationSeconds: 600),
+                TripLeg(type: .transit, fromName: "X", toName: "Y", line: TransitLine(routeId: "METROU", shortName: "M1", routeType: 1), points: [], distanceMeters: 1200, durationSeconds: 600),
+                TripLeg(type: .transit, fromName: "Y", toName: "C", line: TransitLine(routeId: "10U", shortName: "10"), points: [], distanceMeters: 1200, durationSeconds: 1080),
+            ],
+            totalDurationSeconds: 38 * 60,
+            totalWalkMeters: 340,
+            transfers: 2,
+            scoreMinutes: 48.4,
+            departureTime: now
+        )
+
+        let pruned = RaptorRouter().pruneDominatedOptions([slowTwoXfer, oneXfer])
+        XCTAssertEqual(pruned.map(\.id), ["one-xfer"])
+    }
 }
