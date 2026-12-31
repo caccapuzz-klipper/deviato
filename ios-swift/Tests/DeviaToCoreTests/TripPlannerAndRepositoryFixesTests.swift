@@ -542,4 +542,77 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
             "Fallback must find nearby 75/ -> 12 instead of cutting off after low-numbered lines"
         )
     }
+
+    func testHydrateEvaluatesDeviationsAtPlannedFutureDate() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        let now = Date()
+        let tomorrow = now.addingTimeInterval(26 * 3600)
+        let devStart = now.addingTimeInterval(20 * 3600)
+        let devEnd = now.addingTimeInterval(40 * 3600)
+        let iso = ISO8601DateFormatter()
+
+        let origin = GeoCoordinate(latitude: 45.0700, longitude: 7.6850)
+        let dest = GeoCoordinate(latitude: 45.0600, longitude: 7.6850)
+
+        let indice: [String: Any] = [
+            "feed": "test",
+            "generato": iso.string(from: now),
+            "linee": [["id": "15U", "nome": "15", "lungo": "Sassi - Brissogne", "tipo": 0, "ordine": 1]],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: indice), to: cacheDir.appendingPathComponent("indice.json"))
+
+        let fermateDict: [String: [String: Any]] = [
+            "S_A": ["c": "101", "n": "Piazza Castello", "p": [origin.latitude, origin.longitude], "l": [["15U", 0]]],
+            "S_B": ["c": "102", "n": "Piazza Vittorio", "p": [dest.latitude, dest.longitude], "l": [["15U", 0]]],
+        ]
+        try writeFile(
+            try JSONSerialization.data(withJSONObject: ["feed": "test", "fermate": fermateDict]),
+            to: cacheDir.appendingPathComponent("fermate.json")
+        )
+
+        let poly = PolylineCodec.encode([origin, dest])
+        let route15: [String: Any] = [
+            "linea": ["id": "15U", "nome": "15", "tipo": 0],
+            "fermate": fermateDict,
+            "percorsi": [["id": "15_0", "dir": 0, "capolinea": "Vittorio", "corse": 80, "punti": poly, "fermate": ["S_A", "S_B"]]],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: route15), to: cacheDir.appendingPathComponent("percorsi/15U.json"))
+
+        // Scheduled future deviation starting in 20h (inactive now, active tomorrow).
+        let stato15: [String: Any] = [
+            "avvisi": [[
+                "percorso": "15_0",
+                "affidabilita": "verificato",
+                "avviso": [
+                    "id": "dev-tomorrow",
+                    "fonte": "alerts",
+                    "titolo": "Lavori domani",
+                    "testo": "Deviazione programmata domani",
+                    "dal": iso.string(from: devStart),
+                    "al": iso.string(from: devEnd),
+                ],
+            ]],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: stato15), to: cacheDir.appendingPathComponent("stato/15U.json"))
+        try writeFile(Data("{\"feed\":\"test\",\"linee\":{}}".utf8), to: cacheDir.appendingPathComponent("deviazioni_attive.json"))
+
+        let deadSession = makeMockSession { _ in
+            (HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let repo = GTTDataRepository(
+            primaryBaseURL: URL(string: "https://example.com/v1/")!,
+            fallbackBaseURL: URL(string: "https://example.com/v1/")!,
+            cacheDirectory: cacheDir,
+            session: deadSession
+        )
+        let planner = TripPlannerService(repository: repo, liveClient: RecordingLiveClient())
+
+        let todayOptions = await planner.planTrips(from: origin, to: dest, at: now.addingTimeInterval(3600))
+        let tomorrowOptions = await planner.planTrips(from: origin, to: dest, at: tomorrow)
+
+        XCTAssertFalse(todayOptions.first?.hasAnyDeviation ?? true, "Future deviation must NOT flag a trip planned for today")
+        XCTAssertTrue(tomorrowOptions.first?.hasAnyDeviation ?? false, "Future deviation MUST flag a trip planned for tomorrow")
+    }
 }

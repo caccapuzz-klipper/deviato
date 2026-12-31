@@ -20,6 +20,7 @@ struct StopQRScannerSheet: View {
     @State private var didScanValidCode = false
     @State private var manualCode = ""
     @State private var scanHapticTrigger = 0
+    @FocusState private var isManualCodeFocused: Bool
 
     private var hasCameraHardware: Bool {
         AVCaptureDevice.default(for: .video) != nil
@@ -69,24 +70,28 @@ struct StopQRScannerSheet: View {
     }
 
     private var scannerOverlay: some View {
-        VStack(spacing: 20) {
-            Spacer()
+        VStack(spacing: isManualCodeFocused ? 12 : 20) {
+            Spacer(minLength: 8)
 
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(didScanValidCode ? DeviaToTheme.statusLiveGreen : DeviaToTheme.brandAccent, lineWidth: 3.5)
-                .frame(width: 240, height: 240)
-                .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-                .shadow(color: .black.opacity(0.35), radius: 12)
+            if !isManualCodeFocused {
+                RoundedRectangle(cornerRadius: 24, style: .continuous)
+                    .stroke(didScanValidCode ? DeviaToTheme.statusLiveGreen : DeviaToTheme.brandAccent, lineWidth: 3.5)
+                    .frame(width: 220, height: 220)
+                    .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .shadow(color: .black.opacity(0.35), radius: 12)
+            }
 
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 Text("Inquadra il QR code sulla palina GTT")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .multilineTextAlignment(.center)
-                Text("Apre subito arrivi in tempo reale, linee e deviazioni della fermata.")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .multilineTextAlignment(.center)
+                if !isManualCodeFocused {
+                    Text("Apre subito arrivi in tempo reale, linee e deviazioni della fermata.")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.85))
+                        .multilineTextAlignment(.center)
+                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
@@ -110,7 +115,7 @@ struct StopQRScannerSheet: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             manualEntryBar
                 .padding(.horizontal, 16)
@@ -166,6 +171,7 @@ struct StopQRScannerSheet: View {
             Image(systemName: "number")
                 .foregroundStyle(.secondary)
             TextField("Oppure digita n° palina (es. 40)", text: $manualCode)
+                .focused($isManualCodeFocused)
                 .keyboardType(.numbersAndPunctuation)
                 .submitLabel(.go)
                 .onSubmit {

@@ -59,6 +59,7 @@ struct HomeMapView: View {
                         Spacer(minLength: 0)
 
                         floatingMapControls
+                            .layoutPriority(1)
                             .opacity(store.homeSheetDetent == .expanded ? 0 : 1)
                             .allowsHitTesting(store.homeSheetDetent != .expanded)
                     }
@@ -522,6 +523,7 @@ struct HomeMapView: View {
                     Text("DeviaTo")
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
                     HStack(spacing: 4) {
                         Circle()
                             .fill(statusDotColor)
@@ -530,6 +532,7 @@ struct HomeMapView: View {
                         Text(statusText)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(isStale ? DeviaToTheme.statusTightAmber : (devCount > 0 ? DeviaToTheme.statusAlertRed : .secondary))
+                            .lineLimit(1)
                     }
                 }
             }
@@ -980,6 +983,7 @@ private struct HomeSheetRootView: View {
     @State private var cachedFilteredLines: [TransitLine] = []
     @GestureState private var sheetDragY: CGFloat = 0
     @FocusState private var isLineFilterFocused: Bool
+    @ScaledMetric(relativeTo: .subheadline) private var collapsedBaseHeight: CGFloat = 94
     @Namespace private var tabNS
 
     private var isCollapsed: Bool {
@@ -990,9 +994,9 @@ private struct HomeSheetRootView: View {
         GeometryReader { geo in
             let safeH = geo.size.height
             let bottomInset = geo.safeAreaInsets.bottom
-            let collapsedH: CGFloat = 94 + bottomInset
+            let collapsedH: CGFloat = min(136, max(94, collapsedBaseHeight)) + bottomInset
             let mediumH: CGFloat = max(310, safeH * 0.45) + bottomInset
-            let expandedH: CGFloat = safeH * 0.89 + bottomInset
+            let expandedH: CGFloat = (isLineFilterFocused ? max(260, safeH - 12) : safeH * 0.89) + bottomInset
 
             let baseH: CGFloat = switch store.homeSheetDetent {
             case .collapsed: collapsedH
@@ -1007,19 +1011,28 @@ private struct HomeSheetRootView: View {
                 VStack(spacing: 0) {
                     // Draggable grabber + header area (120Hz fluid snap!)
                     VStack(spacing: 0) {
-                        Capsule()
-                            .fill(Color.secondary.opacity(0.42))
-                            .frame(width: 40, height: 5)
-                            .padding(.top, 9)
-                            .padding(.bottom, 8)
-                            .accessibilityHidden(true)
+                        Button {
+                            withAnimation(reduceMotion ? .none : .snappy(duration: 0.26)) {
+                                store.homeSheetDetent = isCollapsed ? .medium : .collapsed
+                            }
+                        } label: {
+                            Capsule()
+                                .fill(Color.secondary.opacity(0.42))
+                                .frame(width: 40, height: 5)
+                                .padding(.top, 9)
+                                .padding(.bottom, 8)
+                                .frame(maxWidth: .infinity)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isCollapsed ? "Espandi pannello principale" : "Riduci pannello principale")
 
                         sheetHeaderBar
                             .padding(.bottom, isCollapsed ? 8 : 10)
                     }
                     .contentShape(Rectangle())
                     .gesture(
-                        DragGesture(minimumDistance: 6)
+                        DragGesture(minimumDistance: 10)
                             .updating($sheetDragY) { value, state, _ in
                                 state = value.translation.height
                             }
@@ -1047,9 +1060,9 @@ private struct HomeSheetRootView: View {
 
                     if !isCollapsed {
                         if store.homeSelectedTab == .favorites {
-                            favoritesList
+                            favoritesList(bottomInset: bottomInset)
                         } else {
-                            allLinesList
+                            allLinesList(bottomInset: bottomInset)
                         }
                     } else {
                         Spacer(minLength: 0)
@@ -1220,7 +1233,7 @@ private struct HomeSheetRootView: View {
 
     // MARK: - Native InsetGrouped Favorites List (Built-In Swipe Actions & Scroll Handoff)
 
-    private var favoritesList: some View {
+    private func favoritesList(bottomInset: CGFloat) -> some View {
         List {
             if !store.upcomingStrikes.isEmpty {
                 Section {
@@ -1342,6 +1355,7 @@ private struct HomeSheetRootView: View {
         }
         .listStyle(.insetGrouped)
         .contentMargins(.top, 6, for: .scrollContent)
+        .contentMargins(.bottom, max(16, bottomInset + 8), for: .scrollContent)
         .scrollContentBackground(.hidden)
         .refreshable {
             _ = await store.refreshIndex(force: true)
@@ -1594,7 +1608,7 @@ private struct HomeSheetRootView: View {
 
     // MARK: - Native InsetGrouped All Lines List (Single Unified Surface, Zero Card Clutter)
 
-    private var allLinesList: some View {
+    private func allLinesList(bottomInset: CGFloat) -> some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Image(systemName: "line.3.horizontal.decrease.circle")
@@ -1734,6 +1748,7 @@ private struct HomeSheetRootView: View {
             }
             .listStyle(.insetGrouped)
             .contentMargins(.top, 6, for: .scrollContent)
+            .contentMargins(.bottom, max(16, bottomInset + 8), for: .scrollContent)
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .refreshable {

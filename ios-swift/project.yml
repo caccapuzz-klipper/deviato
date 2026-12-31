@@ -8,6 +8,8 @@ settings:
     SWIFT_VERSION: "6.0"
     TARGETED_DEVICE_FAMILY: "1"
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
 targets:
   DeviaToCore:
     type: framework
@@ -20,25 +22,53 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: it.caccapuzz.deviato.core
         DEFINES_MODULE: "YES"
         GENERATE_INFOPLIST_FILE: "YES"
+        APPLICATION_EXTENSION_API_ONLY: "YES"
         OTHER_LDFLAGS: "-lz"
+  DeviatoWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/DeviatoWidget
+    dependencies:
+      - target: DeviaToCore
+        embed: false
+    settings:
+      base:
+        PRODUCT_NAME: DeviatoWidget
+        PRODUCT_BUNDLE_IDENTIFIER: it.caccapuzz.deviato.DeviatoWidget
+        INFOPLIST_FILE: DeviatoWidget-Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: DeviaTo.entitlements
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
+          - "@executable_path/../../Frameworks"
+        OTHER_LDFLAGS:
+          - "-lz"
+          - "-all_load"
   DeviaTo:
     type: application
     platform: iOS
     sources:
       - path: Sources/DeviaToApp
+      - path: Resources/AppIcon.png
+        buildPhase: resources
     dependencies:
       - target: DeviaToCore
-    info:
-      path: Info.plist
-    entitlements:
-      path: DeviaTo.entitlements
+        embed: true
+      - target: DeviatoWidget
+        embed: true
     settings:
       base:
-        PRODUCT_NAME: DeviaTo
+        PRODUCT_NAME: DeviaToApp
         PRODUCT_BUNDLE_IDENTIFIER: it.caccapuzz.deviato
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_ENTITLEMENTS: DeviaTo.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: ""
-        CODE_SIGNING_ALLOWED: "NO"
-        CODE_SIGNING_REQUIRED: "NO"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
         OTHER_LDFLAGS: "-lz"
 schemes:
   DeviaTo:

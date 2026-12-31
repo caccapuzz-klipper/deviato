@@ -54,14 +54,14 @@ final class TimetableAndRaptorTests: XCTestCase {
     }
 
     func testMetroM1FoundWithin1200mAndMarkedStatic() {
-        let origin = GeoCoordinate(latitude: 45.0820, longitude: 7.6650)
+        let origin = GeoCoordinate(latitude: 45.0830, longitude: 7.6480)
         // Metro station ~880m south of origin (> default 650m, < metro 1200m).
-        let metroCoord = GeoCoordinate(latitude: 45.0748, longitude: 7.6660)
+        let metroCoord = GeoCoordinate(latitude: 45.0752, longitude: 7.6488)
         let dist = origin.distance(to: metroCoord)
         XCTAssertGreaterThan(dist, 650)
         XCTAssertLessThan(dist, 1200)
 
-        let sMetroStart = TimetableStop(index: 0, id: "M_PA", code: "M1", name: "Principi d'Acaja", coordinate: metroCoord, isMetro: true)
+        let sMetroStart = TimetableStop(index: 0, id: "M_RI", code: "M1", name: "Rivoli", coordinate: metroCoord, isMetro: true)
         let sMetroEnd = TimetableStop(index: 1, id: "M_PN", code: "M2", name: "Porta Nuova", coordinate: GeoCoordinate(latitude: 45.0620, longitude: 7.6780), isMetro: true)
 
         let trip = TimetableTrip(tripId: "m1_t1", serviceMask: ServiceDayMask.all, departureMinutes: [1015, 1021], arrivalMinutes: [1015, 1021])
@@ -488,17 +488,17 @@ final class TimetableAndRaptorTests: XCTestCase {
 
     func testPreferLessWalkingShrinksMetroRadiusAndFavorsNearbyBusOverFarMetro() {
         let queryTime = makeDate(hour: 8, minute: 0)
-        let origin = GeoCoordinate(latitude: 45.0820, longitude: 7.6650)
+        let origin = GeoCoordinate(latitude: 45.0830, longitude: 7.6480)
         let dest = GeoCoordinate(latitude: 45.0620, longitude: 7.6780)
-        // Metro M1 ~850m south (> 550m preferLessWalking cap, < 1200m default cap).
-        let metroCoord = GeoCoordinate(latitude: 45.0748, longitude: 7.6660)
-        // Bus 72/ right at ~110m from origin.
-        let busStopCoord = GeoCoordinate(latitude: 45.0811, longitude: 7.6653)
+        // Metro M1 ~870m south (> 550m preferLessWalking cap, < 1200m default cap).
+        let metroCoord = GeoCoordinate(latitude: 45.0752, longitude: 7.6488)
+        // Tram 13 right at ~110m from origin.
+        let busStopCoord = GeoCoordinate(latitude: 45.0821, longitude: 7.6483)
 
-        let sMetroStart = TimetableStop(index: 0, id: "M_PA", code: "M1", name: "Principi d'Acaja", coordinate: metroCoord, isMetro: true)
+        let sMetroStart = TimetableStop(index: 0, id: "M_RI", code: "M1", name: "Rivoli", coordinate: metroCoord, isMetro: true)
         let sMetroEnd = TimetableStop(index: 1, id: "M_PN", code: "M2", name: "Porta Nuova", coordinate: dest, isMetro: true)
-        let sBusStart = TimetableStop(index: 2, id: "B72_0", code: "192", name: "Livorno", coordinate: busStopCoord)
-        let sBusEnd = TimetableStop(index: 3, id: "B72_1", code: "40", name: "Porta Nuova Bus", coordinate: dest)
+        let sBusStart = TimetableStop(index: 2, id: "B13_0", code: "245", name: "Piazza Campanella", coordinate: busStopCoord)
+        let sBusEnd = TimetableStop(index: 3, id: "B13_1", code: "40", name: "Porta Nuova Bus", coordinate: dest)
 
         let pM1 = TimetablePattern(
             patternId: "pM1",
@@ -510,16 +510,16 @@ final class TimetableAndRaptorTests: XCTestCase {
             stopIndices: [0, 1],
             trips: [TimetableTrip(tripId: "m1", serviceMask: ServiceDayMask.all, departureMinutes: [490, 496], arrivalMinutes: [490, 496])]
         )
-        let p72 = TimetablePattern(
-            patternId: "p72",
-            routeId: "72BU",
-            shortName: "72/",
+        let p13 = TimetablePattern(
+            patternId: "p13",
+            routeId: "13U",
+            shortName: "13",
             directionId: 0,
             headsign: "Centro",
             stopIndices: [2, 3],
-            trips: [TimetableTrip(tripId: "b72", serviceMask: ServiceDayMask.all, departureMinutes: [485, 502], arrivalMinutes: [485, 502])]
+            trips: [TimetableTrip(tripId: "b13", serviceMask: ServiceDayMask.all, departureMinutes: [485, 502], arrivalMinutes: [485, 502])]
         )
-        let bundle = TimetableBundle(stops: [sMetroStart, sMetroEnd, sBusStart, sBusEnd], patterns: [pM1, p72], footpaths: [[], [], [], []])
+        let bundle = TimetableBundle(stops: [sMetroStart, sMetroEnd, sBusStart, sBusEnd], patterns: [pM1, p13], footpaths: [[], [], [], []])
 
         let options = RaptorRouter().plan(
             from: origin,
@@ -531,7 +531,7 @@ final class TimetableAndRaptorTests: XCTestCase {
         )
 
         let transitRoutes = options.compactMap { $0.transitLegs.first?.line?.shortName }
-        XCTAssertEqual(transitRoutes, ["72/"])
+        XCTAssertEqual(transitRoutes, ["13"])
     }
 
     func testParetoPruningRemovesDominatedSlowTwoTransferOption() {
@@ -539,8 +539,8 @@ final class TimetableAndRaptorTests: XCTestCase {
         let oneXfer = TripOption(
             id: "one-xfer",
             legs: [
-                TripLeg(type: .transit, fromName: "A", toName: "B", line: TransitLine(routeId: "72BU", shortName: "72/"), points: [], distanceMeters: 1500, durationSeconds: 900),
-                TripLeg(type: .transit, fromName: "B", toName: "C", line: TransitLine(routeId: "10U", shortName: "10"), points: [], distanceMeters: 1500, durationSeconds: 660),
+                TripLeg(type: .transit, fromName: "A", toName: "B", line: TransitLine(routeId: "13U", shortName: "13"), points: [], distanceMeters: 1500, durationSeconds: 900),
+                TripLeg(type: .transit, fromName: "B", toName: "C", line: TransitLine(routeId: "15U", shortName: "15"), points: [], distanceMeters: 1500, durationSeconds: 660),
             ],
             totalDurationSeconds: 26 * 60,
             totalWalkMeters: 250,

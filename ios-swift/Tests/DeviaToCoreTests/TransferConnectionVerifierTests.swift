@@ -13,11 +13,12 @@ private struct MockLiveClient: GTTLiveArrivalsFetching {
 
 final class TransferConnectionVerifierTests: XCTestCase {
     private func at(_ hour: Int, _ minute: Int) -> Date {
-        var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        let cal = TimeFormatterUtil.turinCalendar
+        var comps = cal.dateComponents([.year, .month, .day], from: Date())
         comps.hour = hour
         comps.minute = minute
         comps.second = 0
-        return Calendar.current.date(from: comps)!
+        return cal.date(from: comps)!
     }
 
     func testPreventsImpossibleTransferLike72To10AtXVIIIDicembre() async {
@@ -190,7 +191,7 @@ final class TransferConnectionVerifierTests: XCTestCase {
           }
         ]
         """
-        let parsed = GTTLiveClient.parseStopArrivalsJSON(Data(json.utf8), stopCode: "40", now: at(16, 50))
+        let parsed = GTTLiveClient.parseStopArrivalsJSON(Data(json.utf8), stopCode: "40", now: at(16, 50), calendar: TimeFormatterUtil.turinCalendar)
         XCTAssertEqual(parsed.lines.count, 1)
         XCTAssertEqual(parsed.lines[0].passaggi.count, 3)
         XCTAssertTrue(parsed.lines[0].passaggi[0].isRealtime)
@@ -604,5 +605,55 @@ final class TransferConnectionVerifierTests: XCTestCase {
         XCTAssertTrue(verified.transitLegs.first?.isRealtime ?? false)
         XCTAssertEqual(verified.departureTime, at(16, 02))
         XCTAssertEqual(verified.arrivalTime, at(16, 14))
+        // Earlier live bus removes wait-from-query penalty so score improves!
+        XCTAssertLessThan(verified.scoreMinutes, opt.scoreMinutes)
+    }
+
+    func testVerifierUsesTurinCalendarRegardlessOfDeviceTimezone() async {
+        // Explicit Europe/Rome 15:00 instant (14:00 UTC in winter): GTT palina returns "15:06".
+        var romeCal = Calendar(identifier: .gregorian)
+        romeCal.timeZone = TimeZone(identifier: "Europe/Rome")!
+        let refRome = romeCal.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 15, minute: 0))!
+        let expectedDep = romeCal.date(from: DateComponents(year: 2026, month: 12, day: 30, hour: 15, minute: 6))!
+
+        let stopA = TransitStop(id: "SA", code: "40", name: "Porta Nuova", coordinate: .turinCenter)
+        let stopB = TransitStop(id: "SB", code: "41", name: "Piazza Castello", coordinate: .turinCenter)
+        let leg = TripLeg(
+            type: .transit,
+            fromName: stopA.name,
+            toName: stopB.name,
+            fromStop: stopA,
+            toStop: stopB,
+            line: TransitLine(routeId: "4U", shortName: "4", routeType: 0),
+            points: [],
+            distanceMeters: 1200,
+            durationSeconds: 600,
+            scheduledDeparture: expectedDep,
+            scheduledArrival: expectedDep.addingTimeInterval(600),
+            departureTimeLabel: "15:06"
+        )
+        let opt = TripOption(
+            id: "tz-check",
+            legs: [leg],
+            totalDurationSeconds: 960,
+            totalWalkMeters: 0,
+            transfers: 0,
+            scoreMinutes: 16,
+            departureTime: refRome,
+            arrivalTime: expectedDep.addingTimeInterval(600)
+        )
+        let mock = MockLiveClient(responses: [
+            "40": StopArrivalsResponse(stopCode: "40", lines: [
+                LineArrivals(linea: "4", direzione: "FALCHERA", passaggi: [
+                    StopArrival(orario: "15:06", isRealtime: true),
+                ]),
+            ]),
+        ])
+
+        // Default calendar on verify() must be Europe/Rome, matching "15:06" even on UTC runners.
+        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: refRome)
+        XCTAssertEqual(verified.transitLegs.first?.departureTimeLabel, "15:06")
+        XCTAssertTrue(verified.transitLegs.first?.isRealtime ?? false)
+        XCTAssertEqual(verified.transitLegs.first?.scheduledDeparture, expectedDep)
     }
 }

@@ -16,7 +16,7 @@ import WidgetKit
 enum GuidanceLiveActivityManager {
     static func start(option: TripOption, stepIndex: Int) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let dest = option.legs.last?.toName ?? "Destinazione"
+        let dest = option.legs.last?.toStop?.cleanName ?? option.legs.last?.toName ?? "Destinazione"
         let summary = option.transitLegs.compactMap { $0.line?.shortName }.joined(separator: " → ")
         let attributes = DeviatoGuidanceAttributes(destinationName: dest, routeSummary: summary)
         let state = buildState(option: option, stepIndex: stepIndex)
@@ -84,13 +84,16 @@ enum GuidanceLiveActivityManager {
             transitIdx += 1
         }
 
+        let toClean = leg.toStop?.cleanName ?? leg.toName
+        let fromClean = leg.fromStop?.cleanName ?? leg.fromName
+
         if leg.type == .walk {
             return DeviatoGuidanceAttributes.ContentState(
                 stepIndex: safeIdx,
                 totalSteps: total,
                 progress: progress,
                 lineShortName: "Piedi",
-                headline: "Cammina \(leg.durationMinutes) min · \(leg.toName)",
+                headline: "Cammina \(leg.durationMinutes) min · \(toClean)",
                 subtitle: "\(Int(leg.distanceMeters.rounded())) m · Tappa \(safeIdx + 1) di \(total)",
                 arrivalTimeLabel: arrLabel,
                 isWalk: true,
@@ -106,8 +109,8 @@ enum GuidanceLiveActivityManager {
                 totalSteps: total,
                 progress: progress,
                 lineShortName: lineName,
-                headline: "\(lineName) → \(leg.toName)",
-                subtitle: "Sali a \(leg.fromName)\(palina)\(dep)",
+                headline: "\(lineName) → \(toClean)",
+                subtitle: "Sali a \(fromClean)\(palina)\(dep)",
                 arrivalTimeLabel: arrLabel,
                 isWalk: false,
                 legColorHex: colorHex
@@ -461,7 +464,7 @@ final class AppStore {
         if userCoord.distance(to: alightStop.coordinate) <= 120.0 && !notifiedTransferStopIds.contains(alightStop.id) {
             notifiedTransferStopIds.insert(alightStop.id)
             GuidanceLiveActivityManager.notifyApproachingTransfer(
-                stopName: alightStop.name,
+                stopName: alightStop.cleanName,
                 nextLineName: nextLineName,
                 palinaCode: nextTransit.fromStop?.code
             )
@@ -496,15 +499,15 @@ final class AppStore {
 
     var isDataStale: Bool {
         guard let updated = dataUpdatedAt else { return false }
-        return StaleDataEvaluator.isStale(generatedAt: updated, now: Date())
+        return StaleDataEvaluator.isStale(generatedAt: updated, now: Date(), calendar: TimeFormatterUtil.turinCalendar)
     }
 
     var staleDataBannerText: String? {
         guard let updated = dataUpdatedAt,
-              StaleDataEvaluator.isStale(generatedAt: updated, now: Date()) else {
+              StaleDataEvaluator.isStale(generatedAt: updated, now: Date(), calendar: TimeFormatterUtil.turinCalendar) else {
             return nil
         }
-        return "Avvisi deviazioni fermi \(StaleDataEvaluator.sinceLabel(generatedAt: updated, now: Date())). Gli arrivi live alle paline restano aggiornati."
+        return "Avvisi deviazioni fermi \(StaleDataEvaluator.sinceLabel(generatedAt: updated, now: Date(), calendar: TimeFormatterUtil.turinCalendar)). Gli arrivi live alle paline restano aggiornati."
     }
 
     @discardableResult
@@ -535,7 +538,7 @@ final class AppStore {
             self.deviationsSummary = dev
         }
         let fetchedStrikes = await strikesTask
-        self.upcomingStrikes = fetchedStrikes.filter { $0.isUpcoming(daysAhead: 7) }
+        self.upcomingStrikes = fetchedStrikes.filter { $0.isUpcoming(daysAhead: 7, calendar: TimeFormatterUtil.turinCalendar) }
         // Load stop index after line index so cachedIndex orders stop passages (Metro first).
         if let stops = try? await repository.loadStopIndex(forceRefresh: force) {
             self.stopIndex = stops
@@ -828,7 +831,9 @@ final class AppStore {
             showLiveVehicles = true
             liveTrackedLineRouteId = line.routeId
             startVehiclePolling(routeIds: [line.routeId])
-            Task { await selectLineOnMap(line) }
+            if selectedLineStatus?.line.routeId != line.routeId {
+                Task { await selectLineOnMap(line) }
+            }
             return true
         }
     }
@@ -1180,7 +1185,7 @@ final class AppStore {
 
     func expandGuidance() {
         guidance?.isCollapsed = false
-        activeModal = nil
+        dismissModal()
         focusCurrentGuidanceLeg()
     }
 
@@ -1380,7 +1385,7 @@ final class AppStore {
 
         let payload = WidgetStopPayload(
             id: stop.id,
-            name: stop.name,
+            name: stop.cleanName,
             code: stop.code,
             lines: arrivals?.lines.map(\.linea),
             updatedAt: Date().ISO8601Format(),

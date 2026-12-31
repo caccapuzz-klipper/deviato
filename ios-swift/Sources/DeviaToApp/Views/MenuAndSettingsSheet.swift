@@ -51,7 +51,7 @@ struct MenuAndSettingsSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(store.isDataStale ? DeviaToTheme.statusTightAmber : .secondary)
                             if store.isDataStale, let updated = store.dataUpdatedAt {
-                                Text("Avvisi fermi \(StaleDataEvaluator.sinceLabel(generatedAt: updated))")
+                                Text("Avvisi fermi \(StaleDataEvaluator.sinceLabel(generatedAt: updated, calendar: TimeFormatterUtil.turinCalendar))")
                                     .font(.caption2.weight(.semibold))
                                     .foregroundStyle(DeviaToTheme.statusTightAmber)
                             }
@@ -247,7 +247,10 @@ struct MenuAndSettingsSheet: View {
                                 Text("Fermata nel Widget Home")
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
-                                Text(activeWidgetStop.map { "\($0.name) (Palina \($0.code ?? $0.id)) · Tocca per cambiare" } ?? "Tocca per scegliere la fermata del Widget")
+                                Text(activeWidgetStop.map { fav in
+                                    let clean = TransitStop(id: fav.id, code: fav.code, name: fav.name, coordinate: fav.coordinate).cleanName
+                                    return "\(clean) (Palina \(fav.code ?? fav.id)) · Tocca per cambiare"
+                                } ?? "Tocca per scegliere la fermata del Widget")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }

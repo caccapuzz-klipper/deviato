@@ -458,7 +458,10 @@ public struct RaptorRouter: Sendable {
         // Dense range-RAPTOR departure sweep.
         let windowStarts: [Int]
         if timeMode == .arriveBy {
-            windowStarts = [-75, -55, -40, -28, -18, -10].map { max(0, querySec + $0 * 60) }
+            var seen = Set<Int>()
+            windowStarts = [-95, -75, -55, -40, -28, -18, -10]
+                .map { max(0, querySec + $0 * 60) }
+                .filter { seen.insert($0).inserted }
         } else {
             windowStarts = [0, 4, 9, 16, 25].map { querySec + $0 * 60 }
         }

@@ -5,17 +5,21 @@ import SwiftUI
 enum DetailNavDestination: Hashable {
     case line(TransitLine)
     case stop(TransitStop)
+    case pickWidgetStop
 }
 
 // MARK: - Line Detail Sheet & Pushable Content (value-based NavigationStack, zero opaque recursion)
 
 struct LineDetailSheet: View {
+    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let line: TransitLine
+    @State private var navPath: [DetailNavDestination] = []
     @State private var sheetDetent: PresentationDetent = .medium
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             LineDetailContentView(line: line, onDismissSheet: { dismiss() })
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -28,12 +32,31 @@ struct LineDetailSheet: View {
                         LineDetailContentView(line: nextLine, onDismissSheet: { dismiss() })
                     case .stop(let nextStop):
                         StopDetailContentView(stop: nextStop, onDismissSheet: { dismiss() })
+                    case .pickWidgetStop:
+                        PlaceSearchListView(
+                            pickingOrigin: false,
+                            savingFavoritePreset: "WIDGET",
+                            showQRButton: false,
+                            onPicked: { selection in
+                                if let chosen = selection.stop {
+                                    store.setWidgetStop(chosen, arrivals: nil)
+                                }
+                                dismiss()
+                            }
+                        )
                     }
                 }
         }
         .presentationDetents([.medium, .large], selection: $sheetDetent)
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         .presentationDragIndicator(.visible)
+        .onChange(of: navPath) { _, newPath in
+            if newPath.contains(.pickWidgetStop) && sheetDetent != .large {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
+                    sheetDetent = .large
+                }
+            }
+        }
     }
 }
 
@@ -588,12 +611,15 @@ struct LineDetailContentView: View {
 // MARK: - Stop Detail Sheet & Pushable Content (Live Arrivals + Suspension Alternatives + Swipe-Back)
 
 struct StopDetailSheet: View {
+    @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let stop: TransitStop
+    @State private var navPath: [DetailNavDestination] = []
     @State private var sheetDetent: PresentationDetent = .medium
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navPath) {
             StopDetailContentView(stop: stop, onDismissSheet: { dismiss() })
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -606,12 +632,31 @@ struct StopDetailSheet: View {
                         LineDetailContentView(line: nextLine, onDismissSheet: { dismiss() })
                     case .stop(let nextStop):
                         StopDetailContentView(stop: nextStop, onDismissSheet: { dismiss() })
+                    case .pickWidgetStop:
+                        PlaceSearchListView(
+                            pickingOrigin: false,
+                            savingFavoritePreset: "WIDGET",
+                            showQRButton: false,
+                            onPicked: { selection in
+                                if let chosen = selection.stop {
+                                    store.setWidgetStop(chosen, arrivals: nil)
+                                }
+                                dismiss()
+                            }
+                        )
                     }
                 }
         }
         .presentationDetents([.medium, .large], selection: $sheetDetent)
         .presentationBackgroundInteraction(.enabled(upThrough: .medium))
         .presentationDragIndicator(.visible)
+        .onChange(of: navPath) { _, newPath in
+            if newPath.contains(.pickWidgetStop) && sheetDetent != .large {
+                withAnimation(reduceMotion ? .none : .snappy(duration: 0.24)) {
+                    sheetDetent = .large
+                }
+            }
+        }
     }
 }
 
@@ -820,19 +865,7 @@ struct StopDetailContentView: View {
                 }
 
                 if isActiveInWidget {
-                    NavigationLink {
-                        PlaceSearchListView(
-                            pickingOrigin: false,
-                            savingFavoritePreset: "WIDGET",
-                            showQRButton: false,
-                            onPicked: { selection in
-                                if let chosen = selection.stop {
-                                    store.setWidgetStop(chosen, arrivals: nil)
-                                }
-                                onDismissSheet()
-                            }
-                        )
-                    } label: {
+                    NavigationLink(value: DetailNavDestination.pickWidgetStop) {
                         HStack(spacing: 10) {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(DeviaToTheme.statusLiveGreen)
@@ -949,7 +982,7 @@ struct StopDetailContentView: View {
                         if isLive {
                             LivePulseDot(color: DeviaToTheme.statusLiveGreen, size: 5)
                         }
-                        Text(next.etaLabel(from: Date()))
+                        Text(next.etaLabel(from: Date(), calendar: TimeFormatterUtil.turinCalendar))
                             .font(.subheadline.weight(.bold))
                             .foregroundStyle(isLive ? DeviaToTheme.statusLiveGreen : .primary)
                             .monospacedDigit()

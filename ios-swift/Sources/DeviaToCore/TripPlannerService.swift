@@ -42,7 +42,7 @@ public actor TripPlannerService {
         preferLessWalking: Bool = false,
         avoidDeviations: Bool = false,
         includeScheduledTrips: Bool = true,
-        calendar: Calendar = .current
+        calendar: Calendar = TimeFormatterUtil.turinCalendar
     ) async -> [TripOption] {
         let isNearNow = timeMode == .departNow || abs(date.timeIntervalSinceNow) <= 45 * 60
         async let deviationsTask = repository.loadDeviationsSummary()
@@ -81,7 +81,8 @@ public actor TripPlannerService {
                 at: date,
                 deviations: deviations,
                 preferLessWalking: preferLessWalking,
-                avoidDeviations: avoidDeviations
+                avoidDeviations: avoidDeviations,
+                calendar: calendar
             )
         }
 
@@ -93,7 +94,7 @@ public actor TripPlannerService {
         let enriched: [TripOption] = await withTaskGroup(of: (Int, TripOption).self) { group in
             for (idx, opt) in topCandidates.enumerated() {
                 group.addTask {
-                    let hydrated = await self.hydrateGeometryAndStatus(option: opt, avoidDeviations: avoidDeviations)
+                    let hydrated = await self.hydrateGeometryAndStatus(option: opt, at: date, avoidDeviations: avoidDeviations)
                     return (idx, hydrated)
                 }
             }
@@ -114,7 +115,8 @@ public actor TripPlannerService {
                     liveClient: liveClient,
                     now: date,
                     includeScheduledTrips: includeScheduledTrips,
-                    cache: cache
+                    cache: cache,
+                    calendar: calendar
                 )
                 cache = res.cache
                 if includeScheduledTrips || !res.option.hasNoUpcomingFirstDeparture {
@@ -163,7 +165,7 @@ public actor TripPlannerService {
         }
     }
 
-    private func hydrateGeometryAndStatus(option: TripOption, avoidDeviations: Bool = false) async -> TripOption {
+    private func hydrateGeometryAndStatus(option: TripOption, at date: Date = Date(), avoidDeviations: Bool = false) async -> TripOption {
         var updatedLegs: [TripLeg] = []
         var anyDev = false
         var anySkipped = option.hasSkippedStop
@@ -193,8 +195,8 @@ public actor TripPlannerService {
             if let status = try? await repository.loadLineStatus(line: line) {
                 let targetShape = leg.directionId.flatMap { status.mainShape(directionId: $0) }
                     ?? leg.directionId.flatMap { dir in shapes.first(where: { $0.directionId == dir }) }
-                let scopedReports = targetShape.map { status.reports(forShapeId: $0.shapeId) } ?? status.activeReports()
-                let skippedSet = targetShape.map { status.skippedStopIds(forShapeId: $0.shapeId) } ?? status.allSkippedStopIds
+                let scopedReports = status.reports(forShapeId: targetShape?.shapeId, at: date)
+                let skippedSet = status.skippedStopIds(forShapeId: targetShape?.shapeId, at: date)
 
                 if !scopedReports.isEmpty {
                     legDev = true
@@ -223,12 +225,15 @@ public actor TripPlannerService {
             )
         }
 
-        // If route-level summary penalized this option for a deviation that only affects the opposite direction,
-        // refund that penalty so unaffected directions rank fairly.
+        // Reconcile route-level summary deviation penalty against direction-scoped `stato/<route>.json`:
+        // refund when deviation only affects the opposite direction, or apply when newly discovered.
+        let devWeight = avoidDeviations
+            ? GTTConfig.avoidDeviationsPenaltyMinutes
+            : GTTConfig.deviationBasePenaltyMinutes
         if option.hasAnyDeviation && !anyDev {
-            scorePenalty -= avoidDeviations
-                ? GTTConfig.avoidDeviationsPenaltyMinutes
-                : GTTConfig.deviationBasePenaltyMinutes
+            scorePenalty -= devWeight
+        } else if !option.hasAnyDeviation && anyDev {
+            scorePenalty += devWeight
         }
 
         return TripOption(
@@ -281,7 +286,8 @@ public actor TripPlannerService {
         at date: Date,
         deviations: NetworkDeviationsSummary?,
         preferLessWalking: Bool,
-        avoidDeviations: Bool = false
+        avoidDeviations: Bool = false,
+        calendar: Calendar = TimeFormatterUtil.turinCalendar
     ) async -> [TripOption] {
         guard let lineIdx = try? await repository.loadLineIndex(),
               let stopIdx = try? await repository.loadStopIndex() else {
@@ -383,7 +389,7 @@ public actor TripPlannerService {
                             waitSeconds: initialWait,
                             scheduledDeparture: depDate,
                             scheduledArrival: arrDate,
-                            departureTimeLabel: TimeFormatterUtil.hhmm(depDate),
+                            departureTimeLabel: TimeFormatterUtil.hhmm(depDate, calendar: calendar),
                             stopCount: max(1, destStopIdx - origStopIdx),
                             isRealtime: false,
                             isMetroStatic: line.isMetro,
@@ -516,7 +522,8 @@ public actor TripPlannerService {
                         date: date,
                         deviations: deviations,
                         preferLessWalking: preferLessWalking,
-                        avoidDeviations: avoidDeviations
+                        avoidDeviations: avoidDeviations,
+                        calendar: calendar
                     ) {
                         seenRoutes.insert(sig)
                         options.append(built)
@@ -597,7 +604,8 @@ public actor TripPlannerService {
                             date: date,
                             deviations: deviations,
                             preferLessWalking: preferLessWalking,
-                            avoidDeviations: avoidDeviations
+                            avoidDeviations: avoidDeviations,
+                            calendar: calendar
                         ) {
                             seenRoutes.insert(sig)
                             options.append(built)
@@ -627,7 +635,8 @@ public actor TripPlannerService {
         date: Date,
         deviations: NetworkDeviationsSummary?,
         preferLessWalking: Bool,
-        avoidDeviations: Bool = false
+        avoidDeviations: Bool = false,
+        calendar: Calendar = TimeFormatterUtil.turinCalendar
     ) -> TripOption? {
         var bestOption: TripOption?
         let maxTransferWalkMeters = preferLessWalking ? 250.0 : 350.0
@@ -724,16 +733,16 @@ public actor TripPlannerService {
 
                             var legs: [TripLeg] = [
                                 TripLeg(type: .walk, fromName: originName, toName: oItem.stop.name, toStop: oItem.stop, points: [origin, oItem.stop.coordinate], distanceMeters: road1, durationSeconds: w1),
-                                TripLeg(type: .transit, fromName: oItem.stop.name, toName: link1.stopA.name, fromStop: oItem.stop, toStop: link1.stopA, line: oLine, directionId: oShape.directionId, headsign: oShape.headsign, points: pts1, distanceMeters: len1, durationSeconds: initialWait + r1, waitSeconds: initialWait, scheduledDeparture: dep1, scheduledArrival: arr1, departureTimeLabel: TimeFormatterUtil.hhmm(dep1), stopCount: link1.idxA - boardIdx, isMetroStatic: oLine.isMetro, hasDeviation: dev1, deviationSummary: deviations?.byRoute[oLine.routeId]?.shortReason),
+                                TripLeg(type: .transit, fromName: oItem.stop.name, toName: link1.stopA.name, fromStop: oItem.stop, toStop: link1.stopA, line: oLine, directionId: oShape.directionId, headsign: oShape.headsign, points: pts1, distanceMeters: len1, durationSeconds: initialWait + r1, waitSeconds: initialWait, scheduledDeparture: dep1, scheduledArrival: arr1, departureTimeLabel: TimeFormatterUtil.hhmm(dep1, calendar: calendar), stopCount: link1.idxA - boardIdx, isMetroStatic: oLine.isMetro, hasDeviation: dev1, deviationSummary: deviations?.byRoute[oLine.routeId]?.shortReason),
                             ]
                             if xfer1Sec > 0 {
                                 legs.append(TripLeg(type: .walk, fromName: link1.stopA.name, toName: link1.stopB.name, fromStop: link1.stopA, toStop: link1.stopB, points: [link1.stopA.coordinate, link1.stopB.coordinate], distanceMeters: roadXfer1, durationSeconds: xfer1Sec))
                             }
-                            legs.append(TripLeg(type: .transit, fromName: link1.stopB.name, toName: link2.stopA.name, fromStop: link1.stopB, toStop: link2.stopA, line: midLine, directionId: midShape.directionId, headsign: midShape.headsign, points: ptsMid, distanceMeters: lenMid, durationSeconds: rMid + wait1, waitSeconds: wait1, scheduledDeparture: depMid, scheduledArrival: arrMid, departureTimeLabel: TimeFormatterUtil.hhmm(depMid), stopCount: link2.idxA - link1.idxB, isMetroStatic: midLine.isMetro, hasDeviation: devMid, deviationSummary: deviations?.byRoute[midLine.routeId]?.shortReason))
+                            legs.append(TripLeg(type: .transit, fromName: link1.stopB.name, toName: link2.stopA.name, fromStop: link1.stopB, toStop: link2.stopA, line: midLine, directionId: midShape.directionId, headsign: midShape.headsign, points: ptsMid, distanceMeters: lenMid, durationSeconds: rMid + wait1, waitSeconds: wait1, scheduledDeparture: depMid, scheduledArrival: arrMid, departureTimeLabel: TimeFormatterUtil.hhmm(depMid, calendar: calendar), stopCount: link2.idxA - link1.idxB, isMetroStatic: midLine.isMetro, hasDeviation: devMid, deviationSummary: deviations?.byRoute[midLine.routeId]?.shortReason))
                             if xfer2Sec > 0 {
                                 legs.append(TripLeg(type: .walk, fromName: link2.stopA.name, toName: link2.stopB.name, fromStop: link2.stopA, toStop: link2.stopB, points: [link2.stopA.coordinate, link2.stopB.coordinate], distanceMeters: roadXfer2, durationSeconds: xfer2Sec))
                             }
-                            legs.append(TripLeg(type: .transit, fromName: link2.stopB.name, toName: dItem.stop.name, fromStop: link2.stopB, toStop: dItem.stop, line: dLine, directionId: dShape.directionId, headsign: dShape.headsign, points: pts2, distanceMeters: len2, durationSeconds: r2 + wait2, waitSeconds: wait2, scheduledDeparture: dep2, scheduledArrival: arr2, departureTimeLabel: TimeFormatterUtil.hhmm(dep2), stopCount: alightIdx - link2.idxB, isMetroStatic: dLine.isMetro, hasDeviation: dev2, deviationSummary: deviations?.byRoute[dLine.routeId]?.shortReason))
+                            legs.append(TripLeg(type: .transit, fromName: link2.stopB.name, toName: dItem.stop.name, fromStop: link2.stopB, toStop: dItem.stop, line: dLine, directionId: dShape.directionId, headsign: dShape.headsign, points: pts2, distanceMeters: len2, durationSeconds: r2 + wait2, waitSeconds: wait2, scheduledDeparture: dep2, scheduledArrival: arr2, departureTimeLabel: TimeFormatterUtil.hhmm(dep2, calendar: calendar), stopCount: alightIdx - link2.idxB, isMetroStatic: dLine.isMetro, hasDeviation: dev2, deviationSummary: deviations?.byRoute[dLine.routeId]?.shortReason))
                             legs.append(TripLeg(type: .walk, fromName: dItem.stop.name, toName: destinationName, fromStop: dItem.stop, points: [dItem.stop.coordinate, destination], distanceMeters: road2, durationSeconds: w2))
 
                             bestOption = TripOption(
@@ -769,7 +778,8 @@ public actor TripPlannerService {
         date: Date,
         deviations: NetworkDeviationsSummary?,
         preferLessWalking: Bool,
-        avoidDeviations: Bool = false
+        avoidDeviations: Bool = false,
+        calendar: Calendar = TimeFormatterUtil.turinCalendar
     ) -> TripOption? {
         var bestOption: TripOption?
         let maxTransferWalkMeters = preferLessWalking ? 250.0 : 350.0
@@ -842,7 +852,7 @@ public actor TripPlannerService {
 
                             var legs: [TripLeg] = [
                                 TripLeg(type: .walk, fromName: originName, toName: oItem.stop.name, toStop: oItem.stop, points: [origin, oItem.stop.coordinate], distanceMeters: road1, durationSeconds: w1),
-                                TripLeg(type: .transit, fromName: oItem.stop.name, toName: hub.name, fromStop: oItem.stop, toStop: hub, line: oLine, directionId: oShape.directionId, headsign: oShape.headsign, points: leg1Pts, distanceMeters: len1, durationSeconds: initialWait + r1, waitSeconds: initialWait, scheduledDeparture: dep1, scheduledArrival: arr1, departureTimeLabel: TimeFormatterUtil.hhmm(dep1), stopCount: tIdx - boardIdx, isMetroStatic: oLine.isMetro, hasDeviation: dev1, deviationSummary: deviations?.byRoute[oLine.routeId]?.shortReason),
+                                TripLeg(type: .transit, fromName: oItem.stop.name, toName: hub.name, fromStop: oItem.stop, toStop: hub, line: oLine, directionId: oShape.directionId, headsign: oShape.headsign, points: leg1Pts, distanceMeters: len1, durationSeconds: initialWait + r1, waitSeconds: initialWait, scheduledDeparture: dep1, scheduledArrival: arr1, departureTimeLabel: TimeFormatterUtil.hhmm(dep1, calendar: calendar), stopCount: tIdx - boardIdx, isMetroStatic: oLine.isMetro, hasDeviation: dev1, deviationSummary: deviations?.byRoute[oLine.routeId]?.shortReason),
                             ]
                             if xferWalkSec > 0 {
                                 legs.append(
@@ -850,7 +860,7 @@ public actor TripPlannerService {
                                 )
                             }
                             legs.append(
-                                TripLeg(type: .transit, fromName: hub2.name, toName: dItem.stop.name, fromStop: hub2, toStop: dItem.stop, line: dLine, directionId: dShape.directionId, headsign: dShape.headsign, points: leg2Pts, distanceMeters: len2, durationSeconds: r2 + transferWait, waitSeconds: transferWait, scheduledDeparture: dep2, scheduledArrival: arr2, departureTimeLabel: TimeFormatterUtil.hhmm(dep2), stopCount: alightIdx - matchedHub2.idx, isMetroStatic: dLine.isMetro, hasDeviation: dev2, deviationSummary: deviations?.byRoute[dLine.routeId]?.shortReason)
+                                TripLeg(type: .transit, fromName: hub2.name, toName: dItem.stop.name, fromStop: hub2, toStop: dItem.stop, line: dLine, directionId: dShape.directionId, headsign: dShape.headsign, points: leg2Pts, distanceMeters: len2, durationSeconds: r2 + transferWait, waitSeconds: transferWait, scheduledDeparture: dep2, scheduledArrival: arr2, departureTimeLabel: TimeFormatterUtil.hhmm(dep2, calendar: calendar), stopCount: alightIdx - matchedHub2.idx, isMetroStatic: dLine.isMetro, hasDeviation: dev2, deviationSummary: deviations?.byRoute[dLine.routeId]?.shortReason)
                             )
                             legs.append(
                                 TripLeg(type: .walk, fromName: dItem.stop.name, toName: destinationName, fromStop: dItem.stop, points: [dItem.stop.coordinate, destination], distanceMeters: road2, durationSeconds: w2)

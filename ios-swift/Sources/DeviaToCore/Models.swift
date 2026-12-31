@@ -705,7 +705,7 @@ public struct StopArrival: Sendable, Codable, Equatable, Hashable {
         self.isRealtime = isRealtime
     }
 
-    public func date(relativeTo reference: Date, calendar: Calendar = .current) -> Date? {
+    public func date(relativeTo reference: Date, calendar: Calendar = TimeFormatterUtil.turinCalendar) -> Date? {
         let parts = orario.split(separator: ":")
         guard parts.count >= 2 else { return nil }
         let hourDigits = parts[0].prefix(while: \.isNumber)
@@ -731,12 +731,12 @@ public struct StopArrival: Sendable, Codable, Equatable, Hashable {
         return target
     }
 
-    public func minutesFrom(_ reference: Date, calendar: Calendar = .current) -> Int? {
+    public func minutesFrom(_ reference: Date, calendar: Calendar = TimeFormatterUtil.turinCalendar) -> Int? {
         guard let target = date(relativeTo: reference, calendar: calendar) else { return nil }
         return Int(floor(target.timeIntervalSince(reference) / 60.0))
     }
 
-    public func etaLabel(from reference: Date, calendar: Calendar = .current) -> String {
+    public func etaLabel(from reference: Date, calendar: Calendar = TimeFormatterUtil.turinCalendar) -> String {
         guard let mins = minutesFrom(reference, calendar: calendar) else { return orario }
         if mins <= 0 { return "Adesso" }
         if mins == 1 { return "1 min" }
