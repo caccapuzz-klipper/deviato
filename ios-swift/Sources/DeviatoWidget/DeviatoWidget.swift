@@ -13,7 +13,11 @@ struct DeviatoWidgetEntry: TimelineEntry {
     let isConfigured: Bool
 }
 
-struct DeviatoWidgetProvider: TimelineProvider {
+private struct SendableTimelineCompletion: @unchecked Sendable {
+    let call: (Timeline<DeviatoWidgetEntry>) -> Void
+}
+
+struct DeviatoWidgetProvider: TimelineProvider, Sendable {
     private let liveClient = GTTLiveClient()
 
     func placeholder(in context: Context) -> DeviatoWidgetEntry {
@@ -40,11 +44,12 @@ struct DeviatoWidgetProvider: TimelineProvider {
             return
         }
         let palina = (target.code?.isEmpty == false ? target.code : nil) ?? target.id
-        nonisolated(unsafe) let finish = completion
+        let client = liveClient
+        let finish = SendableTimelineCompletion(call: completion)
 
         Task {
             var finalPayload = target
-            if let response = try? await liveClient.fetchStopArrivals(stopCode: palina, stopId: target.id) {
+            if let response = try? await client.fetchStopArrivals(stopCode: palina, stopId: target.id) {
                 let now = Date()
                 let existingByLine = Dictionary(
                     target.arrivals.map { (RouteKeyNormalizer.normalize($0.line), $0) },
@@ -58,7 +63,7 @@ struct DeviatoWidgetProvider: TimelineProvider {
                     return WidgetArrivalItem(
                         line: lineArr.linea,
                         direction: lineArr.direzioneBreve ?? lineArr.direzione,
-                        eta: next.etaLabel(from: now),
+                        eta: next.etaLabel(from: now, calendar: TimeFormatterUtil.turinCalendar),
                         orario: next.orario,
                         isRealtime: isMetro ? false : next.isRealtime,
                         colorHex: prior?.colorHex,
@@ -79,7 +84,7 @@ struct DeviatoWidgetProvider: TimelineProvider {
 
             let nextRefresh = Calendar.current.date(byAdding: .minute, value: 5, to: .now) ?? .now
             let entry = DeviatoWidgetEntry(date: .now, stop: finalPayload, isConfigured: true)
-            finish(Timeline(entries: [entry], policy: .after(nextRefresh)))
+            finish.call(Timeline(entries: [entry], policy: .after(nextRefresh)))
         }
     }
 
