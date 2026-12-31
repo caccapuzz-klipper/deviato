@@ -90,6 +90,12 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
 
     // MARK: - Stop Arrivals (JSON)
 
+    private static var turinCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Europe/Rome") ?? TimeZone(secondsFromGMT: 3600)!
+        return cal
+    }
+
     public func fetchStopArrivals(stopCode: String, stopId: String? = nil) async throws -> StopArrivalsResponse {
         let clean = stopCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let encoded = clean.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clean
@@ -101,14 +107,15 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         request.setValue(GTTConfig.userAgent, forHTTPHeaderField: "User-Agent")
 
         let (data, _) = try await session.data(for: request)
-        return Self.parseStopArrivalsJSON(data, stopCode: clean, stopId: stopId, now: Date())
+        return Self.parseStopArrivalsJSON(data, stopCode: clean, stopId: stopId, now: Date(), calendar: Self.turinCalendar)
     }
 
     public static func parseStopArrivalsJSON(
         _ data: Data,
         stopCode: String,
         stopId: String? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        calendar: Calendar = .current
     ) -> StopArrivalsResponse {
         guard let text = String(data: data, encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -158,7 +165,7 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
             var seenRT = Set<String>()
             var keptRT: [(orario: String, date: Date?)] = []
             for rt in rtTimes where seenRT.insert(rt).inserted {
-                let d = StopArrival(orario: rt, isRealtime: true).date(relativeTo: now)
+                let d = StopArrival(orario: rt, isRealtime: true).date(relativeTo: now, calendar: calendar)
                 if let d, d < rtPastCutoff { continue }
                 keptRT.append((rt, d))
             }
@@ -166,7 +173,7 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
             var seenPR = Set<String>()
             var keptPR: [(orario: String, date: Date?)] = []
             for pr in prTimes where seenPR.insert(pr).inserted {
-                let d = StopArrival(orario: pr, isRealtime: false).date(relativeTo: now)
+                let d = StopArrival(orario: pr, isRealtime: false).date(relativeTo: now, calendar: calendar)
                 if let d, d < prPastCutoff { continue }
                 keptPR.append((pr, d))
             }
@@ -224,8 +231,8 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
             }
 
             arrivals.sort { lhs, rhs in
-                let dl = lhs.date(relativeTo: now) ?? .distantFuture
-                let dr = rhs.date(relativeTo: now) ?? .distantFuture
+                let dl = lhs.date(relativeTo: now, calendar: calendar) ?? .distantFuture
+                let dr = rhs.date(relativeTo: now, calendar: calendar) ?? .distantFuture
                 if dl != dr { return dl < dr }
                 if lhs.isRealtime != rhs.isRealtime { return lhs.isRealtime }
                 return lhs.orario < rhs.orario

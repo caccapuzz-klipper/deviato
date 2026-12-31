@@ -593,6 +593,7 @@ public struct RaptorRouter: Sendable {
 
         var collectedOptions: [ScoredOption] = []
         let minTransferSec = GTTConfig.minTransferMinutes * 60
+        let destSlackSec = avoidDeviations ? 900 : 600
 
         for k in 1...maxRounds {
             var queue: [Int: Int] = [:] // patternIdx -> earliest stopPos
@@ -608,6 +609,7 @@ public struct RaptorRouter: Sendable {
                 }
             }
             markedStops.removeAll()
+            var destCandidates: [(stopIdx: Int, label: Label)] = []
 
             for (pIdx, startPos) in queue.sorted(by: { $0.key < $1.key }) {
                 let pattern = timetable.patterns[pIdx]
@@ -625,26 +627,18 @@ public struct RaptorRouter: Sendable {
                     let stopId = timetable.stops[sIdx].id
                     let stopBlocked = deviations?.isStopBlocked(routeId: pattern.routeId, stopId: stopId) ?? false
 
-                    // 1. Alight from active trip if it improves this round AND beats best transit arrival
-                    //    (or ties within 10 min on destinations so 2-transfer / low-walk options survive).
+                    // 1. Alight from active trip:
+                    //    - For destination stops, capture every pattern arriving within destSlackSec
+                    //      so corridor siblings (59 / 59/) and non-deviated alternatives survive.
+                    //    - For RAPTOR state propagation, keep standard earliest-arrival pruning.
                     if let tIdx = activeTripIdx, !stopBlocked, pos > activeBoardPos {
                         let trip = pattern.trips[tIdx]
                         let stopSkipped = realtime?.isStopSkipped(pattern: pattern, trip: trip, stopId: stopId) ?? false
                         if !stopSkipped && pos < trip.arrivalMinutes.count {
                             let delay = realtime?.delaySeconds(for: pattern, trip: trip, stopId: stopId)
                             let arrSec = trip.arrivalMinutes[pos] * 60 + (delay ?? 0)
-                            let isDest = destEgress[sIdx] != nil
-                            let improvesRound = arrSec < roundTransitArrival[k][sIdx]
-                            let improvesGlobal = arrSec < bestTransitArrival[sIdx] || (isDest && arrSec <= bestTransitArrival[sIdx] + 600)
-                            if arrSec >= activeBoardSec && improvesRound && improvesGlobal {
-                                roundTransitArrival[k][sIdx] = arrSec
-                                if arrSec < bestTransitArrival[sIdx] {
-                                    bestTransitArrival[sIdx] = arrSec
-                                }
-                                if arrSec < earliestAnyArrival[sIdx] {
-                                    earliestAnyArrival[sIdx] = arrSec
-                                }
-                                transitLabels[k][sIdx] = Label(
+                            if arrSec >= activeBoardSec {
+                                let label = Label(
                                     arrivalSec: arrSec,
                                     prevStopIdx: pattern.stopIndices[activeBoardPos],
                                     prevRound: k - 1,
@@ -659,7 +653,18 @@ public struct RaptorRouter: Sendable {
                                     delaySec: activeBoardDelaySec ?? delay,
                                     isRealtime: !pattern.isMetro && (activeBoardIsRt || delay != nil)
                                 )
-                                markedStops.insert(sIdx)
+                                if destEgress[sIdx] != nil && arrSec <= bestTransitArrival[sIdx] + destSlackSec {
+                                    destCandidates.append((stopIdx: sIdx, label: label))
+                                }
+                                if arrSec < roundTransitArrival[k][sIdx] && arrSec < bestTransitArrival[sIdx] {
+                                    roundTransitArrival[k][sIdx] = arrSec
+                                    bestTransitArrival[sIdx] = arrSec
+                                    if arrSec < earliestAnyArrival[sIdx] {
+                                        earliestAnyArrival[sIdx] = arrSec
+                                    }
+                                    transitLabels[k][sIdx] = label
+                                    markedStops.insert(sIdx)
+                                }
                             }
                         }
                     }
@@ -711,33 +716,32 @@ public struct RaptorRouter: Sendable {
                 }
             }
 
-            // Capture destinations reached in round k before expanding transfer footpaths.
-            for (destStopIdx, egress) in destEgress {
-                if transitLabels[k][destStopIdx] != nil {
-                    if let option = reconstructOption(
-                        round: k,
-                        destStopIdx: destStopIdx,
-                        egress: egress,
-                        origin: origin,
-                        originName: originName,
-                        destination: destination,
-                        destinationName: destinationName,
-                        startSec: startSec,
-                        queryBaseSec: queryBaseSec,
-                        timeMode: timeMode,
-                        serviceDate: serviceDate,
-                        startOfDay: startOfDay,
-                        dayMask: dayMask,
-                        transitLabels: transitLabels,
-                        walkLabels: walkLabels,
-                        timetable: timetable,
-                        deviations: deviations,
-                        preferLessWalking: preferLessWalking,
-                        avoidDeviations: avoidDeviations,
-                        calendar: calendar
-                    ) {
-                        collectedOptions.append(option)
-                    }
+            // Capture all destination candidates reached in round k before expanding footpaths.
+            for cand in destCandidates {
+                guard let egress = destEgress[cand.stopIdx] else { continue }
+                if let option = reconstructOption(
+                    finalLabel: cand.label,
+                    destStopIdx: cand.stopIdx,
+                    egress: egress,
+                    origin: origin,
+                    originName: originName,
+                    destination: destination,
+                    destinationName: destinationName,
+                    startSec: startSec,
+                    queryBaseSec: queryBaseSec,
+                    timeMode: timeMode,
+                    serviceDate: serviceDate,
+                    startOfDay: startOfDay,
+                    dayMask: dayMask,
+                    transitLabels: transitLabels,
+                    walkLabels: walkLabels,
+                    timetable: timetable,
+                    deviations: deviations,
+                    preferLessWalking: preferLessWalking,
+                    avoidDeviations: avoidDeviations,
+                    calendar: calendar
+                ) {
+                    collectedOptions.append(option)
                 }
             }
 
@@ -885,7 +889,7 @@ public struct RaptorRouter: Sendable {
     }
 
     private func reconstructOption(
-        round: Int,
+        finalLabel: Label,
         destStopIdx: Int,
         egress: (walkMeters: Double, walkSec: Int),
         origin: GeoCoordinate,
@@ -906,10 +910,10 @@ public struct RaptorRouter: Sendable {
         avoidDeviations: Bool,
         calendar: Calendar
     ) -> ScoredOption? {
-        var chain: [(stopIdx: Int, label: Label)] = []
-        var curRound = round
-        var curStop: Int? = destStopIdx
-        var curIsWalk = false
+        var chain: [(stopIdx: Int, label: Label)] = [(stopIdx: destStopIdx, label: finalLabel)]
+        var curRound = finalLabel.prevRound
+        var curStop: Int? = finalLabel.prevStopIdx
+        var curIsWalk = finalLabel.prevWasWalk
         var safety = 0
 
         while let sIdx = curStop, safety < 16 {

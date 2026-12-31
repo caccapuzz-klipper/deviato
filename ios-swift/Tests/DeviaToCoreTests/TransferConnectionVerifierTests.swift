@@ -221,7 +221,7 @@ final class TransferConnectionVerifierTests: XCTestCase {
           }
         ]
         """
-        let nightParsed = GTTLiveClient.parseStopArrivalsJSON(Data(nightJSON.utf8), stopCode: "39", now: nightNow)
+        let nightParsed = GTTLiveClient.parseStopArrivalsJSON(Data(nightJSON.utf8), stopCode: "39", now: nightNow, calendar: cal)
         XCTAssertEqual(nightParsed.lines.first?.passaggi.map(\.orario), ["23:51", "00:24"])
         XCTAssertEqual(nightParsed.lines.first?.passaggi.map(\.isRealtime), [true, true])
 
@@ -240,7 +240,7 @@ final class TransferConnectionVerifierTests: XCTestCase {
           }
         ]
         """
-        let dayParsed = GTTLiveClient.parseStopArrivalsJSON(Data(dayJSON.utf8), stopCode: "40", now: dayNow)
+        let dayParsed = GTTLiveClient.parseStopArrivalsJSON(Data(dayJSON.utf8), stopCode: "40", now: dayNow, calendar: cal)
         XCTAssertEqual(
             dayParsed.lines.first?.passaggi.map(\.orario),
             ["19:44", "19:47", "19:53", "19:59", "20:09", "20:19", "20:31"]
@@ -369,7 +369,7 @@ final class TransferConnectionVerifierTests: XCTestCase {
           }
         ]
         """
-        let response = GTTLiveClient.parseStopArrivalsJSON(Data(json.utf8), stopCode: "40", now: ref)
+        let response = GTTLiveClient.parseStopArrivalsJSON(Data(json.utf8), stopCode: "40", now: ref, calendar: cal)
         let times = response.lines.first?.passaggi.map(\.orario) ?? []
         XCTAssertEqual(times, ["23:55", "00:05", "00:15D"])
     }
