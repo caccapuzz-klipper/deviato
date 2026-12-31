@@ -46,10 +46,8 @@ public struct DepartureScheduleService: Sendable {
             ?? line.longName
             ?? line.shortName
 
-        let reports = selectedShape.map { lineStatus?.reports(forShapeId: $0.shapeId, at: referenceDate) ?? [] }
-            ?? (lineStatus?.activeReports(at: referenceDate) ?? [])
-        let skippedStopIds = selectedShape.map { lineStatus?.skippedStopIds(forShapeId: $0.shapeId, at: referenceDate) ?? [] }
-            ?? (lineStatus?.allSkippedStopIds ?? [])
+        let reports = lineStatus?.ongoingReports(forShapeId: selectedShape?.shapeId, at: referenceDate) ?? []
+        let skippedStopIds = lineStatus?.ongoingSkippedStopIds(forShapeId: selectedShape?.shapeId, at: referenceDate) ?? []
 
         var gtfsRuns: [ScheduledDepartureRun] = []
         if let timetable = await repository.loadTimetable() {

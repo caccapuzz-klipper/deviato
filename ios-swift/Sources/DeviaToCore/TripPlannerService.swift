@@ -195,8 +195,8 @@ public actor TripPlannerService {
             if let status = try? await repository.loadLineStatus(line: line) {
                 let targetShape = leg.directionId.flatMap { status.mainShape(directionId: $0) }
                     ?? leg.directionId.flatMap { dir in shapes.first(where: { $0.directionId == dir }) }
-                let scopedReports = status.reports(forShapeId: targetShape?.shapeId, at: date)
-                let skippedSet = status.skippedStopIds(forShapeId: targetShape?.shapeId, at: date)
+                let scopedReports = status.ongoingReports(forShapeId: targetShape?.shapeId, at: date)
+                let skippedSet = status.ongoingSkippedStopIds(forShapeId: targetShape?.shapeId, at: date)
 
                 if !scopedReports.isEmpty {
                     legDev = true

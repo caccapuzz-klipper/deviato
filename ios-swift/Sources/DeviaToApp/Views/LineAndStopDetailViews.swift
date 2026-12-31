@@ -93,8 +93,7 @@ struct LineDetailContentView: View {
     }
 
     private func skippedIdsForActiveDirection(_ status: LineStatus) -> Set<String> {
-        guard let shapeId = activeShape?.shapeId else { return status.allSkippedStopIds }
-        return status.skippedStopIds(forShapeId: shapeId)
+        status.ongoingSkippedStopIds(forShapeId: activeShape?.shapeId)
     }
 
     var body: some View {

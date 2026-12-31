@@ -427,6 +427,17 @@ public struct LineStatus: Sendable, Equatable {
         reports(forShapeId: shapeId, at: now).reduce(into: Set<String>()) { $0.formUnion($1.skippedStopIds) }
     }
 
+    /// Reports strictly in effect at `now` (`validFrom <= now && validUntil >= now`),
+    /// excluding both expired and future-scheduled notices (used for trip planning & live stop skipping).
+    public func ongoingReports(forShapeId shapeId: String? = nil, at now: Date = Date()) -> [LineDeviationReport] {
+        reports(forShapeId: shapeId, at: now).filter { ($0.notice.validFrom ?? .distantPast) <= now }
+    }
+
+    /// Skipped stop IDs strictly in effect at `now` (excludes future-scheduled deviations).
+    public func ongoingSkippedStopIds(forShapeId shapeId: String? = nil, at now: Date = Date()) -> Set<String> {
+        ongoingReports(forShapeId: shapeId, at: now).reduce(into: Set<String>()) { $0.formUnion($1.skippedStopIds) }
+    }
+
     public func mainShape(directionId: Int) -> RouteShape? {
         shapes
             .filter { $0.directionId == directionId }
