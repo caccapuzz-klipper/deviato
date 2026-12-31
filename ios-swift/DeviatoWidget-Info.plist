@@ -6,6 +6,8 @@
     <string>DeviaTo Widget</string>
     <key>CFBundleExecutable</key>
     <string>DeviatoWidget</string>
+    <key>CFBundleIdentifier</key>
+    <string>it.caccapuzz.deviato.DeviatoWidget</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
