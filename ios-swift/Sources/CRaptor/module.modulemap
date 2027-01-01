@@ -1,0 +1,4 @@
+module CRaptor [system] {
+    header "deviato_raptor.h"
+    export *
+}

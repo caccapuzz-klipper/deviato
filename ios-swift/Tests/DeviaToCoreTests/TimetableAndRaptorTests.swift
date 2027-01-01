@@ -565,4 +565,38 @@ final class TimetableAndRaptorTests: XCTestCase {
         let pruned = RaptorRouter().pruneDominatedOptions([slowTwoXfer, oneXfer])
         XCTAssertEqual(pruned.map(\.id), ["one-xfer"])
     }
+
+    func testRustRaptorEngineIsActiveAndParsesGzipTimetable() throws {
+        XCTAssertTrue(RustRaptorEngine.version.hasPrefix("deviato-raptor/"))
+        let json = """
+        {
+          "stops": [
+            ["S0", "1", "Start", 45.080, 7.660, 0],
+            ["S1", "2", "End", 45.050, 7.660, 0]
+          ],
+          "patterns": [
+            {
+              "id": "p4",
+              "r": "4U",
+              "sn": "4",
+              "d": 0,
+              "h": "End",
+              "s": [0, 1],
+              "t": [["t4_1", 7, 485, [0, 10], [0, 10]]]
+            }
+          ],
+          "footpaths": [[], []]
+        }
+        """
+        let bundle = try TimetableBundle.fromJSONData(Data(json.utf8), calendar: cetCalendar)
+        XCTAssertNotNil(bundle.rustHandle)
+        let res = RaptorRouter().plan(
+            from: bundle.stops[0].coordinate,
+            to: bundle.stops[1].coordinate,
+            at: makeDate(hour: 8, minute: 0),
+            timetable: bundle,
+            calendar: cetCalendar
+        )
+        XCTAssertEqual(res.first?.transitLegs.first?.line?.shortName, "4")
+    }
 }

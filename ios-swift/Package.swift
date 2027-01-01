@@ -1,5 +1,9 @@
 // swift-tools-version: 6.0
+import Foundation
 import PackageDescription
+
+let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().path
+let rustLibDir = "\(packageDir)/RustRaptor/target/release"
 
 let package = Package(
     name: "DeviaTo",
@@ -22,12 +26,17 @@ let package = Package(
             name: "CZlib",
             path: "Sources/CZlib"
         ),
+        .systemLibrary(
+            name: "CRaptor",
+            path: "Sources/CRaptor"
+        ),
         .target(
             name: "DeviaToCore",
-            dependencies: ["CZlib"],
+            dependencies: ["CZlib", "CRaptor"],
             path: "Sources/DeviaToCore",
             linkerSettings: [
                 .linkedFramework("ActivityKit", .when(platforms: [.iOS])),
+                .unsafeFlags(["-L\(rustLibDir)", "-ldeviato_raptor"]),
             ]
         ),
         .target(

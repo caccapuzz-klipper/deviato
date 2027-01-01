@@ -26,8 +26,30 @@ jobs:
           swift --version
           xcodebuild -version
 
+      - name: Setup Rust toolchain (host + aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+          components: clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ios-swift/RustRaptor
+
+      - name: Test & clippy Rust RAPTOR engine
+        run: |
+          cargo test --manifest-path RustRaptor/Cargo.toml
+          cargo clippy --manifest-path RustRaptor/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build Rust static library (host macOS for swift test)
+        run: cargo build --release --manifest-path RustRaptor/Cargo.toml
+
       - name: Run DeviaToCore unit tests
         run: swift test
+
+      - name: Build Rust static library (iOS arm64)
+        run: cargo build --release --target aarch64-apple-ios --manifest-path RustRaptor/Cargo.toml
 
       - name: Install XcodeGen
         run: |
@@ -64,6 +86,7 @@ jobs:
           test -f "$APP_PATH/AppIcon.png"
           test -f "$APP_PATH/DeviaToLogo.png"
           test -d "$APP_PATH/PlugIns/DeviatoWidget.appex"
+          nm -gU "$APP_PATH/Frameworks/DeviaToCore.framework/DeviaToCore" | grep -q "deviato_raptor_plan"
           /usr/libexec/PlistBuddy -c "Print :UILaunchScreen" "$APP_PATH/Info.plist" >/dev/null
           /usr/libexec/PlistBuddy -c "Print :NSCameraUsageDescription" "$APP_PATH/Info.plist" >/dev/null
           /usr/libexec/PlistBuddy -c "Print :NSLocationWhenInUseUsageDescription" "$APP_PATH/Info.plist" >/dev/null

@@ -1,0 +1,318 @@
+pub mod ffi;
+pub mod model;
+pub mod raptor;
+pub mod timetable;
+
+#[cfg(test)]
+mod tests {
+    use crate::ffi::{
+        deviato_raptor_free_bytes, deviato_raptor_free_timetable, deviato_raptor_load_timetable,
+        deviato_raptor_plan, deviato_raptor_version,
+    };
+    use crate::model::{DeviationsInput, PlanRequest, QueryTimeMode, RealtimeInput};
+    use crate::raptor::plan_trips;
+    use crate::timetable::Timetable;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::collections::HashMap;
+    use std::ffi::CStr;
+    use std::io::Write;
+
+    fn base_request(query_sec: i32, day_mask: u8, day_offset: Option<i32>) -> PlanRequest {
+        PlanRequest {
+            origin_lat: 45.080,
+            origin_lon: 7.660,
+            origin_name: "Origine".to_string(),
+            dest_lat: 45.050,
+            dest_lon: 7.660,
+            dest_name: "Destinazione".to_string(),
+            query_sec,
+            start_of_day_unix: 1_767_222_000,
+            day_mask,
+            day_offset,
+            yesterday_start_of_day_unix: None,
+            yesterday_day_mask: None,
+            yesterday_day_offset: None,
+            time_mode: QueryTimeMode::DepartNow,
+            prefer_less_walking: false,
+            avoid_deviations: false,
+            max_transfers: 2,
+            realtime: None,
+            deviations: None,
+        }
+    }
+
+    #[test]
+    fn test_gzip_load_and_14day_bitmask() {
+        let json = r#"{
+          "v": 1,
+          "calStart": "2026-12-29",
+          "stops": [
+            ["S0", "1", "Start", 45.080, 7.660, 0],
+            ["S1", "2", "End", 45.050, 7.660, 0]
+          ],
+          "patterns": [{
+            "id": "p68",
+            "r": "68U",
+            "sn": "68",
+            "d": 0,
+            "h": "End",
+            "s": [0, 1],
+            "t": [["t_only_jan1", 1, 485, [0, 10], [0, 10], 8]]
+          }],
+          "footpaths": [[], []]
+        }"#;
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(json.as_bytes()).unwrap();
+        let gz = enc.finish().unwrap();
+
+        let tt = Timetable::from_bytes(&gz).expect("must decode gzip timetable");
+        assert_eq!(tt.stops.len(), 2);
+        assert_eq!(tt.trips.len(), 1);
+
+        // Day offset 1 (Dec 30): bit 3 (8) is NOT set -> must not run despite weekday mask 1.
+        let req_dec30 = base_request(8 * 3600, 1, Some(1));
+        assert!(plan_trips(&tt, &req_dec30).is_empty());
+
+        // Day offset 3 (Jan 1): bit 3 (8) IS set -> must run.
+        let req_jan1 = base_request(8 * 3600, 1, Some(3));
+        let res = plan_trips(&tt, &req_jan1);
+        assert_eq!(res.len(), 1);
+        assert_eq!(
+            res[0].legs.iter().find(|l| l.leg_type == "transit").unwrap().departure_time_label.as_deref(),
+            Some("08:05")
+        );
+    }
+
+    #[test]
+    fn test_realtime_delay_cancel_and_metro_exclusion() {
+        let json = r#"{
+          "stops": [
+            ["S0", "1", "Start", 45.070, 7.680, 0],
+            ["S1", "2", "End", 45.050, 7.680, 0],
+            ["M0", "M1", "MetroA", 45.070, 7.680, 1],
+            ["M1", "M2", "MetroB", 45.050, 7.680, 1]
+          ],
+          "patterns": [
+            {
+              "r": "15U", "sn": "15", "d": 0, "h": "End", "s": [0, 1],
+              "t": [
+                ["t_cancel", 7, 485, [0, 10], [0, 10]],
+                ["t_delay", 7, 490, [0, 10], [0, 10]]
+              ]
+            },
+            {
+              "r": "METROU", "sn": "M1", "rt": 1, "d": 0, "h": "Bengasi", "s": [2, 3],
+              "t": [["m_static", 7, 492, [0, 6], [0, 6]]]
+            }
+          ],
+          "footpaths": [[], [], [], []]
+        }"#;
+
+        let tt = Timetable::from_bytes(json.as_bytes()).unwrap();
+        let mut delays = HashMap::new();
+        delays.insert("t_delay".to_string(), 180);
+        delays.insert("m_static".to_string(), 600); // Must be ignored for Metro!
+
+        let mut req = base_request(8 * 3600, 1, None);
+        req.origin_lat = 45.070;
+        req.origin_lon = 7.680;
+        req.dest_lat = 45.050;
+        req.dest_lon = 7.680;
+        req.realtime = Some(RealtimeInput {
+            trip_delays_sec: delays,
+            stop_delays_by_trip: HashMap::new(),
+            skipped_stops_by_trip: HashMap::new(),
+            cancelled_trip_ids: vec!["t_cancel".to_string(), "m_static".to_string()],
+        });
+
+        let res = plan_trips(&tt, &req);
+        let bus = res.iter().find(|o| {
+            o.legs.iter().any(|l| l.line.as_ref().is_some_and(|ln| ln.short_name == "15"))
+        });
+        let bus_leg = bus.unwrap().legs.iter().find(|l| l.leg_type == "transit").unwrap();
+        assert_eq!(bus_leg.departure_time_label.as_deref(), Some("08:13"));
+        assert!(bus_leg.is_realtime);
+
+        let metro = res.iter().find(|o| {
+            o.legs.iter().any(|l| l.line.as_ref().is_some_and(|ln| ln.short_name == "M1"))
+        });
+        let metro_leg = metro.unwrap().legs.iter().find(|l| l.leg_type == "transit").unwrap();
+        assert_eq!(metro_leg.departure_time_label.as_deref(), Some("08:12"));
+        assert!(metro_leg.is_metro_static);
+        assert!(!metro_leg.is_realtime);
+    }
+
+    #[test]
+    fn test_corridor_grouping_and_avoid_deviations() {
+        let json = r#"{
+          "stops": [
+            ["C0", "1", "Start", 45.080, 7.660, 0],
+            ["C1", "2", "End", 45.050, 7.660, 0],
+            ["C2", "3", "StartAlt", 45.0804, 7.6604, 0]
+          ],
+          "patterns": [
+            {"r": "59U", "sn": "59", "d": 0, "h": "End", "s": [0, 1], "t": [["t59", 7, 485, [0, 10], [0, 10]]]},
+            {"r": "59BU", "sn": "59/", "d": 0, "h": "End", "s": [0, 1], "t": [["t59b", 7, 486, [0, 10], [0, 10]]]},
+            {"r": "11U", "sn": "11", "d": 0, "h": "End", "s": [2, 1], "t": [["t11", 7, 485, [0, 14], [0, 14]]]}
+          ],
+          "footpaths": [[], [], []]
+        }"#;
+        let tt = Timetable::from_bytes(json.as_bytes()).unwrap();
+        let mut active_routes = HashMap::new();
+        active_routes.insert("59U".to_string(), Some("Lavori".to_string()));
+        active_routes.insert("59BU".to_string(), Some("Lavori".to_string()));
+
+        let mut req = base_request(8 * 3600, 1, None);
+        req.avoid_deviations = true;
+        req.deviations = Some(DeviationsInput {
+            active_routes,
+            blocked_stops_by_route: HashMap::new(),
+        });
+
+        let res = plan_trips(&tt, &req);
+        assert_eq!(
+            res[0].legs.iter().find(|l| l.leg_type == "transit").unwrap().line.as_ref().unwrap().short_name,
+            "11"
+        );
+        let corridor = res
+            .iter()
+            .find(|o| o.legs.iter().any(|l| l.line.as_ref().is_some_and(|ln| ln.short_name == "59" || ln.short_name == "59/")))
+            .unwrap();
+        let c_leg = corridor.legs.iter().find(|l| l.leg_type == "transit").unwrap();
+        assert_eq!(c_leg.alternative_lines.len(), 2);
+    }
+
+    #[test]
+    fn test_ffi_roundtrip_and_midnight_wraparound() {
+        let json = r#"{
+          "stops": [
+            ["N0", "1", "Porta Nuova", 45.0628, 7.6789, 0],
+            ["N1", "2", "Lingotto", 45.0360, 7.6650, 0]
+          ],
+          "patterns": [{
+            "r": "N4U", "sn": "N4", "d": 0, "h": "Lingotto", "s": [0, 1],
+            "t": [["n4_tue", 1, 1470, [0, 15], [0, 15]]]
+          }],
+          "footpaths": [[], []]
+        }"#;
+
+        // SAFETY: passing valid static slice and matching free functions.
+        unsafe {
+            let ver = CStr::from_ptr(deviato_raptor_version()).to_str().unwrap();
+            assert!(ver.starts_with("deviato-raptor/"));
+
+            let handle = deviato_raptor_load_timetable(json.as_ptr(), json.len());
+            assert!(!handle.is_null());
+
+            let mut req = base_request(25 * 60, 4, None); // Sunday morning 00:25, yesterday was weekday (1)
+            req.origin_lat = 45.0628;
+            req.origin_lon = 7.6789;
+            req.dest_lat = 45.0360;
+            req.dest_lon = 7.6650;
+            req.yesterday_start_of_day_unix = Some(1_767_222_000 - 86_400);
+            req.yesterday_day_mask = Some(1);
+
+            let req_bytes = serde_json::to_vec(&req).unwrap();
+            let mut out_len = 0usize;
+            let out_ptr = deviato_raptor_plan(handle, req_bytes.as_ptr(), req_bytes.len(), &mut out_len);
+            assert!(!out_ptr.is_null());
+            assert!(out_len > 0);
+
+            let out_slice = std::slice::from_raw_parts(out_ptr, out_len);
+            let out_str = std::str::from_utf8(out_slice).unwrap();
+            assert!(out_str.contains("00:30"));
+
+            deviato_raptor_free_bytes(out_ptr, out_len);
+            deviato_raptor_free_timetable(handle);
+        }
+    }
+
+    #[test]
+    fn test_arrive_by_and_no_double_walk_footpaths() {
+        let arrive_json = r#"{
+          "stops": [
+            ["A0", "1", "Start", 45.080, 7.660, 0],
+            ["A1", "2", "End", 45.050, 7.660, 0]
+          ],
+          "patterns": [{
+            "r": "4U", "sn": "4", "d": 0, "h": "End", "s": [0, 1],
+            "t": [
+              ["early", 7, 480, [0, 15], [0, 15]],
+              ["ideal", 7, 520, [0, 15], [0, 15]],
+              ["late",  7, 530, [0, 15], [0, 15]]
+            ]
+          }],
+          "footpaths": [[], []]
+        }"#;
+        let tt = Timetable::from_bytes(arrive_json.as_bytes()).unwrap();
+        let mut req = base_request(9 * 3600, 1, None);
+        req.time_mode = QueryTimeMode::ArriveBy;
+        let opts = plan_trips(&tt, &req);
+        let best = opts.iter().find(|o| o.legs.iter().any(|l| l.leg_type == "transit")).unwrap();
+        assert_eq!(
+            best.legs.iter().find(|l| l.leg_type == "transit").unwrap().departure_time_label.as_deref(),
+            Some("08:40")
+        );
+
+        let double_walk_json = r#"{
+          "stops": [
+            ["S0", "1", "O", 45.080, 7.660, 0],
+            ["S1", "2", "H1", 45.070, 7.670, 0],
+            ["S2", "3", "H2", 45.0705, 7.672, 0],
+            ["S3", "4", "H3", 45.0710, 7.674, 0],
+            ["S4", "5", "D", 45.040, 7.670, 0]
+          ],
+          "patterns": [
+            {"r": "A", "sn": "A", "d": 0, "h": "H1", "s": [0, 1], "t": [["tA", 7, 485, [0, 5], [0, 5]]]},
+            {"r": "B", "sn": "B", "d": 0, "h": "D", "s": [3, 4], "t": [["tB", 7, 500, [0, 15], [0, 15]]]}
+          ],
+          "footpaths": [
+            [],
+            [[2, 180, 200.0]],
+            [[3, 180, 200.0]],
+            [],
+            []
+          ]
+        }"#;
+        let tt_dw = Timetable::from_bytes(double_walk_json.as_bytes()).unwrap();
+        let mut req_dw = base_request(8 * 3600, 1, None);
+        req_dw.dest_lat = 45.040;
+        req_dw.dest_lon = 7.670;
+        assert!(plan_trips(&tt_dw, &req_dw).is_empty());
+    }
+
+    #[test]
+    fn test_benchmark_real_orari_if_present() {
+        let Ok(path) = std::env::var("DEVIATO_BENCH_ORARI") else {
+            return;
+        };
+        let gz = std::fs::read(&path).expect("failed to read DEVIATO_BENCH_ORARI");
+        let t0 = std::time::Instant::now();
+        let tt = Timetable::from_bytes(&gz).expect("failed to parse real orari.bin.gz");
+        let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut req = base_request(14 * 3600, 1, None);
+        // Turin Porta Susa -> Politecnico area
+        req.origin_lat = 45.0715;
+        req.origin_lon = 7.6656;
+        req.dest_lat = 45.0623;
+        req.dest_lon = 7.6624;
+
+        let q0 = std::time::Instant::now();
+        let opts = plan_trips(&tt, &req);
+        let query_ms = q0.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "BENCH stops={} patterns={} trips={} load_ms={:.2}ms query_ms={:.2}ms options={}",
+            tt.stops.len(),
+            tt.patterns.len(),
+            tt.trips.len(),
+            load_ms,
+            query_ms,
+            opts.len()
+        );
+        assert!(!opts.is_empty());
+    }
+}

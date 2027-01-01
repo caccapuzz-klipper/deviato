@@ -1,0 +1,1408 @@
+use crate::model::{
+    format_minutes_of_day, haversine_meters, normalize_route_key, DeviationsInput, OutputLeg,
+    OutputLine, OutputOption, OutputStop, OutputUpcomingDeparture, PlanRequest, QueryTimeMode,
+    RealtimeInput, AVOID_DEVIATIONS_PENALTY_MIN, DEFAULT_WALK_RADIUS_METERS,
+    DEVIATION_BASE_PENALTY_MIN, MAX_TRANSFERS, METRO_ACCESS_PENALTY_SEC, METRO_WALK_RADIUS_METERS,
+    MIN_TRANSFER_MINUTES, PREFER_LESS_METRO_RADIUS_METERS, PREFER_LESS_TRANSFER_RADIUS_METERS,
+    PREFER_LESS_WALK_RADIUS_METERS, TRANSFER_WALK_RADIUS_METERS, WALKING_SPEED_MPS,
+    WALK_DETOUR_FACTOR,
+};
+use crate::timetable::{PatternData, Timetable};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+const INF_SEC: i32 = i32::MAX / 4;
+
+#[derive(Debug, Clone, Copy)]
+struct Label {
+    arrival_sec: i32,
+    prev_stop_idx: Option<u32>,
+    prev_round: usize,
+    prev_was_walk: bool,
+    is_walk: bool,
+    pattern_idx: Option<u32>,
+    board_stop_pos: u16,
+    alight_stop_pos: u16,
+    walk_meters: f64,
+    board_sec: i32,
+    delay_sec: Option<i32>,
+    is_realtime: bool,
+}
+
+struct ScoredOption {
+    option: OutputOption,
+    arrival_sec: i32,
+}
+
+struct AccessStop {
+    stop_idx: u32,
+    walk_meters: f64,
+    walk_sec: i32,
+}
+
+#[derive(Clone, Copy)]
+struct EgressStop {
+    walk_meters: f64,
+    walk_sec: i32,
+}
+
+/// Pre-indexed GTFS-RT state keyed by `trip_idx` (`u32`) and `stop_idx` (`u32`)
+/// so the inner RAPTOR loop performs O(1) indexed/hash lookups with zero string cloning.
+struct RealtimeIndex {
+    is_empty: bool,
+    cancelled: HashSet<u32>,
+    trip_delay: HashMap<u32, i32>,
+    stop_delays: HashMap<u32, HashMap<u32, i32>>,
+    skipped_stops: HashMap<u32, HashSet<u32>>,
+}
+
+impl RealtimeIndex {
+    fn from_input(input: Option<&RealtimeInput>, tt: &Timetable) -> Self {
+        let Some(rt) = input else {
+            return Self {
+                is_empty: true,
+                cancelled: HashSet::new(),
+                trip_delay: HashMap::new(),
+                stop_delays: HashMap::new(),
+                skipped_stops: HashMap::new(),
+            };
+        };
+
+        let mut cancelled = HashSet::with_capacity(rt.cancelled_trip_ids.len());
+        for tid in &rt.cancelled_trip_ids {
+            if let Some(&t_idx) = tt.trip_id_to_idx.get(tid) {
+                cancelled.insert(t_idx);
+            }
+        }
+
+        let mut trip_delay = HashMap::with_capacity(rt.trip_delays_sec.len());
+        for (tid, &d) in &rt.trip_delays_sec {
+            if let Some(&t_idx) = tt.trip_id_to_idx.get(tid) {
+                trip_delay.insert(t_idx, d);
+            }
+        }
+
+        let mut stop_delays = HashMap::with_capacity(rt.stop_delays_by_trip.len());
+        for (tid, per_stop) in &rt.stop_delays_by_trip {
+            if let Some(&t_idx) = tt.trip_id_to_idx.get(tid) {
+                let mut map = HashMap::with_capacity(per_stop.len());
+                for (sid, &d) in per_stop {
+                    if let Some(&s_idx) = tt.stop_id_to_idx.get(sid) {
+                        map.insert(s_idx, d);
+                    }
+                }
+                if !map.is_empty() {
+                    stop_delays.insert(t_idx, map);
+                }
+            }
+        }
+
+        let mut skipped_stops = HashMap::with_capacity(rt.skipped_stops_by_trip.len());
+        for (tid, sids) in &rt.skipped_stops_by_trip {
+            if let Some(&t_idx) = tt.trip_id_to_idx.get(tid) {
+                let mut set = HashSet::with_capacity(sids.len());
+                for sid in sids {
+                    if let Some(&s_idx) = tt.stop_id_to_idx.get(sid) {
+                        set.insert(s_idx);
+                    }
+                }
+                if !set.is_empty() {
+                    skipped_stops.insert(t_idx, set);
+                }
+            }
+        }
+
+        let is_empty = cancelled.is_empty()
+            && trip_delay.is_empty()
+            && stop_delays.is_empty()
+            && skipped_stops.is_empty();
+
+        Self {
+            is_empty,
+            cancelled,
+            trip_delay,
+            stop_delays,
+            skipped_stops,
+        }
+    }
+
+    #[inline]
+    fn is_cancelled(&self, pattern: &PatternData, trip_idx: u32) -> bool {
+        !pattern.is_metro && !self.is_empty && self.cancelled.contains(&trip_idx)
+    }
+
+    #[inline]
+    fn is_stop_skipped(&self, pattern: &PatternData, trip_idx: u32, stop_idx: u32) -> bool {
+        if pattern.is_metro || self.is_empty {
+            return false;
+        }
+        self.skipped_stops
+            .get(&trip_idx)
+            .is_some_and(|set| set.contains(&stop_idx))
+    }
+
+    #[inline]
+    fn delay_seconds(&self, pattern: &PatternData, trip_idx: u32, stop_idx: u32) -> Option<i32> {
+        if pattern.is_metro || self.is_empty {
+            return None;
+        }
+        if let Some(d) = self.stop_delays.get(&trip_idx).and_then(|m| m.get(&stop_idx)) {
+            return Some(*d);
+        }
+        self.trip_delay.get(&trip_idx).copied()
+    }
+}
+
+struct DeviationsIndex<'a> {
+    active_routes: HashMap<&'a str, Option<&'a str>>,
+    blocked_by_pattern: Vec<bool>,
+    blocked_lookup: HashMap<&'a str, HashSet<u32>>,
+}
+
+impl<'a> DeviationsIndex<'a> {
+    fn from_input(input: Option<&'a DeviationsInput>, tt: &Timetable) -> Self {
+        let Some(dev) = input else {
+            return Self {
+                active_routes: HashMap::new(),
+                blocked_by_pattern: Vec::new(),
+                blocked_lookup: HashMap::new(),
+            };
+        };
+
+        let mut active_routes = HashMap::with_capacity(dev.active_routes.len());
+        for (rid, reason) in &dev.active_routes {
+            active_routes.insert(rid.as_str(), reason.as_deref());
+        }
+
+        let mut blocked_lookup = HashMap::with_capacity(dev.blocked_stops_by_route.len());
+        for (rid, sids) in &dev.blocked_stops_by_route {
+            let mut set = HashSet::with_capacity(sids.len());
+            for sid in sids {
+                if let Some(&s_idx) = tt.stop_id_to_idx.get(sid) {
+                    set.insert(s_idx);
+                }
+            }
+            if !set.is_empty() {
+                blocked_lookup.insert(rid.as_str(), set);
+            }
+        }
+
+        let blocked_by_pattern = tt
+            .patterns
+            .iter()
+            .map(|p| blocked_lookup.contains_key(p.route_id.as_str()))
+            .collect();
+
+        Self {
+            active_routes,
+            blocked_by_pattern,
+            blocked_lookup,
+        }
+    }
+
+    #[inline]
+    fn is_stop_blocked(&self, p_idx: usize, route_id: &str, stop_idx: u32) -> bool {
+        if self.blocked_by_pattern.is_empty() || !self.blocked_by_pattern[p_idx] {
+            return false;
+        }
+        self.blocked_lookup
+            .get(route_id)
+            .is_some_and(|set| set.contains(&stop_idx))
+    }
+
+    #[inline]
+    fn active_reason(&self, route_id: &str) -> (bool, Option<String>) {
+        match self.active_routes.get(route_id) {
+            Some(reason) => (true, reason.map(ToString::to_string)),
+            None => (false, None),
+        }
+    }
+}
+
+/// Reusable scratch buffers allocated once per `plan()` call across all range windows.
+struct RaptorScratch {
+    stop_count: usize,
+    best_transit_arr: Vec<i32>,
+    earliest_any_arr: Vec<i32>,
+    round_transit_arr: Vec<i32>,
+    round_walk_arr: Vec<i32>,
+    transit_labels: Vec<Option<Label>>,
+    walk_labels: Vec<Option<Label>>,
+    marked_bits: Vec<u64>,
+    marked_list: Vec<u32>,
+    queue_min_pos: Vec<u16>,
+    queued_patterns: Vec<u32>,
+    dest_candidates: Vec<(u32, Label)>,
+}
+
+impl RaptorScratch {
+    fn new(stop_count: usize, pattern_count: usize, max_rounds: usize) -> Self {
+        let round_count = max_rounds + 1;
+        let total_cells = round_count * stop_count;
+        let bit_words = stop_count.div_ceil(64);
+        Self {
+            stop_count,
+            best_transit_arr: vec![INF_SEC; stop_count],
+            earliest_any_arr: vec![INF_SEC; stop_count],
+            round_transit_arr: vec![INF_SEC; total_cells],
+            round_walk_arr: vec![INF_SEC; total_cells],
+            transit_labels: vec![None; total_cells],
+            walk_labels: vec![None; total_cells],
+            marked_bits: vec![0; bit_words],
+            marked_list: Vec::with_capacity(256),
+            queue_min_pos: vec![u16::MAX; pattern_count],
+            queued_patterns: Vec::with_capacity(256),
+            dest_candidates: Vec::with_capacity(64),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.best_transit_arr.fill(INF_SEC);
+        self.earliest_any_arr.fill(INF_SEC);
+        self.round_transit_arr.fill(INF_SEC);
+        self.round_walk_arr.fill(INF_SEC);
+        self.transit_labels.fill(None);
+        self.walk_labels.fill(None);
+        self.clear_marked();
+        self.clear_queue();
+        self.dest_candidates.clear();
+    }
+
+    #[inline]
+    fn idx(&self, round: usize, stop_idx: usize) -> usize {
+        round * self.stop_count + stop_idx
+    }
+
+    #[inline]
+    fn mark_stop(&mut self, stop_idx: u32) {
+        let s = stop_idx as usize;
+        let word = s >> 6;
+        let bit = 1u64 << (s & 63);
+        if (self.marked_bits[word] & bit) == 0 {
+            self.marked_bits[word] |= bit;
+            self.marked_list.push(stop_idx);
+        }
+    }
+
+    #[inline]
+    fn clear_marked(&mut self) {
+        for &s in &self.marked_list {
+            let word = (s as usize) >> 6;
+            self.marked_bits[word] = 0;
+        }
+        self.marked_list.clear();
+    }
+
+    #[inline]
+    fn queue_pattern(&mut self, pattern_idx: u32, stop_pos: u16) {
+        let p = pattern_idx as usize;
+        if self.queue_min_pos[p] == u16::MAX {
+            self.queue_min_pos[p] = stop_pos;
+            self.queued_patterns.push(pattern_idx);
+        } else if stop_pos < self.queue_min_pos[p] {
+            self.queue_min_pos[p] = stop_pos;
+        }
+    }
+
+    #[inline]
+    fn clear_queue(&mut self) {
+        for &p in &self.queued_patterns {
+            self.queue_min_pos[p as usize] = u16::MAX;
+        }
+        self.queued_patterns.clear();
+    }
+}
+
+struct WindowContext<'a> {
+    req: &'a PlanRequest,
+    origin_access: &'a [AccessStop],
+    dest_egress: &'a [Option<EgressStop>],
+    start_sec: i32,
+    query_base_sec: i32,
+    start_of_day_unix: i64,
+    day_mask: u8,
+    day_offset: Option<i32>,
+    max_rounds: usize,
+    tt: &'a Timetable,
+    rt: &'a RealtimeIndex,
+    dev: &'a DeviationsIndex<'a>,
+}
+
+pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
+    let stop_count = tt.stops.len();
+    if stop_count == 0 {
+        return Vec::new();
+    }
+
+    let walk_radius = if req.prefer_less_walking {
+        PREFER_LESS_WALK_RADIUS_METERS
+    } else {
+        DEFAULT_WALK_RADIUS_METERS
+    };
+    let metro_radius = if req.prefer_less_walking {
+        PREFER_LESS_METRO_RADIUS_METERS
+    } else {
+        METRO_WALK_RADIUS_METERS
+    };
+    let max_rounds = req.max_transfers.min(MAX_TRANSFERS) + 1;
+
+    let mut collected: Vec<ScoredOption> = Vec::new();
+
+    // Direct walk-only option for short trips (<= 1800m straight-line).
+    let direct_dist = haversine_meters(req.origin_lat, req.origin_lon, req.dest_lat, req.dest_lon);
+    if direct_dist <= 1800.0 {
+        let road_dist = direct_dist * WALK_DETOUR_FACTOR;
+        let walk_sec = ((road_dist / WALKING_SPEED_MPS).ceil() as i32).max(60);
+        let walk_weight = if req.prefer_less_walking { 35.0 } else { 140.0 };
+        let walk_score = f64::from(walk_sec) / 60.0 + road_dist / walk_weight;
+        let dep_sec = if req.time_mode == QueryTimeMode::ArriveBy {
+            (req.query_sec - walk_sec).max(0)
+        } else {
+            req.query_sec
+        };
+        let arr_sec = dep_sec + walk_sec;
+        collected.push(ScoredOption {
+            option: OutputOption {
+                id: format!("walk-only-{}", road_dist as i64),
+                legs: vec![OutputLeg {
+                    leg_type: "walk",
+                    from_name: req.origin_name.clone(),
+                    to_name: req.dest_name.clone(),
+                    from_stop: None,
+                    to_stop: None,
+                    line: None,
+                    alternative_lines: Vec::new(),
+                    direction_id: None,
+                    headsign: None,
+                    points_lat: vec![req.origin_lat, req.dest_lat],
+                    points_lon: vec![req.origin_lon, req.dest_lon],
+                    distance_meters: road_dist,
+                    duration_seconds: walk_sec,
+                    wait_seconds: 0,
+                    scheduled_departure_unix: None,
+                    scheduled_arrival_unix: None,
+                    departure_time_label: None,
+                    stop_count: 0,
+                    is_realtime: false,
+                    realtime_delay_seconds: None,
+                    is_metro_static: false,
+                    has_deviation: false,
+                    deviation_summary: None,
+                    upcoming_departures: Vec::new(),
+                }],
+                total_duration_seconds: walk_sec,
+                total_walk_meters: road_dist,
+                transfers: 0,
+                has_any_deviation: false,
+                has_skipped_stop: false,
+                score_minutes: walk_score,
+                departure_unix: req.start_of_day_unix + i64::from(dep_sec),
+                arrival_unix: req.start_of_day_unix + i64::from(arr_sec),
+            },
+            arrival_sec: arr_sec,
+        });
+    }
+
+    let mut origin_access: Vec<AccessStop> = Vec::new();
+    let mut dest_egress: Vec<Option<EgressStop>> = vec![None; stop_count];
+    let mut has_dest_egress = false;
+
+    for stop in &tt.stops {
+        let max_r = if stop.is_metro { metro_radius } else { walk_radius };
+        let d_origin = haversine_meters(req.origin_lat, req.origin_lon, stop.lat, stop.lon);
+        if d_origin <= max_r {
+            let road = if d_origin < 15.0 {
+                d_origin
+            } else {
+                d_origin * WALK_DETOUR_FACTOR
+            };
+            let base_sec = if d_origin < 15.0 {
+                0
+            } else {
+                ((road / WALKING_SPEED_MPS).ceil() as i32).max(30)
+            };
+            let metro_pen = if stop.is_metro && d_origin >= 15.0 {
+                METRO_ACCESS_PENALTY_SEC
+            } else {
+                0
+            };
+            origin_access.push(AccessStop {
+                stop_idx: stop.index,
+                walk_meters: road,
+                walk_sec: base_sec + metro_pen,
+            });
+        }
+
+        let d_dest = haversine_meters(stop.lat, stop.lon, req.dest_lat, req.dest_lon);
+        if d_dest <= max_r {
+            let road = if d_dest < 15.0 {
+                d_dest
+            } else {
+                d_dest * WALK_DETOUR_FACTOR
+            };
+            let base_sec = if d_dest < 15.0 {
+                0
+            } else {
+                ((road / WALKING_SPEED_MPS).ceil() as i32).max(30)
+            };
+            let metro_pen = if stop.is_metro && d_dest >= 15.0 {
+                METRO_ACCESS_PENALTY_SEC
+            } else {
+                0
+            };
+            dest_egress[stop.index as usize] = Some(EgressStop {
+                walk_meters: road,
+                walk_sec: base_sec + metro_pen,
+            });
+            has_dest_egress = true;
+        }
+    }
+
+    if origin_access.is_empty() {
+        let mut nearest: Vec<(u32, f64, bool)> = tt
+            .stops
+            .iter()
+            .map(|s| (s.index, haversine_meters(req.origin_lat, req.origin_lon, s.lat, s.lon), s.is_metro))
+            .collect();
+        nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (stop_idx, d, is_metro) in nearest.into_iter().take(4) {
+            let road = d * WALK_DETOUR_FACTOR;
+            let sec = ((road / WALKING_SPEED_MPS).ceil() as i32).max(30)
+                + if is_metro { METRO_ACCESS_PENALTY_SEC } else { 0 };
+            origin_access.push(AccessStop {
+                stop_idx,
+                walk_meters: road,
+                walk_sec: sec,
+            });
+        }
+    }
+
+    if !has_dest_egress {
+        let mut nearest: Vec<(u32, f64, bool)> = tt
+            .stops
+            .iter()
+            .map(|s| (s.index, haversine_meters(s.lat, s.lon, req.dest_lat, req.dest_lon), s.is_metro))
+            .collect();
+        nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
+        for (stop_idx, d, is_metro) in nearest.into_iter().take(4) {
+            let road = d * WALK_DETOUR_FACTOR;
+            let sec = ((road / WALKING_SPEED_MPS).ceil() as i32).max(30)
+                + if is_metro { METRO_ACCESS_PENALTY_SEC } else { 0 };
+            dest_egress[stop_idx as usize] = Some(EgressStop {
+                walk_meters: road,
+                walk_sec: sec,
+            });
+            has_dest_egress = true;
+        }
+    }
+
+    if origin_access.is_empty() || !has_dest_egress {
+        let opts: Vec<OutputOption> = collected.into_iter().map(|s| s.option).collect();
+        return deduplicate_and_sort(opts);
+    }
+
+    let rt_index = RealtimeIndex::from_input(req.realtime.as_ref(), tt);
+    let dev_index = DeviationsIndex::from_input(req.deviations.as_ref(), tt);
+    let mut scratch = RaptorScratch::new(stop_count, tt.patterns.len(), max_rounds);
+
+    let window_starts: Vec<i32> = if req.time_mode == QueryTimeMode::ArriveBy {
+        let mut seen = HashSet::new();
+        [-95, -75, -55, -40, -28, -18, -10]
+            .into_iter()
+            .map(|m| (req.query_sec + m * 60).max(0))
+            .filter(|&w| seen.insert(w))
+            .collect()
+    } else {
+        vec![0, 4, 9, 16, 25]
+            .into_iter()
+            .map(|m| req.query_sec + m * 60)
+            .collect()
+    };
+
+    for win_start_sec in window_starts {
+        let ctx = WindowContext {
+            req,
+            origin_access: &origin_access,
+            dest_egress: &dest_egress,
+            start_sec: win_start_sec,
+            query_base_sec: req.query_sec,
+            start_of_day_unix: req.start_of_day_unix,
+            day_mask: req.day_mask,
+            day_offset: req.day_offset,
+            max_rounds,
+            tt,
+            rt: &rt_index,
+            dev: &dev_index,
+        };
+        let pass = run_single_window(&ctx, &mut scratch);
+        for item in pass {
+            if req.time_mode == QueryTimeMode::ArriveBy && item.arrival_sec > req.query_sec {
+                continue;
+            }
+            collected.push(item);
+        }
+    }
+
+    // Midnight wraparound (00:00..02:00): match yesterday's trips encoded >= 24:00 (1440+ min).
+    if req.query_sec < 2 * 3600 {
+        if let (Some(y_start), Some(y_mask)) = (req.yesterday_start_of_day_unix, req.yesterday_day_mask) {
+            let y_base_sec = req.query_sec + 24 * 3600;
+            let night_starts: Vec<i32> = if req.time_mode == QueryTimeMode::ArriveBy {
+                [-60, -40, -25, -12]
+                    .into_iter()
+                    .map(|m| y_base_sec + m * 60)
+                    .collect()
+            } else {
+                [0, 6, 14]
+                    .into_iter()
+                    .map(|m| y_base_sec + m * 60)
+                    .collect()
+            };
+            for win_start_sec in night_starts {
+                let ctx = WindowContext {
+                    req,
+                    origin_access: &origin_access,
+                    dest_egress: &dest_egress,
+                    start_sec: win_start_sec,
+                    query_base_sec: y_base_sec,
+                    start_of_day_unix: y_start,
+                    day_mask: y_mask,
+                    day_offset: req.yesterday_day_offset,
+                    max_rounds,
+                    tt,
+                    rt: &rt_index,
+                    dev: &dev_index,
+                };
+                let pass = run_single_window(&ctx, &mut scratch);
+                for item in pass {
+                    if req.time_mode == QueryTimeMode::ArriveBy && item.arrival_sec > y_base_sec {
+                        continue;
+                    }
+                    collected.push(item);
+                }
+            }
+        }
+    }
+
+    let grouped = group_equivalent_options(collected);
+    let opts: Vec<OutputOption> = grouped.into_iter().map(|s| s.option).collect();
+    prune_dominated_options(deduplicate_and_sort(opts))
+}
+
+fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Vec<ScoredOption> {
+    scratch.reset();
+
+    for access in ctx.origin_access {
+        let s_idx = access.stop_idx as usize;
+        let arr = ctx.start_sec + access.walk_sec;
+        let cell = scratch.idx(0, s_idx);
+        if arr < scratch.round_walk_arr[cell] {
+            scratch.round_walk_arr[cell] = arr;
+            if arr < scratch.earliest_any_arr[s_idx] {
+                scratch.earliest_any_arr[s_idx] = arr;
+            }
+            scratch.walk_labels[cell] = Some(Label {
+                arrival_sec: arr,
+                prev_stop_idx: None,
+                prev_round: 0,
+                prev_was_walk: false,
+                is_walk: true,
+                pattern_idx: None,
+                board_stop_pos: 0,
+                alight_stop_pos: 0,
+                walk_meters: access.walk_meters,
+                board_sec: ctx.start_sec,
+                delay_sec: None,
+                is_realtime: false,
+            });
+            scratch.mark_stop(access.stop_idx);
+        }
+    }
+
+    let mut collected_options: Vec<ScoredOption> = Vec::new();
+    let min_transfer_sec = MIN_TRANSFER_MINUTES * 60;
+    let dest_slack_sec = if ctx.req.avoid_deviations { 900 } else { 600 };
+
+    for k in 1..=ctx.max_rounds {
+        scratch.clear_queue();
+        for i in 0..scratch.marked_list.len() {
+            let stop_idx = scratch.marked_list[i] as usize;
+            for entry in ctx.tt.stop_patterns_for(stop_idx) {
+                scratch.queue_pattern(entry.pattern_idx, entry.stop_pos);
+            }
+        }
+        scratch.clear_marked();
+        scratch.dest_candidates.clear();
+        scratch.queued_patterns.sort_unstable();
+
+        let q_len = scratch.queued_patterns.len();
+        for qi in 0..q_len {
+            let p_idx = scratch.queued_patterns[qi] as usize;
+            let start_pos = scratch.queue_min_pos[p_idx] as usize;
+            let pattern = &ctx.tt.patterns[p_idx];
+            let stop_slice = ctx.tt.pattern_stop_slice(p_idx);
+
+            let mut active_trip_idx: Option<u32> = None;
+            let mut active_board_pos: u16 = 0;
+            let mut active_board_sec: i32 = 0;
+            let mut active_board_delay_sec: Option<i32> = None;
+            let mut active_board_is_rt = false;
+            let mut active_board_prev_was_walk = false;
+
+            for (pos, &raw_s_idx) in stop_slice.iter().enumerate().skip(start_pos) {
+                if raw_s_idx == u32::MAX {
+                    continue;
+                }
+                let s_idx = raw_s_idx as usize;
+                let stop_blocked = ctx.dev.is_stop_blocked(p_idx, &pattern.route_id, raw_s_idx);
+
+                // 1. Alight from active trip
+                if let Some(t_idx) = active_trip_idx {
+                    if !stop_blocked && pos > active_board_pos as usize {
+                        let trip = &ctx.tt.trips[t_idx as usize];
+                        let skipped = ctx.rt.is_stop_skipped(pattern, t_idx, raw_s_idx);
+                        if !skipped {
+                            if let Some(arr_min) = ctx.tt.trip_arr_min(trip, pos) {
+                                let delay = ctx.rt.delay_seconds(pattern, t_idx, raw_s_idx);
+                                let arr_sec = i32::from(arr_min) * 60 + delay.unwrap_or(0);
+                                if arr_sec >= active_board_sec {
+                                    let label = Label {
+                                        arrival_sec: arr_sec,
+                                        prev_stop_idx: Some(stop_slice[active_board_pos as usize]),
+                                        prev_round: k - 1,
+                                        prev_was_walk: active_board_prev_was_walk,
+                                        is_walk: false,
+                                        pattern_idx: Some(p_idx as u32),
+                                        board_stop_pos: active_board_pos,
+                                        alight_stop_pos: pos as u16,
+                                        walk_meters: 0.0,
+                                        board_sec: active_board_sec,
+                                        delay_sec: active_board_delay_sec.or(delay),
+                                        is_realtime: !pattern.is_metro && (active_board_is_rt || delay.is_some()),
+                                    };
+                                    if ctx.dest_egress[s_idx].is_some()
+                                        && arr_sec <= scratch.best_transit_arr[s_idx] + dest_slack_sec
+                                    {
+                                        scratch.dest_candidates.push((raw_s_idx, label));
+                                    }
+                                    let cell = scratch.idx(k, s_idx);
+                                    if arr_sec < scratch.round_transit_arr[cell]
+                                        && arr_sec < scratch.best_transit_arr[s_idx]
+                                    {
+                                        scratch.round_transit_arr[cell] = arr_sec;
+                                        scratch.best_transit_arr[s_idx] = arr_sec;
+                                        if arr_sec < scratch.earliest_any_arr[s_idx] {
+                                            scratch.earliest_any_arr[s_idx] = arr_sec;
+                                        }
+                                        scratch.transit_labels[cell] = Some(label);
+                                        scratch.mark_stop(raw_s_idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Try boarding an earlier/new trip at this stop from round k-1
+                if !stop_blocked {
+                    let prev_cell = scratch.idx(k - 1, s_idx);
+                    let mut candidate_sec = INF_SEC;
+                    let mut candidate_from_walk = false;
+                    if let Some(prev_transit) = scratch.transit_labels[prev_cell] {
+                        let buffer = if k > 1 { min_transfer_sec } else { 0 };
+                        candidate_sec = prev_transit.arrival_sec + buffer;
+                    }
+                    if let Some(prev_walk) = scratch.walk_labels[prev_cell] {
+                        if prev_walk.arrival_sec < candidate_sec {
+                            candidate_sec = prev_walk.arrival_sec;
+                            candidate_from_walk = true;
+                        }
+                    }
+
+                    if candidate_sec < INF_SEC {
+                        if let Some((found_t_idx, eff_dep_sec, delay_sec)) = find_earliest_trip(
+                            ctx.tt,
+                            p_idx,
+                            pos,
+                            raw_s_idx,
+                            candidate_sec,
+                            ctx.day_offset,
+                            ctx.day_mask,
+                            ctx.rt,
+                        ) {
+                            let is_earlier = match active_trip_idx {
+                                None => true,
+                                Some(cur_t_idx) => {
+                                    let cur_trip = &ctx.tt.trips[cur_t_idx as usize];
+                                    let cur_delay = ctx.rt.delay_seconds(pattern, cur_t_idx, raw_s_idx);
+                                    let cur_dep_min = ctx.tt.trip_dep_min(cur_trip, pos).unwrap_or(0);
+                                    let cur_dep_at_pos = i32::from(cur_dep_min) * 60 + cur_delay.unwrap_or(0);
+                                    eff_dep_sec < cur_dep_at_pos
+                                }
+                            };
+                            if is_earlier {
+                                active_trip_idx = Some(found_t_idx);
+                                active_board_pos = pos as u16;
+                                active_board_sec = eff_dep_sec;
+                                active_board_delay_sec = delay_sec;
+                                active_board_is_rt = !pattern.is_metro && delay_sec.is_some();
+                                active_board_prev_was_walk = candidate_from_walk;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Capture all destination candidates reached in round k before expanding footpaths.
+        for i in 0..scratch.dest_candidates.len() {
+            let (dest_s_idx, final_label) = scratch.dest_candidates[i];
+            let Some(egress) = ctx.dest_egress[dest_s_idx as usize] else {
+                continue;
+            };
+            if let Some(opt) = reconstruct_option(ctx, scratch, final_label, dest_s_idx, egress) {
+                collected_options.push(opt);
+            }
+        }
+
+        // Expand footpaths between stops for transfers in the next round.
+        if k < ctx.max_rounds {
+            let max_transfer_walk_m = if ctx.req.prefer_less_walking {
+                PREFER_LESS_TRANSFER_RADIUS_METERS
+            } else {
+                TRANSFER_WALK_RADIUS_METERS
+            };
+            let mut transit_marked = scratch.marked_list.clone();
+            transit_marked.sort_unstable();
+            for raw_s_idx in transit_marked {
+                let s_idx = raw_s_idx as usize;
+                let base_cell = scratch.idx(k, s_idx);
+                let Some(base_label) = scratch.transit_labels[base_cell] else {
+                    continue;
+                };
+                for fp in ctx.tt.footpaths_for(s_idx) {
+                    if f64::from(fp.dist_m) > max_transfer_walk_m {
+                        continue;
+                    }
+                    let arr = base_label.arrival_sec + i32::from(fp.walk_sec).max(30);
+                    let to_idx = fp.to_stop as usize;
+                    let to_cell = scratch.idx(k, to_idx);
+                    if arr < scratch.round_walk_arr[to_cell]
+                        && arr < scratch.earliest_any_arr[to_idx]
+                        && arr < scratch.best_transit_arr[to_idx]
+                    {
+                        scratch.round_walk_arr[to_cell] = arr;
+                        scratch.earliest_any_arr[to_idx] = arr;
+                        scratch.walk_labels[to_cell] = Some(Label {
+                            arrival_sec: arr,
+                            prev_stop_idx: Some(raw_s_idx),
+                            prev_round: k,
+                            prev_was_walk: false,
+                            is_walk: true,
+                            pattern_idx: None,
+                            board_stop_pos: 0,
+                            alight_stop_pos: 0,
+                            walk_meters: f64::from(fp.dist_m),
+                            board_sec: base_label.arrival_sec,
+                            delay_sec: None,
+                            is_realtime: false,
+                        });
+                        scratch.mark_stop(fp.to_stop);
+                    }
+                }
+            }
+        }
+    }
+
+    collected_options
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_earliest_trip(
+    tt: &Timetable,
+    p_idx: usize,
+    stop_pos: usize,
+    stop_idx: u32,
+    earliest_sec: i32,
+    day_offset: Option<i32>,
+    day_mask: u8,
+    rt: &RealtimeIndex,
+) -> Option<(u32, i32, Option<i32>)> {
+    let pattern = &tt.patterns[p_idx];
+    let (trip_start, trip_end) = tt.pattern_trip_range(p_idx);
+    let trip_count = trip_end - trip_start;
+    if trip_count == 0 {
+        return None;
+    }
+
+    let max_dep_sec = earliest_sec + 120 * 60;
+    let mut start_offset = 0usize;
+
+    if trip_count > 8 {
+        let first_dep = tt.trip_dep_min(&tt.trips[trip_start], stop_pos);
+        let last_dep = tt.trip_dep_min(&tt.trips[trip_end - 1], stop_pos);
+        if let (Some(f), Some(l)) = (first_dep, last_dep) {
+            if f <= l {
+                let min_sched_sec = earliest_sec - 600;
+                let mut lo = 0usize;
+                let mut hi = trip_count - 1;
+                start_offset = trip_count;
+                while lo <= hi {
+                    let mid = (lo + hi) >> 1;
+                    if let Some(m_dep) = tt.trip_dep_min(&tt.trips[trip_start + mid], stop_pos) {
+                        if i32::from(m_dep) * 60 >= min_sched_sec {
+                            start_offset = mid;
+                            if mid == 0 {
+                                break;
+                            }
+                            hi = mid - 1;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut best_trip_idx: Option<u32> = None;
+    let mut best_dep_sec = i32::MAX;
+    let mut best_delay_sec: Option<i32> = None;
+
+    for t_idx in (trip_start + start_offset)..trip_end {
+        let trip = &tt.trips[t_idx];
+        let Some(dep_min) = tt.trip_dep_min(trip, stop_pos) else {
+            continue;
+        };
+        if !trip.runs_on(day_offset, day_mask) {
+            continue;
+        }
+        let t_u32 = t_idx as u32;
+        if rt.is_cancelled(pattern, t_u32) || rt.is_stop_skipped(pattern, t_u32, stop_idx) {
+            continue;
+        }
+        let sched_sec = i32::from(dep_min) * 60;
+        if start_offset > 0 && sched_sec > max_dep_sec + 600 {
+            break;
+        }
+        let delay = rt.delay_seconds(pattern, t_u32, stop_idx);
+        let eff_dep = sched_sec + delay.unwrap_or(0);
+        if eff_dep >= earliest_sec && eff_dep <= max_dep_sec && eff_dep < best_dep_sec {
+            best_dep_sec = eff_dep;
+            best_trip_idx = Some(t_u32);
+            best_delay_sec = delay;
+        }
+    }
+
+    best_trip_idx.map(|t| (t, best_dep_sec, best_delay_sec))
+}
+
+fn scheduled_upcoming_departures(
+    tt: &Timetable,
+    pattern: &PatternData,
+    board_stop_idx: usize,
+    selected_minute: i32,
+    start_of_day_unix: i64,
+    day_offset: Option<i32>,
+    day_mask: u8,
+) -> Vec<OutputUpcomingDeparture> {
+    let mut minutes_set = BTreeSet::new();
+    for entry in tt.stop_patterns_for(board_stop_idx) {
+        let candidate = &tt.patterns[entry.pattern_idx as usize];
+        if candidate.route_id != pattern.route_id || candidate.direction_id != pattern.direction_id {
+            continue;
+        }
+        let pos = entry.stop_pos as usize;
+        let (t_start, t_end) = tt.pattern_trip_range(entry.pattern_idx as usize);
+        for trip in &tt.trips[t_start..t_end] {
+            if !trip.runs_on(day_offset, day_mask) {
+                continue;
+            }
+            if let Some(m) = tt.trip_dep_min(trip, pos) {
+                let mi = i32::from(m);
+                if mi >= selected_minute && mi <= selected_minute + 120 {
+                    minutes_set.insert(mi);
+                }
+            }
+        }
+    }
+    minutes_set.insert(selected_minute);
+
+    minutes_set
+        .into_iter()
+        .take(5)
+        .map(|m| OutputUpcomingDeparture {
+            time_label: format_minutes_of_day(m),
+            departure_unix: start_of_day_unix + i64::from(m) * 60,
+            is_realtime: false,
+            is_selected: m == selected_minute,
+        })
+        .collect()
+}
+
+fn reconstruct_option(
+    ctx: &WindowContext<'_>,
+    scratch: &RaptorScratch,
+    final_label: Label,
+    dest_stop_idx: u32,
+    egress: EgressStop,
+) -> Option<ScoredOption> {
+    let mut chain: Vec<(u32, Label)> = Vec::with_capacity(6);
+    chain.push((dest_stop_idx, final_label));
+
+    let mut cur_round = final_label.prev_round;
+    let mut cur_stop = final_label.prev_stop_idx;
+    let mut cur_is_walk = final_label.prev_was_walk;
+    let mut safety = 0;
+
+    while let Some(s_idx) = cur_stop {
+        if safety >= 16 {
+            break;
+        }
+        safety += 1;
+        let cell = scratch.idx(cur_round, s_idx as usize);
+        let lbl = if cur_is_walk {
+            scratch.walk_labels[cell]
+        } else {
+            scratch.transit_labels[cell]
+        };
+        let Some(lbl) = lbl else { break };
+        chain.push((s_idx, lbl));
+        if lbl.prev_stop_idx.is_none() {
+            break;
+        }
+        cur_stop = lbl.prev_stop_idx;
+        cur_round = lbl.prev_round;
+        cur_is_walk = lbl.prev_was_walk;
+    }
+
+    chain.reverse();
+    if chain.is_empty() {
+        return None;
+    }
+
+    let initial_walk_sec = if chain[0].1.is_walk {
+        (chain[0].1.arrival_sec - chain[0].1.board_sec).max(0)
+    } else {
+        0
+    };
+    let first_transit_board_sec = chain
+        .iter()
+        .find(|(_, l)| !l.is_walk)
+        .map_or(ctx.start_sec, |(_, l)| l.board_sec);
+    let effective_start_sec = ctx.start_sec.max(first_transit_board_sec - initial_walk_sec);
+
+    let mut legs: Vec<OutputLeg> = Vec::with_capacity(chain.len() + 1);
+    let mut total_walk = 0.0;
+    let mut has_deviation = false;
+    let mut prev_sec = effective_start_sec;
+
+    for (i, &(s_idx, lbl)) in chain.iter().enumerate() {
+        let stop = &ctx.tt.stops[s_idx as usize];
+        if lbl.is_walk {
+            let prev_stop = lbl.prev_stop_idx.map(|p| &ctx.tt.stops[p as usize]);
+            let (from_lat, from_lon, from_label, from_out_stop) = if i == 0 {
+                (ctx.req.origin_lat, ctx.req.origin_lon, ctx.req.origin_name.clone(), None)
+            } else if let Some(ps) = prev_stop {
+                (
+                    ps.lat,
+                    ps.lon,
+                    ps.name.clone(),
+                    Some(OutputStop {
+                        id: ps.id.clone(),
+                        code: ps.code.clone(),
+                        name: ps.name.clone(),
+                        lat: ps.lat,
+                        lon: ps.lon,
+                    }),
+                )
+            } else {
+                (stop.lat, stop.lon, stop.name.clone(), None)
+            };
+
+            let walk_sec = (lbl.arrival_sec - lbl.board_sec).max(30);
+            if lbl.walk_meters >= 20.0 {
+                total_walk += lbl.walk_meters;
+                legs.push(OutputLeg {
+                    leg_type: "walk",
+                    from_name: from_label,
+                    to_name: stop.name.clone(),
+                    from_stop: from_out_stop,
+                    to_stop: Some(OutputStop {
+                        id: stop.id.clone(),
+                        code: stop.code.clone(),
+                        name: stop.name.clone(),
+                        lat: stop.lat,
+                        lon: stop.lon,
+                    }),
+                    line: None,
+                    alternative_lines: Vec::new(),
+                    direction_id: None,
+                    headsign: None,
+                    points_lat: vec![from_lat, stop.lat],
+                    points_lon: vec![from_lon, stop.lon],
+                    distance_meters: lbl.walk_meters,
+                    duration_seconds: walk_sec,
+                    wait_seconds: 0,
+                    scheduled_departure_unix: None,
+                    scheduled_arrival_unix: None,
+                    departure_time_label: None,
+                    stop_count: 0,
+                    is_realtime: false,
+                    realtime_delay_seconds: None,
+                    is_metro_static: false,
+                    has_deviation: false,
+                    deviation_summary: None,
+                    upcoming_departures: Vec::new(),
+                });
+            }
+            prev_sec = if i == 0 {
+                effective_start_sec + walk_sec
+            } else {
+                lbl.arrival_sec
+            };
+        } else if let Some(p_idx) = lbl.pattern_idx {
+            let pattern = &ctx.tt.patterns[p_idx as usize];
+            let p_stops = ctx.tt.pattern_stop_slice(p_idx as usize);
+            let board_stop_idx = p_stops[lbl.board_stop_pos as usize] as usize;
+            let board_stop = &ctx.tt.stops[board_stop_idx];
+            let alight_stop = stop;
+
+            let dep_sec = lbl.board_sec;
+            let arr_sec = lbl.arrival_sec;
+            let wait_sec = (dep_sec - prev_sec).max(0);
+            let ride_sec = (arr_sec - dep_sec).max(60);
+            let total_leg_sec = wait_sec + ride_sec;
+
+            let out_line = OutputLine {
+                route_id: pattern.route_id.clone(),
+                short_name: pattern.short_name.clone(),
+                long_name: pattern.long_name.clone(),
+                color_hex: pattern.color_hex.clone(),
+                route_type: pattern.route_type,
+                normalized_key: normalize_route_key(&pattern.short_name),
+            };
+            let (leg_dev, dev_reason) = ctx.dev.active_reason(&pattern.route_id);
+            if leg_dev {
+                has_deviation = true;
+            }
+
+            let dep_min = dep_sec / 60;
+            let upcoming = scheduled_upcoming_departures(
+                ctx.tt,
+                pattern,
+                board_stop_idx,
+                dep_min,
+                ctx.start_of_day_unix,
+                ctx.day_offset,
+                ctx.day_mask,
+            );
+            let dist = haversine_meters(board_stop.lat, board_stop.lon, alight_stop.lat, alight_stop.lon);
+
+            legs.push(OutputLeg {
+                leg_type: "transit",
+                from_name: board_stop.name.clone(),
+                to_name: alight_stop.name.clone(),
+                from_stop: Some(OutputStop {
+                    id: board_stop.id.clone(),
+                    code: board_stop.code.clone(),
+                    name: board_stop.name.clone(),
+                    lat: board_stop.lat,
+                    lon: board_stop.lon,
+                }),
+                to_stop: Some(OutputStop {
+                    id: alight_stop.id.clone(),
+                    code: alight_stop.code.clone(),
+                    name: alight_stop.name.clone(),
+                    lat: alight_stop.lat,
+                    lon: alight_stop.lon,
+                }),
+                line: Some(out_line.clone()),
+                alternative_lines: vec![out_line],
+                direction_id: Some(pattern.direction_id),
+                headsign: if pattern.headsign.is_empty() {
+                    None
+                } else {
+                    Some(pattern.headsign.clone())
+                },
+                points_lat: vec![board_stop.lat, alight_stop.lat],
+                points_lon: vec![board_stop.lon, alight_stop.lon],
+                distance_meters: dist.max(100.0),
+                duration_seconds: total_leg_sec,
+                wait_seconds: wait_sec,
+                scheduled_departure_unix: Some(ctx.start_of_day_unix + i64::from(dep_sec)),
+                scheduled_arrival_unix: Some(ctx.start_of_day_unix + i64::from(arr_sec)),
+                departure_time_label: Some(format_minutes_of_day(dep_min)),
+                stop_count: i32::from(lbl.alight_stop_pos - lbl.board_stop_pos).max(1),
+                is_realtime: lbl.is_realtime,
+                realtime_delay_seconds: lbl.delay_sec,
+                is_metro_static: pattern.is_metro,
+                has_deviation: leg_dev,
+                deviation_summary: dev_reason,
+                upcoming_departures: upcoming,
+            });
+            prev_sec = arr_sec;
+        }
+    }
+
+    let dest_stop = &ctx.tt.stops[dest_stop_idx as usize];
+    let mut final_arr_sec = prev_sec;
+    if egress.walk_meters >= 20.0 {
+        total_walk += egress.walk_meters;
+        let e_sec = egress.walk_sec.max(30);
+        legs.push(OutputLeg {
+            leg_type: "walk",
+            from_name: dest_stop.name.clone(),
+            to_name: ctx.req.dest_name.clone(),
+            from_stop: Some(OutputStop {
+                id: dest_stop.id.clone(),
+                code: dest_stop.code.clone(),
+                name: dest_stop.name.clone(),
+                lat: dest_stop.lat,
+                lon: dest_stop.lon,
+            }),
+            to_stop: None,
+            line: None,
+            alternative_lines: Vec::new(),
+            direction_id: None,
+            headsign: None,
+            points_lat: vec![dest_stop.lat, ctx.req.dest_lat],
+            points_lon: vec![dest_stop.lon, ctx.req.dest_lon],
+            distance_meters: egress.walk_meters,
+            duration_seconds: e_sec,
+            wait_seconds: 0,
+            scheduled_departure_unix: None,
+            scheduled_arrival_unix: None,
+            departure_time_label: None,
+            stop_count: 0,
+            is_realtime: false,
+            realtime_delay_seconds: None,
+            is_metro_static: false,
+            has_deviation: false,
+            deviation_summary: None,
+            upcoming_departures: Vec::new(),
+        });
+        final_arr_sec += e_sec;
+    } else if egress.walk_sec > 0 {
+        final_arr_sec += egress.walk_sec;
+    }
+
+    let transit_count = legs.iter().filter(|l| l.leg_type == "transit").count();
+    if transit_count == 0 {
+        return None;
+    }
+    let transfers = (transit_count as i32 - 1).max(0);
+    let total_sec = (final_arr_sec - effective_start_sec).max(60);
+    let walk_weight = if ctx.req.prefer_less_walking { 35.0 } else { 140.0 };
+    let dev_penalty = if has_deviation {
+        if ctx.req.avoid_deviations {
+            AVOID_DEVIATIONS_PENALTY_MIN
+        } else {
+            DEVIATION_BASE_PENALTY_MIN
+        }
+    } else {
+        0.0
+    };
+
+    let score = if ctx.req.time_mode == QueryTimeMode::ArriveBy {
+        let early_buffer_min = f64::from((ctx.query_base_sec - final_arr_sec).max(0)) / 60.0;
+        f64::from(total_sec) / 60.0
+            + f64::from(transfers) * 4.0
+            + total_walk / walk_weight
+            + dev_penalty
+            + early_buffer_min * 0.35
+    } else {
+        let wait_from_query_min = f64::from((effective_start_sec - ctx.query_base_sec).max(0)) / 60.0;
+        f64::from(total_sec) / 60.0
+            + wait_from_query_min * 0.45
+            + f64::from(transfers) * 4.0
+            + total_walk / walk_weight
+            + dev_penalty
+    };
+
+    let sig: String = legs
+        .iter()
+        .filter_map(|l| l.line.as_ref().map(|ln| ln.normalized_key.as_str()))
+        .collect::<Vec<_>>()
+        .join("-");
+
+    Some(ScoredOption {
+        option: OutputOption {
+            id: format!("{sig}-{effective_start_sec}-{final_arr_sec}-{}", total_walk as i64),
+            legs,
+            total_duration_seconds: total_sec,
+            total_walk_meters: total_walk,
+            transfers,
+            has_any_deviation: has_deviation,
+            has_skipped_stop: false,
+            score_minutes: score,
+            departure_unix: ctx.start_of_day_unix + i64::from(effective_start_sec),
+            arrival_unix: ctx.start_of_day_unix + i64::from(final_arr_sec),
+        },
+        arrival_sec: final_arr_sec,
+    })
+}
+
+fn group_equivalent_options(items: Vec<ScoredOption>) -> Vec<ScoredOption> {
+    let mut grouped: HashMap<String, ScoredOption> = HashMap::with_capacity(items.len());
+
+    for item in items {
+        let t_count = item.option.legs.iter().filter(|l| l.leg_type == "transit").count();
+        if t_count == 0 {
+            grouped.insert(item.option.id.clone(), item);
+            continue;
+        }
+        let stop_chain: String = item
+            .option
+            .legs
+            .iter()
+            .filter(|l| l.leg_type == "transit")
+            .map(|l| {
+                format!(
+                    "{}->{}",
+                    l.from_stop.as_ref().map_or("", |s| s.id.as_str()),
+                    l.to_stop.as_ref().map_or("", |s| s.id.as_str())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        let bucket = item.arrival_sec / 300;
+        let key = format!("{stop_chain}@{bucket}");
+
+        let Some(existing) = grouped.remove(&key) else {
+            grouped.insert(key, item);
+            continue;
+        };
+
+        let ex_t_count = existing.option.legs.iter().filter(|l| l.leg_type == "transit").count();
+        if ex_t_count != t_count {
+            let keep = if item.option.score_minutes < existing.option.score_minutes {
+                item
+            } else {
+                existing
+            };
+            grouped.insert(key, keep);
+            continue;
+        }
+
+        let (mut base, other) = if item.option.score_minutes < existing.option.score_minutes {
+            (item, existing)
+        } else {
+            (existing, item)
+        };
+
+        let other_transit: Vec<&OutputLeg> = other
+            .option
+            .legs
+            .iter()
+            .filter(|l| l.leg_type == "transit")
+            .collect();
+        let mut other_idx = 0usize;
+        for leg in &mut base.option.legs {
+            if leg.leg_type != "transit" {
+                continue;
+            }
+            if let Some(o_leg) = other_transit.get(other_idx) {
+                for alt in &o_leg.alternative_lines {
+                    if !leg.alternative_lines.iter().any(|a| a.normalized_key == alt.normalized_key) {
+                        leg.alternative_lines.push(alt.clone());
+                    }
+                }
+            }
+            other_idx += 1;
+        }
+        grouped.insert(key, base);
+    }
+
+    grouped.into_values().collect()
+}
+
+pub fn deduplicate_and_sort(options: Vec<OutputOption>) -> Vec<OutputOption> {
+    let mut best_by_sig: HashMap<String, OutputOption> = HashMap::with_capacity(options.len());
+    for opt in options {
+        let sig: String = {
+            let parts: Vec<&str> = opt
+                .legs
+                .iter()
+                .filter(|l| l.leg_type == "transit")
+                .map(|l| l.line.as_ref().map_or("", |ln| ln.normalized_key.as_str()))
+                .collect();
+            if parts.is_empty() {
+                "WALK_ONLY".to_string()
+            } else {
+                parts.join("→")
+            }
+        };
+        if sig.is_empty() {
+            continue;
+        }
+        match best_by_sig.get(&sig) {
+            Some(existing) if opt.score_minutes >= existing.score_minutes => {}
+            _ => {
+                best_by_sig.insert(sig, opt);
+            }
+        }
+    }
+
+    let mut out: Vec<OutputOption> = best_by_sig.into_values().collect();
+    out.sort_by(|a, b| {
+        a.score_minutes
+            .total_cmp(&b.score_minutes)
+            .then_with(|| a.total_duration_seconds.cmp(&b.total_duration_seconds))
+    });
+    out
+}
+
+pub fn prune_dominated_options(options: Vec<OutputOption>) -> Vec<OutputOption> {
+    let mut walk_only = Vec::new();
+    let mut transit = Vec::new();
+    for opt in options {
+        if opt.legs.iter().any(|l| l.leg_type == "transit") {
+            transit.push(opt);
+        } else {
+            walk_only.push(opt);
+        }
+    }
+    if transit.len() <= 1 {
+        walk_only.extend(transit);
+        return walk_only;
+    }
+
+    let mut kept_transit: Vec<OutputOption> = Vec::with_capacity(transit.len());
+    for (ci, cand) in transit.iter().enumerate() {
+        let is_dominated = transit.iter().enumerate().any(|(oi, other)| {
+            if oi == ci || other.id == cand.id || other.has_skipped_stop {
+                return false;
+            }
+            if other.transfers <= cand.transfers
+                && other.total_duration_seconds <= cand.total_duration_seconds - 180
+                && other.total_walk_meters <= cand.total_walk_meters + 100.0
+                && (other.transfers < cand.transfers
+                    || other.total_duration_seconds <= cand.total_duration_seconds - 480)
+            {
+                return true;
+            }
+            cand.transfers >= 2
+                && other.transfers <= 1
+                && other.total_duration_seconds <= cand.total_duration_seconds - 240
+                && other.total_walk_meters <= cand.total_walk_meters + 250.0
+        });
+        if !is_dominated {
+            kept_transit.push(cand.clone());
+        }
+    }
+
+    if kept_transit.is_empty() {
+        kept_transit.push(transit.into_iter().next().unwrap());
+    }
+
+    let mut combined = walk_only;
+    combined.extend(kept_transit);
+    combined.sort_by(|a, b| {
+        a.score_minutes
+            .total_cmp(&b.score_minutes)
+            .then_with(|| a.total_duration_seconds.cmp(&b.total_duration_seconds))
+    });
+    combined
+}

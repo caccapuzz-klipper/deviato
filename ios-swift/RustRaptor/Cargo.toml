@@ -1,0 +1,21 @@
+[package]
+name = "deviato-raptor"
+version = "0.1.0"
+edition = "2021"
+description = "Data-oriented RAPTOR public transit routing engine for DeviaTo iOS"
+
+[lib]
+name = "deviato_raptor"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

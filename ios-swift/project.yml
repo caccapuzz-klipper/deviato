@@ -23,7 +23,13 @@ targets:
         DEFINES_MODULE: "YES"
         GENERATE_INFOPLIST_FILE: "YES"
         APPLICATION_EXTENSION_API_ONLY: "YES"
-        OTHER_LDFLAGS: "-lz"
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CRaptor"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/RustRaptor/target/aarch64-apple-ios/release"
+        OTHER_LDFLAGS:
+          - "-lz"
+          - "-ldeviato_raptor"
   DeviatoWidget:
     type: app-extension
     platform: iOS
