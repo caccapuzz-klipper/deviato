@@ -49,11 +49,13 @@ public struct DepartureScheduleService: Sendable {
         let reports = lineStatus?.ongoingReports(forShapeId: selectedShape?.shapeId, at: referenceDate) ?? []
         let skippedStopIds = lineStatus?.ongoingSkippedStopIds(forShapeId: selectedShape?.shapeId, at: referenceDate) ?? []
 
+        let targetLines = leg.alternativeLines.isEmpty ? [line] : leg.alternativeLines
+
         var gtfsRuns: [ScheduledDepartureRun] = []
         if let timetable = await repository.loadTimetable() {
             gtfsRuns = extractGTFSRuns(
                 from: timetable,
-                line: line,
+                lines: targetLines,
                 directionId: preferredDir,
                 boardingStop: boardingStop,
                 defaultHeadsign: headsign,
@@ -68,15 +70,19 @@ public struct DepartureScheduleService: Sendable {
             insertOrUpgrade(run, into: &mergedByTimeLabel)
         }
 
-        // Fetch live + scheduled GTT stop arrivals for non-metro lines close to "now" (<= 20 min).
+        // Fetch live + scheduled GTT stop arrivals for non-metro lines from recent (-15 min) through upcoming (+75 min)
+        // so 2nd/3rd transfer legs also get live GTT ETAs when inspected.
+        let deltaFromNow = referenceDate.timeIntervalSinceNow
         if !leg.isMetroStatic,
-           abs(referenceDate.timeIntervalSinceNow) <= 20 * 60,
+           deltaFromNow >= -15 * 60 && deltaFromNow <= 75 * 60,
            let stopCode = boardingStop.code,
            !stopCode.isEmpty,
            let arrivi = try? await liveClient.fetchStopArrivals(stopCode: stopCode, stopId: boardingStop.id) {
             let matchingLines = arrivi.lines.filter { candidate in
-                RouteKeyNormalizer.matches(candidate.linea, line.shortName) ||
-                (candidate.lineaAlias.map { RouteKeyNormalizer.matches($0, line.shortName) } ?? false)
+                targetLines.contains { target in
+                    RouteKeyNormalizer.matches(candidate.linea, target.shortName) ||
+                    (candidate.lineaAlias.map { RouteKeyNormalizer.matches($0, target.shortName) } ?? false)
+                }
             }
             let dirFiltered = matchingLines.filter {
                 RouteKeyNormalizer.isDirectionCompatible(
@@ -247,7 +253,7 @@ public struct DepartureScheduleService: Sendable {
 
     private func extractGTFSRuns(
         from timetable: TimetableBundle,
-        line: TransitLine,
+        lines: [TransitLine],
         directionId: Int?,
         boardingStop: TransitStop,
         defaultHeadsign: String,
@@ -284,8 +290,10 @@ public struct DepartureScheduleService: Sendable {
 
             for entry in timetable.patternsByStop[boardStopIdx] {
                 let pattern = timetable.patterns[entry.patternIdx]
-                let matchesLine = pattern.routeId == line.routeId ||
+                let matchesLine = lines.contains { line in
+                    pattern.routeId == line.routeId ||
                     RouteKeyNormalizer.matches(pattern.shortName, line.shortName)
+                }
                 guard matchesLine else { continue }
                 if let directionId, pattern.directionId != directionId { continue }
 

@@ -344,6 +344,7 @@ final class AppStore {
     private let locationManager = CLLocationManager()
     private let locationDelegate = LocationDelegate()
     private var vehiclePollingTask: Task<Void, Never>?
+    private var livePollingRouteIds: Set<String> = []
     private var modalTransitionTask: Task<Void, Never>?
     private var activePlanningRequestId = UUID()
 
@@ -842,6 +843,7 @@ final class AppStore {
     func startVehiclePolling(routeIds: Set<String>) {
         stopVehiclePolling()
         liveVehiclesError = nil
+        livePollingRouteIds = routeIds
         guard !routeIds.isEmpty else {
             liveVehicles = []
             return
@@ -866,17 +868,27 @@ final class AppStore {
         if let rid = liveTrackedLineRouteId {
             startVehiclePolling(routeIds: [rid])
         } else if let option = guidance?.option ?? selectedTripOption {
-            let liveRouteIds = Set(option.transitLegs.compactMap { leg -> String? in
-                guard let line = leg.line, !line.isMetro else { return nil }
-                return line.routeId
-            })
-            startVehiclePolling(routeIds: liveRouteIds)
+            startVehiclePolling(routeIds: liveRouteIds(for: option))
         }
     }
 
     func stopVehiclePolling() {
         vehiclePollingTask?.cancel()
         vehiclePollingTask = nil
+        livePollingRouteIds = []
+    }
+
+    private func liveRouteIds(for option: TripOption) -> Set<String> {
+        var ids = Set<String>()
+        for leg in option.transitLegs {
+            if let line = leg.line, !line.isMetro {
+                ids.insert(line.routeId)
+            }
+            for alt in leg.alternativeLines where !alt.isMetro {
+                ids.insert(alt.routeId)
+            }
+        }
+        return ids
     }
 
     // MARK: - Search & Trip Planning
@@ -985,12 +997,8 @@ final class AppStore {
         rebuildPrecomputedTripLines(for: option)
         focusMap(on: option.legs.flatMap(\.points))
 
-        // Poll ALL non-metro bus/tram lines in this trip so every bus you need is visible live!
-        let liveRouteIds = Set(option.transitLegs.compactMap { leg -> String? in
-            guard let line = leg.line, !line.isMetro else { return nil }
-            return line.routeId
-        })
-        startVehiclePolling(routeIds: liveRouteIds)
+        // Poll ALL non-metro bus/tram lines (including corridor alternatives) so every bus you need is visible live!
+        startVehiclePolling(routeIds: liveRouteIds(for: option))
 
         Task {
             await loadFullRouteBackgroundShapes(for: option)
@@ -1002,6 +1010,16 @@ final class AppStore {
         inspectedDepartureOverlay = overlay
         let coords = overlay.shape.points.isEmpty ? [overlay.boardingStop.coordinate] : overlay.shape.points
         focusMap(on: coords)
+
+        if !overlay.line.isMetro {
+            var routeIds: Set<String> = [overlay.line.routeId]
+            if let option = guidance?.option ?? selectedTripOption {
+                routeIds.formUnion(liveRouteIds(for: option))
+            }
+            if !livePollingRouteIds.isSuperset(of: routeIds) {
+                startVehiclePolling(routeIds: routeIds)
+            }
+        }
     }
 
     func clearInspectedDepartureOverlay() {
@@ -1143,11 +1161,7 @@ final class AppStore {
         GuidanceLiveActivityManager.start(option: option, stepIndex: 0)
         focusCurrentGuidanceLeg()
 
-        let liveRouteIds = Set(option.transitLegs.compactMap { leg -> String? in
-            guard let line = leg.line, !line.isMetro else { return nil }
-            return line.routeId
-        })
-        startVehiclePolling(routeIds: liveRouteIds)
+        startVehiclePolling(routeIds: liveRouteIds(for: option))
 
         Task {
             await loadFullRouteBackgroundShapes(for: option)

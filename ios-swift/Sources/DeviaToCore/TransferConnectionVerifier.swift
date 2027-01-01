@@ -134,21 +134,22 @@ public struct TransferConnectionVerifier: Sendable {
                 continue
             }
 
+            let targetLines = leg.alternativeLines.isEmpty ? [line] : leg.alternativeLines
+
             if isFirstTransit {
                 // PHASE 1: Validate boarding departure at origin stop.
                 // Allow catching an earlier live bus arriving right after `now + initialWalkSeconds`
                 // even when RAPTOR tightened `option.departureTime` forward for a later scheduled run.
                 let earliestStopArrival = min(cursorTime, now.addingTimeInterval(TimeInterval(initialWalkSeconds)))
                 let earliest = earliestStopArrival.addingTimeInterval(-60)
-                let matches = findDepartures(in: arrivi, line: line, expectedHeadsign: leg.headsign, earliestBoardTime: earliest, refNow: now, calendar: calendar)
+                let matches = findDepartures(in: arrivi, lines: targetLines, expectedHeadsign: leg.headsign, earliestBoardTime: earliest, refNow: now, calendar: calendar)
                 if let match = matches.first {
                     let dep = match.departure
-                    if dep < cursorTime {
-                        startTime = max(now, dep.addingTimeInterval(TimeInterval(-initialWalkSeconds)))
-                        cursorTime = startTime.addingTimeInterval(TimeInterval(initialWalkSeconds))
-                    }
+                    startTime = max(now, dep.addingTimeInterval(TimeInterval(-initialWalkSeconds)))
+                    cursorTime = startTime.addingTimeInterval(TimeInterval(initialWalkSeconds))
                     let arr = dep.addingTimeInterval(TimeInterval(rideSec))
                     let newWait = max(0, Int(dep.timeIntervalSince(cursorTime)))
+                    let matchedLine = targetLines.first(where: { RouteKeyNormalizer.matches($0.shortName, match.matchedLineName) }) ?? line
                     let merged = mergeUpcomingDepartures(
                         liveMatches: matches,
                         existingScheduled: leg.upcomingDepartures,
@@ -158,6 +159,7 @@ public struct TransferConnectionVerifier: Sendable {
                     )
                     updatedLegs.append(
                         leg.updating(
+                            line: matchedLine,
                             durationSeconds: newWait + rideSec,
                             waitSeconds: newWait,
                             scheduledDeparture: dep,
@@ -198,7 +200,7 @@ public struct TransferConnectionVerifier: Sendable {
                 let estimatedArrival = cursorTime
                 let requiredBuffer = max(minTransferMinutes, GTTConfig.minTransferMinutes)
                 let earliestBoard = estimatedArrival.addingTimeInterval(TimeInterval(requiredBuffer * 60))
-                let matches = findDepartures(in: arrivi, line: line, expectedHeadsign: leg.headsign, earliestBoardTime: earliestBoard, refNow: now, calendar: calendar)
+                let matches = findDepartures(in: arrivi, lines: targetLines, expectedHeadsign: leg.headsign, earliestBoardTime: earliestBoard, refNow: now, calendar: calendar)
 
                 if let match = matches.first {
                     let matchedDep = match.departure
@@ -221,6 +223,7 @@ public struct TransferConnectionVerifier: Sendable {
 
                     let newWait = max(0, Int(matchedDep.timeIntervalSince(estimatedArrival)))
                     let newArr = matchedDep.addingTimeInterval(TimeInterval(rideSec))
+                    let matchedLine = targetLines.first(where: { RouteKeyNormalizer.matches($0.shortName, match.matchedLineName) }) ?? line
                     let check = TransferConnectionCheck(
                         transferStop: stop,
                         lineName: match.matchedLineName,
@@ -242,6 +245,7 @@ public struct TransferConnectionVerifier: Sendable {
 
                     updatedLegs.append(
                         leg.updating(
+                            line: matchedLine,
                             durationSeconds: newWait + rideSec,
                             waitSeconds: newWait,
                             scheduledDeparture: matchedDep,
@@ -319,15 +323,17 @@ public struct TransferConnectionVerifier: Sendable {
 
     private func findDepartures(
         in response: StopArrivalsResponse,
-        line: TransitLine,
+        lines: [TransitLine],
         expectedHeadsign: String?,
         earliestBoardTime: Date,
         refNow: Date,
         calendar: Calendar
     ) -> [DepartureMatch] {
         let matchingLines = response.lines.filter { candidate in
-            RouteKeyNormalizer.matches(candidate.linea, line.shortName) ||
-            (candidate.lineaAlias.map { RouteKeyNormalizer.matches($0, line.shortName) } ?? false)
+            lines.contains { line in
+                RouteKeyNormalizer.matches(candidate.linea, line.shortName) ||
+                (candidate.lineaAlias.map { RouteKeyNormalizer.matches($0, line.shortName) } ?? false)
+            }
         }
         guard !matchingLines.isEmpty else { return [] }
 
@@ -417,11 +423,22 @@ public struct TransferConnectionVerifier: Sendable {
             .filter { !consumedSchedIndices.contains($0.offset) }
             .map(\.element)
 
+        let cutoff = selectedDate?.addingTimeInterval(-60)
+        if let cutoff {
+            remainingScheduled = remainingScheduled.filter { item in
+                guard let d = item.departureDate else { return true }
+                return d >= cutoff
+            }
+        }
+
         var byLabel: [String: (date: Date?, isRealtime: Bool)] = [:]
         for item in remainingScheduled {
             byLabel[item.timeLabel] = (item.departureDate, false)
         }
         for match in liveMatches {
+            if let cutoff, match.departure < cutoff {
+                continue
+            }
             let label = TimeFormatterUtil.hhmm(match.departure, calendar: calendar)
             if let existing = byLabel[label] {
                 byLabel[label] = (match.departure, existing.isRealtime || match.isRealtime)

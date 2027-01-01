@@ -1084,6 +1084,7 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
     }
 
     public func updating(
+        line: TransitLine? = nil,
         points: [GeoCoordinate]? = nil,
         alternativeLines: [TransitLine]? = nil,
         durationSeconds: Int? = nil,
@@ -1107,7 +1108,7 @@ public struct TripLeg: Sendable, Identifiable, Equatable {
             toName: toName,
             fromStop: fromStop,
             toStop: toStop,
-            line: line,
+            line: line ?? self.line,
             alternativeLines: alternativeLines ?? self.alternativeLines,
             directionId: directionId,
             headsign: headsign,

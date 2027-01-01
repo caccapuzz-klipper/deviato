@@ -377,4 +377,60 @@ final class DepartureScheduleServiceTests: XCTestCase {
 
         XCTAssertEqual(board?.runs.map(\.timeLabel), ["09:15"])
     }
+
+    func testLoadBoardFetchesLiveArrivalsForFutureTransferLegWithin75Minutes() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        let poly = PolylineCodec.encode([
+            GeoCoordinate(latitude: 45.075, longitude: 7.660),
+            GeoCoordinate(latitude: 45.063, longitude: 7.662),
+        ])
+        try writeJSON([
+            "linea": ["id": "10U", "nome": "10", "tipo": 0],
+            "fermate": [
+                "S951": ["c": "951", "n": "STATUTO CAP", "p": [45.075, 7.660]],
+                "S952": ["c": "952", "n": "POLITECNICO", "p": [45.063, 7.662]],
+            ],
+            "percorsi": [
+                ["id": "10_0", "dir": 0, "capolinea": "Mirafiori Sud, P.le Caio Mario", "corse": 80, "punti": poly, "fermate": ["S951", "S952"]],
+            ],
+        ], to: cacheDir.appendingPathComponent("percorsi/10U.json"))
+        try writeJSON(["avvisi": []], to: cacheDir.appendingPathComponent("stato/10U.json"))
+
+        let now = Date()
+        let transferRef = now.addingTimeInterval(35 * 60)
+        let liveDepLabel = TimeFormatterUtil.hhmm(now.addingTimeInterval(40 * 60), calendar: cetCalendar)
+        let liveClient = MockBoardLiveClient(responses: [
+            "951": StopArrivalsResponse(stopCode: "951", lines: [
+                LineArrivals(linea: "10", direzione: "CAIO MARIO", passaggi: [
+                    StopArrival(orario: liveDepLabel, isRealtime: true),
+                ]),
+            ]),
+        ])
+        let leg = TripLeg(
+            type: .transit,
+            fromName: "Statuto Cap",
+            toName: "Politecnico",
+            fromStop: TransitStop(id: "S951", code: "951", name: "Statuto Cap", coordinate: GeoCoordinate(latitude: 45.075, longitude: 7.660)),
+            toStop: TransitStop(id: "S952", code: "952", name: "Politecnico", coordinate: GeoCoordinate(latitude: 45.063, longitude: 7.662)),
+            line: TransitLine(routeId: "10U", shortName: "10", routeType: 0),
+            directionId: 0,
+            headsign: "Mirafiori Sud, P.le Caio Mario",
+            points: [],
+            distanceMeters: 1500,
+            durationSeconds: 600
+        )
+
+        let board = await DepartureScheduleService().loadBoard(
+            for: leg,
+            at: transferRef,
+            repository: makeRepo(cacheDir: cacheDir),
+            liveClient: liveClient,
+            calendar: cetCalendar
+        )
+
+        XCTAssertEqual(board?.runs.map(\.timeLabel), [liveDepLabel])
+        XCTAssertTrue(board?.runs.first?.isRealtime ?? false)
+    }
 }

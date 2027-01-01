@@ -1394,14 +1394,22 @@ struct TripDetailGoogleMapsView: View {
                 }
 
                 if let check = leg.transferCheck {
+                    let isRescheduledMissed = (check.status == .missed && check.matchedDeparture != nil)
                     let c: Color = switch check.status {
                     case .comfortable: DeviaToTheme.statusLiveGreen
                     case .tight: DeviaToTheme.statusTightAmber
-                    case .missed: DeviaToTheme.statusAlertRed
+                    case .missed: isRescheduledMissed ? DeviaToTheme.statusTightAmber : DeviaToTheme.statusAlertRed
                     case .scheduledOnly: DeviaToTheme.routeOutboundBlue
                     }
+                    let labelText: String = {
+                        if let margin = check.marginMinutes {
+                            let prefix = isRescheduledMissed ? "Coincidenza aggiornata" : "Coincidenza"
+                            return "\(prefix): +\(margin) min\(check.isRealtime ? " · Live" : "")"
+                        }
+                        return "Coincidenza programmata"
+                    }()
                     Label(
-                        check.marginMinutes.map { "Coincidenza: +\($0) min\(check.isRealtime ? " · Live" : "")" } ?? "Coincidenza programmata",
+                        labelText,
                         systemImage: check.status == .comfortable ? "checkmark.circle.fill" : "clock"
                     )
                     .font(.caption.weight(.semibold))

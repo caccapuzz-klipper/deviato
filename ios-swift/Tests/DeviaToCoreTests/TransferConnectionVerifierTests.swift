@@ -656,4 +656,143 @@ final class TransferConnectionVerifierTests: XCTestCase {
         XCTAssertTrue(verified.transitLegs.first?.isRealtime ?? false)
         XCTAssertEqual(verified.transitLegs.first?.scheduledDeparture, expectedDep)
     }
+
+    func testVerifierPicksEarlierLiveCorridorAlternativeLike72SlashIn4MinInsteadOf72In19Min() async {
+        // Now = 11:44, walk = 2 min (120s) -> reaches stop at 11:46.
+        // RAPTOR grouped corridor [72, 72/] with representative `72` departing at 12:04.
+        // Live palina feed has `72/` departing in 5 min at 11:49 and `72` departing in 20 min at 12:04.
+        let now = at(11, 44)
+        let stopA = TransitStop(id: "SA", code: "4010", name: "Piazza Repubblica", coordinate: .turinCenter)
+        let stopB = TransitStop(id: "SB", code: "4011", name: "Piazza Statuto", coordinate: .turinCenter)
+        let line72 = TransitLine(routeId: "72U", shortName: "72")
+        let line72Slash = TransitLine(routeId: "72BU", shortName: "72/")
+
+        let walkLeg = TripLeg(
+            type: .walk,
+            fromName: "Origine",
+            toName: stopA.name,
+            toStop: stopA,
+            points: [.turinCenter, stopA.coordinate],
+            distanceMeters: 140,
+            durationSeconds: 120
+        )
+        let transitLeg = TripLeg(
+            type: .transit,
+            fromName: stopA.name,
+            toName: stopB.name,
+            fromStop: stopA,
+            toStop: stopB,
+            line: line72,
+            alternativeLines: [line72, line72Slash],
+            headsign: "Porta Susa, Corso Bolzano",
+            points: [stopA.coordinate, stopB.coordinate],
+            distanceMeters: 1800,
+            durationSeconds: 360,
+            scheduledDeparture: at(12, 04),
+            scheduledArrival: at(12, 10),
+            departureTimeLabel: "12:04"
+        )
+        let opt = TripOption(
+            id: "opt-corridor-72",
+            legs: [walkLeg, transitLeg],
+            totalDurationSeconds: 480,
+            totalWalkMeters: 140,
+            transfers: 0,
+            scoreMinutes: 20,
+            departureTime: at(12, 02),
+            arrivalTime: at(12, 10)
+        )
+        let mock = MockLiveClient(responses: [
+            "4010": StopArrivalsResponse(stopCode: "4010", lines: [
+                LineArrivals(linea: "72/", direzione: "PORTA SUSA, CORSO BOLZANO", passaggi: [
+                    StopArrival(orario: "11:49", isRealtime: true),
+                ]),
+                LineArrivals(linea: "72", direzione: "PORTA SUSA, CORSO BOLZANO", passaggi: [
+                    StopArrival(orario: "12:04", isRealtime: true),
+                ]),
+            ]),
+        ])
+
+        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
+        let firstTransit = verified.transitLegs.first
+        XCTAssertEqual(firstTransit?.departureTimeLabel, "11:49")
+        XCTAssertEqual(firstTransit?.line?.shortName, "72/")
+        XCTAssertTrue(firstTransit?.isRealtime ?? false)
+        XCTAssertEqual(verified.departureTime, at(11, 47))
+        XCTAssertEqual(verified.arrivalTime, at(11, 55))
+    }
+
+    func testVerifierTightensStartTimeForwardAndFiltersEarlierGhostScheduledDepartures() async {
+        // Now = 11:44, walk = 2 min (120s).
+        // RAPTOR scheduled departure was 11:50 (departureTime 11:48), with existing scheduled entries [11:50, 11:52, 11:55, 12:04].
+        // Live palina only returns `12:04` (earlier buses already passed or unscheduled).
+        // Verifier must tighten startTime to 12:02 (not 11:48 waiting 16 min!) AND omit earlier ghost 11:50/11:52/11:55 from upcomingDepartures.
+        let now = at(11, 44)
+        let stopA = TransitStop(id: "SA", code: "4020", name: "Corso Tassoni", coordinate: .turinCenter)
+        let stopB = TransitStop(id: "SB", code: "4021", name: "Statuto Nord", coordinate: .turinCenter)
+        let line72 = TransitLine(routeId: "72U", shortName: "72")
+
+        let walkLeg = TripLeg(
+            type: .walk,
+            fromName: "Origine",
+            toName: stopA.name,
+            toStop: stopA,
+            points: [.turinCenter, stopA.coordinate],
+            distanceMeters: 140,
+            durationSeconds: 120
+        )
+        let existingUpcoming = [
+            UpcomingDeparture(timeLabel: "11:50", departureDate: at(11, 50), isRealtime: false, isSelected: true),
+            UpcomingDeparture(timeLabel: "11:52", departureDate: at(11, 52), isRealtime: false, isSelected: false),
+            UpcomingDeparture(timeLabel: "11:55", departureDate: at(11, 55), isRealtime: false, isSelected: false),
+            UpcomingDeparture(timeLabel: "12:04", departureDate: at(12, 04), isRealtime: false, isSelected: false),
+            UpcomingDeparture(timeLabel: "12:12", departureDate: at(12, 12), isRealtime: false, isSelected: false),
+        ]
+        let transitLeg = TripLeg(
+            type: .transit,
+            fromName: stopA.name,
+            toName: stopB.name,
+            fromStop: stopA,
+            toStop: stopB,
+            line: line72,
+            headsign: "Porta Susa",
+            points: [stopA.coordinate, stopB.coordinate],
+            distanceMeters: 1500,
+            durationSeconds: 480,
+            waitSeconds: 0,
+            scheduledDeparture: at(11, 50),
+            scheduledArrival: at(11, 56),
+            departureTimeLabel: "11:50",
+            upcomingDepartures: existingUpcoming
+        )
+        let opt = TripOption(
+            id: "opt-forward-tighten",
+            legs: [walkLeg, transitLeg],
+            totalDurationSeconds: 480,
+            totalWalkMeters: 140,
+            transfers: 0,
+            scoreMinutes: 12,
+            departureTime: at(11, 48),
+            arrivalTime: at(11, 56)
+        )
+        let mock = MockLiveClient(responses: [
+            "4020": StopArrivalsResponse(stopCode: "4020", lines: [
+                LineArrivals(linea: "72", direzione: "PORTA SUSA", passaggi: [
+                    StopArrival(orario: "12:04", isRealtime: true),
+                    StopArrival(orario: "12:15", isRealtime: false),
+                ]),
+            ]),
+        ])
+
+        let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
+        XCTAssertEqual(verified.departureTime, at(12, 02))
+        XCTAssertEqual(verified.arrivalTime, at(12, 10))
+        XCTAssertEqual(verified.totalDurationSeconds, 480)
+        XCTAssertEqual(verified.transitLegs.first?.departureTimeLabel, "12:04")
+        let labels = verified.transitLegs.first?.upcomingDepartures.map(\.timeLabel) ?? []
+        XCTAssertFalse(labels.contains("11:50"))
+        XCTAssertFalse(labels.contains("11:52"))
+        XCTAssertFalse(labels.contains("11:55"))
+        XCTAssertTrue(labels.contains("12:04"))
+    }
 }
