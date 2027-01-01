@@ -1,4 +1,4 @@
-import CRaptor
+internal import CRaptor
 import Foundation
 
 /// RAII wrapper owning an opaque Rust `RaptorTimetableHandle` allocated on the native heap.
