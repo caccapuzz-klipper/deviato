@@ -145,8 +145,10 @@ public struct TransferConnectionVerifier: Sendable {
                 let matches = findDepartures(in: arrivi, lines: targetLines, expectedHeadsign: leg.headsign, earliestBoardTime: earliest, refNow: now, calendar: calendar)
                 if let match = matches.first {
                     let dep = match.departure
-                    startTime = max(now, dep.addingTimeInterval(TimeInterval(-initialWalkSeconds)))
-                    cursorTime = startTime.addingTimeInterval(TimeInterval(initialWalkSeconds))
+                    if dep < cursorTime {
+                        startTime = max(now, dep.addingTimeInterval(TimeInterval(-initialWalkSeconds)))
+                        cursorTime = startTime.addingTimeInterval(TimeInterval(initialWalkSeconds))
+                    }
                     let arr = dep.addingTimeInterval(TimeInterval(rideSec))
                     let newWait = max(0, Int(dep.timeIntervalSince(cursorTime)))
                     let matchedLine = targetLines.first(where: { RouteKeyNormalizer.matches($0.shortName, match.matchedLineName) }) ?? line

@@ -722,11 +722,11 @@ final class TransferConnectionVerifierTests: XCTestCase {
         XCTAssertEqual(verified.arrivalTime, at(11, 55))
     }
 
-    func testVerifierTightensStartTimeForwardAndFiltersEarlierGhostScheduledDepartures() async {
+    func testVerifierPreservesWaitPenaltyAndFiltersEarlierGhostScheduledDepartures() async {
         // Now = 11:44, walk = 2 min (120s).
         // RAPTOR scheduled departure was 11:50 (departureTime 11:48), with existing scheduled entries [11:50, 11:52, 11:55, 12:04].
         // Live palina only returns `12:04` (earlier buses already passed or unscheduled).
-        // Verifier must tighten startTime to 12:02 (not 11:48 waiting 16 min!) AND omit earlier ghost 11:50/11:52/11:55 from upcomingDepartures.
+        // Verifier keeps startTime at 11:48 (so extra wait time penalizes totalDurationSeconds & scoreMinutes) AND omits earlier ghost 11:50/11:52/11:55 from upcomingDepartures.
         let now = at(11, 44)
         let stopA = TransitStop(id: "SA", code: "4020", name: "Corso Tassoni", coordinate: .turinCenter)
         let stopB = TransitStop(id: "SB", code: "4021", name: "Statuto Nord", coordinate: .turinCenter)
@@ -766,7 +766,7 @@ final class TransferConnectionVerifierTests: XCTestCase {
             upcomingDepartures: existingUpcoming
         )
         let opt = TripOption(
-            id: "opt-forward-tighten",
+            id: "opt-forward-wait",
             legs: [walkLeg, transitLeg],
             totalDurationSeconds: 480,
             totalWalkMeters: 140,
@@ -785,9 +785,10 @@ final class TransferConnectionVerifierTests: XCTestCase {
         ])
 
         let (verified, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now)
-        XCTAssertEqual(verified.departureTime, at(12, 02))
+        XCTAssertEqual(verified.departureTime, at(11, 48))
         XCTAssertEqual(verified.arrivalTime, at(12, 10))
-        XCTAssertEqual(verified.totalDurationSeconds, 480)
+        XCTAssertEqual(verified.totalDurationSeconds, 22 * 60)
+        XCTAssertGreaterThan(verified.scoreMinutes, opt.scoreMinutes)
         XCTAssertEqual(verified.transitLegs.first?.departureTimeLabel, "12:04")
         let labels = verified.transitLegs.first?.upcomingDepartures.map(\.timeLabel) ?? []
         XCTAssertFalse(labels.contains("11:50"))
