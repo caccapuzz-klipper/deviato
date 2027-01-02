@@ -43,6 +43,7 @@ mod tests {
             max_transfers: 2,
             realtime: None,
             deviations: None,
+            weights: None,
         }
     }
 
@@ -409,5 +410,94 @@ mod tests {
             deviato_raptor_free_bytes(out_ptr, out_len);
             deviato_raptor_free_timetable(handle);
         }
+    }
+
+    #[test]
+    fn forbids_same_line_transfer_m1_to_m1() {
+        // Frequent M1 (every 3 min) + intermediate stop footpath between M1_B and M1_B2
+        // must NEVER produce M1 -> M1 (only direct M1).
+        let json = r#"{
+          "stops": [
+            ["M1_A", "1", "Metro Fermi", 45.0800, 7.6600, 1],
+            ["M1_B", "2", "Metro Rivoli", 45.0650, 7.6600, 1],
+            ["M1_B2", "3", "Metro Rivoli Bis", 45.0652, 7.6602, 1],
+            ["M1_C", "4", "Metro Porta Susa", 45.0500, 7.6600, 1]
+          ],
+          "patterns": [
+            {
+              "r": "METROU", "sn": "M1", "rt": 1, "d": 0, "h": "Bengasi",
+              "s": [0, 1, 3],
+              "t": [
+                ["m1_1", 7, 482, [0, 5, 5], [0, 5, 5]],
+                ["m1_2", 7, 485, [0, 5, 5], [0, 5, 5]],
+                ["m1_3", 7, 488, [0, 5, 5], [0, 5, 5]],
+                ["m1_4", 7, 491, [0, 5, 5], [0, 5, 5]]
+              ]
+            },
+            {
+              "r": "METROU", "sn": "M1", "rt": 1, "d": 0, "h": "Bengasi",
+              "s": [2, 3],
+              "t": [
+                ["m1_b1", 7, 490, [0, 5], [0, 5]],
+                ["m1_b2", 7, 493, [0, 5], [0, 5]]
+              ]
+            }
+          ],
+          "footpaths": [[], [[2, 40, 30.0]], [[1, 40, 30.0]], []]
+        }"#;
+        let tt = Timetable::from_bytes(json.as_bytes()).unwrap();
+        let req = base_request(8 * 3600, 1, None);
+        let opts = plan_trips(&tt, &req);
+        assert!(!opts.is_empty(), "expected direct M1 option");
+        for opt in &opts {
+            let keys: Vec<&str> = opt
+                .legs
+                .iter()
+                .filter(|l| l.leg_type == "transit")
+                .filter_map(|l| l.line.as_ref().map(|ln| ln.normalized_key.as_str()))
+                .collect();
+            let unique: std::collections::HashSet<&str> = keys.iter().copied().collect();
+            assert_eq!(
+                keys.len(),
+                unique.len(),
+                "option must never repeat a route/line: {keys:?}"
+            );
+            assert_eq!(keys, vec!["M1"]);
+        }
+    }
+
+    #[test]
+    fn insert_active_ride_picks_earlier_trip_boarded_downstream() {
+        // Trip 1 leaves A at 08:00, reaches B at 08:15, C at 08:25.
+        // Trip 2 leaves A at 08:03, reaches B at 08:05, C at 08:12 (earlier at C!).
+        // Origin can walk 22m to A (arr ~07:59) or 278m to B (arr ~08:04).
+        // At B, active_rides already has Trip 1 (boarded at 08:00 at A, passes B at 08:15);
+        // insert_active_ride must compare at B (08:15 vs 08:05) and keep Trip 2 -> arrive 08:12!
+        let json = r#"{
+          "stops": [
+            ["SA", "1", "StopA", 45.0802, 7.6600, 0],
+            ["SB", "2", "StopB", 45.0825, 7.6600, 0],
+            ["SC", "3", "StopC", 45.0500, 7.6600, 0]
+          ],
+          "patterns": [{
+            "r": "10U", "sn": "10", "rt": 0, "d": 0, "h": "StopC",
+            "s": [0, 1, 2],
+            "t": [
+              ["t_slow", 7, 480, [0, 15, 10], [0, 15, 10]],
+              ["t_fast", 7, 483, [0, 2, 7],   [0, 2, 7]]
+            ]
+          }],
+          "footpaths": [[], [], []]
+        }"#;
+        let tt = Timetable::from_bytes(json.as_bytes()).unwrap();
+        let req = base_request(7 * 3600 + 59 * 60, 1, None);
+        let opts = plan_trips(&tt, &req);
+        assert!(!opts.is_empty());
+        let earliest_arrival = opts.iter().map(|o| o.arrival_unix).min().unwrap();
+        assert_eq!(
+            earliest_arrival,
+            req.start_of_day_unix + 492 * 60,
+            "expected arrival at 08:12 (492m) via Trip 2 boarded at B"
+        );
     }
 }

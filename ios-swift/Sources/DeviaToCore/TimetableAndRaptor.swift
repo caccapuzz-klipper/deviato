@@ -405,6 +405,12 @@ public struct RaptorRouter: Sendable {
             let isDominated = transit.contains { other in
                 guard other.id != candidate.id else { return false }
                 guard !other.hasSkippedStop, !other.hasNoUpcomingFirstDeparture else { return false }
+                if other.transfers < candidate.transfers &&
+                   other.totalDurationSeconds <= candidate.totalDurationSeconds &&
+                   other.totalWalkMeters <= candidate.totalWalkMeters + 50.0 &&
+                   (!other.hasAnyDeviation || candidate.hasAnyDeviation) {
+                    return true
+                }
                 if other.transfers <= candidate.transfers &&
                    other.totalDurationSeconds <= candidate.totalDurationSeconds - 180 &&
                    other.totalWalkMeters <= candidate.totalWalkMeters + 100.0 {

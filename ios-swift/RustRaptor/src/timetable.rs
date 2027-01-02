@@ -1,3 +1,4 @@
+use crate::model::normalize_route_key;
 use flate2::read::GzDecoder;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -20,6 +21,7 @@ pub struct StopData {
 #[derive(Debug, Clone)]
 pub struct PatternData {
     pub route_id: String,
+    pub route_key_id: u32,
     pub short_name: String,
     pub long_name: Option<String>,
     pub color_hex: Option<String>,
@@ -138,6 +140,7 @@ impl Timetable {
             .sum();
 
         let mut patterns = Vec::with_capacity(raw.patterns.len());
+        let mut route_key_ids: HashMap<String, u32> = HashMap::new();
         let mut pattern_stops = Vec::with_capacity(total_stop_refs);
         let mut trips = Vec::with_capacity(total_trips);
         let mut trip_arr_mins = Vec::with_capacity(total_time_entries);
@@ -188,9 +191,13 @@ impl Timetable {
             let is_metro = rp.rt == Some(1)
                 || rp.sn.eq_ignore_ascii_case("M1")
                 || rp.r.eq_ignore_ascii_case("M1");
+            let norm_key = normalize_route_key(&rp.sn);
+            let next_key_id = route_key_ids.len() as u32;
+            let route_key_id = *route_key_ids.entry(norm_key).or_insert(next_key_id);
 
             patterns.push(PatternData {
                 route_id: rp.r,
+                route_key_id,
                 short_name: rp.sn,
                 long_name: rp.ln,
                 color_hex: rp.c,

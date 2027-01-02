@@ -693,4 +693,60 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         XCTAssertEqual(options.first?.transitLegs.map { $0.line?.shortName }, ["72", "99"])
         XCTAssertFalse(options.contains(where: { $0.transitLegs.map { $0.line?.shortName } == ["72", "10"] }))
     }
+
+    func testPruneDominatedOptionsRejectsStrictlyDominatedTransferRoute() {
+        let now = Date(timeIntervalSince1970: 1_767_260_000)
+        let l1 = TransitLine(routeId: "M1U", shortName: "M1", routeType: 1)
+        let l2 = TransitLine(routeId: "33U", shortName: "33", routeType: 3)
+        let s1 = TransitStop(id: "S1", code: "1", name: "S1", coordinate: GeoCoordinate(latitude: 45.07, longitude: 7.66))
+        let s2 = TransitStop(id: "S2", code: "2", name: "S2", coordinate: GeoCoordinate(latitude: 45.06, longitude: 7.66))
+        let s3 = TransitStop(id: "S3", code: "3", name: "S3", coordinate: GeoCoordinate(latitude: 45.05, longitude: 7.66))
+
+        let direct = TripOption(
+            id: "direct",
+            legs: [
+                TripLeg(type: .transit, fromName: "S1", toName: "S3", fromStop: s1, toStop: s3, line: l1, points: [s1.coordinate, s3.coordinate], distanceMeters: 2000, durationSeconds: 900)
+            ],
+            totalDurationSeconds: 900,
+            totalWalkMeters: 200,
+            transfers: 0,
+            hasAnyDeviation: false,
+            scoreMinutes: 15.0,
+            departureTime: now,
+            arrivalTime: now.addingTimeInterval(900)
+        )
+        let dominatedTransfer = TripOption(
+            id: "xfer_dominated",
+            legs: [
+                TripLeg(type: .transit, fromName: "S1", toName: "S2", fromStop: s1, toStop: s2, line: l1, points: [s1.coordinate, s2.coordinate], distanceMeters: 1000, durationSeconds: 450),
+                TripLeg(type: .transit, fromName: "S2", toName: "S3", fromStop: s2, toStop: s3, line: l2, points: [s2.coordinate, s3.coordinate], distanceMeters: 1000, durationSeconds: 510),
+            ],
+            totalDurationSeconds: 960,
+            totalWalkMeters: 220,
+            transfers: 1,
+            hasAnyDeviation: false,
+            scoreMinutes: 20.0,
+            departureTime: now,
+            arrivalTime: now.addingTimeInterval(960)
+        )
+        let lessWalkTransfer = TripOption(
+            id: "xfer_less_walk",
+            legs: [
+                TripLeg(type: .transit, fromName: "S1", toName: "S2", fromStop: s1, toStop: s2, line: l1, points: [s1.coordinate, s2.coordinate], distanceMeters: 1000, durationSeconds: 450),
+                TripLeg(type: .transit, fromName: "S2", toName: "S3", fromStop: s2, toStop: s3, line: l2, points: [s2.coordinate, s3.coordinate], distanceMeters: 1000, durationSeconds: 510),
+            ],
+            totalDurationSeconds: 960,
+            totalWalkMeters: 50,
+            transfers: 1,
+            hasAnyDeviation: false,
+            scoreMinutes: 19.0,
+            departureTime: now,
+            arrivalTime: now.addingTimeInterval(960)
+        )
+
+        let pruned = RaptorRouter().pruneDominatedOptions([direct, dominatedTransfer, lessWalkTransfer])
+        XCTAssertTrue(pruned.contains(where: { $0.id == "direct" }))
+        XCTAssertFalse(pruned.contains(where: { $0.id == "xfer_dominated" }), "strictly dominated 1-transfer option must be pruned even when <180s slower")
+        XCTAssertTrue(pruned.contains(where: { $0.id == "xfer_less_walk" }), "1-transfer option with meaningfully less walking should stay")
+    }
 }

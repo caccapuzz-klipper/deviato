@@ -8,6 +8,15 @@ description = "Data-oriented RAPTOR public transit routing engine for DeviaTo iO
 name = "deviato_raptor"
 crate-type = ["staticlib", "rlib"]
 
+[features]
+default = []
+tuner = []
+
+[[bin]]
+name = "tune"
+path = "src/bin/tune.rs"
+required-features = ["tuner"]
+
 [dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }

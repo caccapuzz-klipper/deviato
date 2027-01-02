@@ -1,11 +1,9 @@
 use crate::model::{
     format_minutes_of_day, haversine_meters, normalize_route_key, DeviationsInput,
     OutputDepartureRun, OutputDepartureStopTime, OutputLeg, OutputLine, OutputOption, OutputStop,
-    OutputUpcomingDeparture, PlanRequest, QueryTimeMode, RealtimeInput, StopDeparturesRequest,
-    AVOID_DEVIATIONS_PENALTY_MIN, DEFAULT_WALK_RADIUS_METERS, DEVIATION_BASE_PENALTY_MIN,
-    MAX_TRANSFERS, METRO_ACCESS_PENALTY_SEC, METRO_WALK_RADIUS_METERS, MIN_TRANSFER_MINUTES,
-    PREFER_LESS_METRO_RADIUS_METERS, PREFER_LESS_TRANSFER_RADIUS_METERS,
-    PREFER_LESS_WALK_RADIUS_METERS, TRANSFER_WALK_RADIUS_METERS, WALKING_SPEED_MPS,
+    OutputUpcomingDeparture, PlanRequest, QueryTimeMode, RealtimeInput, RoutingWeights,
+    StopDeparturesRequest, MAX_TRANSFERS, PREFER_LESS_METRO_RADIUS_METERS,
+    PREFER_LESS_TRANSFER_RADIUS_METERS, PREFER_LESS_WALK_RADIUS_METERS, WALKING_SPEED_MPS,
     WALK_DETOUR_FACTOR,
 };
 use crate::timetable::{PatternData, Timetable};
@@ -451,6 +449,7 @@ struct WindowContext<'a> {
     day_mask: u8,
     day_offset: Option<i32>,
     max_rounds: usize,
+    weights: RoutingWeights,
     tt: &'a Timetable,
     rt: &'a RealtimeIndex,
     dev: &'a DeviationsIndex<'a>,
@@ -462,15 +461,16 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
         return Vec::new();
     }
 
+    let weights = req.weights.unwrap_or_default();
     let walk_radius = if req.prefer_less_walking {
-        PREFER_LESS_WALK_RADIUS_METERS
+        PREFER_LESS_WALK_RADIUS_METERS.min(weights.default_walk_radius_m)
     } else {
-        DEFAULT_WALK_RADIUS_METERS
+        weights.default_walk_radius_m
     };
     let metro_radius = if req.prefer_less_walking {
-        PREFER_LESS_METRO_RADIUS_METERS
+        PREFER_LESS_METRO_RADIUS_METERS.min(weights.metro_walk_radius_m)
     } else {
-        METRO_WALK_RADIUS_METERS
+        weights.metro_walk_radius_m
     };
     let max_rounds = req.max_transfers.min(MAX_TRANSFERS) + 1;
 
@@ -481,7 +481,11 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
     if direct_dist <= 1800.0 {
         let road_dist = direct_dist * WALK_DETOUR_FACTOR;
         let walk_sec = ((road_dist / WALKING_SPEED_MPS).ceil() as i32).max(60);
-        let walk_weight = if req.prefer_less_walking { 35.0 } else { 140.0 };
+        let walk_weight = if req.prefer_less_walking {
+            weights.walk_weight_prefer_less
+        } else {
+            weights.walk_weight_normal
+        };
         let walk_score = f64::from(walk_sec) / 60.0 + road_dist / walk_weight;
         let dep_sec = if req.time_mode == QueryTimeMode::ArriveBy {
             (req.query_sec - walk_sec).max(0)
@@ -550,7 +554,7 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
                 ((road / WALKING_SPEED_MPS).ceil() as i32).max(30)
             };
             let metro_pen = if stop.is_metro && d_origin >= 15.0 {
-                METRO_ACCESS_PENALTY_SEC
+                weights.metro_access_penalty_sec
             } else {
                 0
             };
@@ -574,7 +578,7 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
                 ((road / WALKING_SPEED_MPS).ceil() as i32).max(30)
             };
             let metro_pen = if stop.is_metro && d_dest >= 15.0 {
-                METRO_ACCESS_PENALTY_SEC
+                weights.metro_access_penalty_sec
             } else {
                 0
             };
@@ -596,7 +600,7 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
         for (stop_idx, d, is_metro) in nearest.into_iter().take(4) {
             let road = d * WALK_DETOUR_FACTOR;
             let sec = ((road / WALKING_SPEED_MPS).ceil() as i32).max(30)
-                + if is_metro { METRO_ACCESS_PENALTY_SEC } else { 0 };
+                + if is_metro { weights.metro_access_penalty_sec } else { 0 };
             origin_access.push(AccessStop {
                 stop_idx,
                 walk_meters: road,
@@ -615,7 +619,7 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
         for (stop_idx, d, is_metro) in nearest.into_iter().take(4) {
             let road = d * WALK_DETOUR_FACTOR;
             let sec = ((road / WALKING_SPEED_MPS).ceil() as i32).max(30)
-                + if is_metro { METRO_ACCESS_PENALTY_SEC } else { 0 };
+                + if is_metro { weights.metro_access_penalty_sec } else { 0 };
             dest_egress[stop_idx as usize] = Some(EgressStop {
                 walk_meters: road,
                 walk_sec: sec,
@@ -658,6 +662,7 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
             day_mask: req.day_mask,
             day_offset: req.day_offset,
             max_rounds,
+            weights,
             tt,
             rt: &rt_index,
             dev: &dev_index,
@@ -697,6 +702,7 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
                     day_mask: y_mask,
                     day_offset: req.yesterday_day_offset,
                     max_rounds,
+                    weights,
                     tt,
                     rt: &rt_index,
                     dev: &dev_index,
@@ -717,27 +723,88 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
     prune_dominated_options(deduplicate_and_sort(opts))
 }
 
-fn insert_active_ride(rides: &mut [Option<ActiveRide>; MAX_LABELS], len: &mut usize, cand: ActiveRide) {
-    // Check if an existing active ride on the same or earlier trip dominates `cand`.
-    for ex in rides.iter().take(*len).flatten() {
-        let ex_earlier_or_equal = ex.trip_idx == cand.trip_idx || ex.board_sec <= cand.board_sec;
-        if ex_earlier_or_equal
-            && ex.board_cum_walk_m <= cand.board_cum_walk_m + 30.0
-            && (!ex.board_has_dev || cand.board_has_dev)
-        {
-            return;
+#[inline]
+fn active_ride_dep_at_pos(
+    ctx: &WindowContext<'_>,
+    pattern: &PatternData,
+    trip_idx: u32,
+    cur_pos: usize,
+    raw_s_idx: u32,
+) -> i32 {
+    let trip = &ctx.tt.trips[trip_idx as usize];
+    let Some(dep_min) = ctx.tt.trip_dep_min(trip, cur_pos) else {
+        return INF_SEC;
+    };
+    i32::from(dep_min) * 60 + ctx.rt.delay_seconds(pattern, trip_idx, raw_s_idx).unwrap_or(0)
+}
+
+#[inline]
+fn chain_uses_route(
+    scratch: &RaptorScratch,
+    tt: &Timetable,
+    mut label_id: i32,
+    route_key_id: u32,
+    route_id: &str,
+) -> bool {
+    let mut steps = 0;
+    while label_id >= 0 && steps < 16 {
+        steps += 1;
+        let lbl = scratch.arena[label_id as usize];
+        if !lbl.is_walk {
+            if let Some(p_idx) = lbl.pattern_idx {
+                let p = &tt.patterns[p_idx as usize];
+                if p.route_key_id == route_key_id || p.route_id == route_id {
+                    return true;
+                }
+            }
+        }
+        label_id = lbl.prev_label_id;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_active_ride(
+    rides: &mut [Option<ActiveRide>; MAX_LABELS],
+    len: &mut usize,
+    cand: ActiveRide,
+    cur_pos: usize,
+    raw_s_idx: u32,
+    ctx: &WindowContext<'_>,
+    pattern: &PatternData,
+) {
+    // Compare trips by their effective departure at `cur_pos` (NOT `ex.board_sec` from an earlier stop).
+    let mut deps_at_pos = [INF_SEC; MAX_LABELS];
+    for (idx, slot) in rides.iter().take(*len).enumerate() {
+        if let Some(ex) = slot {
+            let ex_dep_at_pos = if ex.trip_idx == cand.trip_idx {
+                cand.board_sec
+            } else {
+                active_ride_dep_at_pos(ctx, pattern, ex.trip_idx, cur_pos, raw_s_idx)
+            };
+            deps_at_pos[idx] = ex_dep_at_pos;
+            let ex_earlier_or_equal = ex_dep_at_pos <= cand.board_sec;
+            if ex_earlier_or_equal
+                && ex.board_cum_walk_m <= cand.board_cum_walk_m + 30.0
+                && (!ex.board_has_dev || cand.board_has_dev)
+            {
+                return;
+            }
         }
     }
 
-    // Remove existing rides dominated by `cand`.
+    // Remove existing rides dominated by `cand` at `cur_pos`.
     let mut write = 0usize;
+    let mut last_dep_at_pos = INF_SEC;
     for read in 0..*len {
         if let Some(ex) = rides[read] {
-            let cand_dominates = (cand.trip_idx == ex.trip_idx || cand.board_sec <= ex.board_sec)
+            let ex_dep_at_pos = deps_at_pos[read];
+            let cand_dominates = cand.board_sec <= ex_dep_at_pos
                 && cand.board_cum_walk_m <= ex.board_cum_walk_m + 30.0
                 && (!cand.board_has_dev || ex.board_has_dev);
             if !cand_dominates {
                 rides[write] = Some(ex);
+                last_dep_at_pos = ex_dep_at_pos;
                 write += 1;
             }
         }
@@ -746,7 +813,7 @@ fn insert_active_ride(rides: &mut [Option<ActiveRide>; MAX_LABELS], len: &mut us
         rides[write] = Some(cand);
         *len = write + 1;
     } else if let Some(last) = rides[MAX_LABELS - 1] {
-        if cand.board_sec < last.board_sec || cand.board_cum_walk_m + 30.0 < last.board_cum_walk_m {
+        if cand.board_sec < last_dep_at_pos || cand.board_cum_walk_m + 30.0 < last.board_cum_walk_m {
             rides[MAX_LABELS - 1] = Some(cand);
         }
     }
@@ -785,8 +852,12 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
     }
 
     let mut collected_options: Vec<ScoredOption> = Vec::new();
-    let min_transfer_sec = MIN_TRANSFER_MINUTES * 60;
-    let dest_slack_sec = if ctx.req.avoid_deviations { 900 } else { 600 };
+    let min_transfer_sec = ctx.weights.min_transfer_minutes.max(0) * 60;
+    let dest_slack_sec = if ctx.req.avoid_deviations {
+        ctx.weights.dest_slack_sec.max(900)
+    } else {
+        ctx.weights.dest_slack_sec
+    };
 
     for k in 1..=ctx.max_rounds {
         scratch.clear_queue();
@@ -930,6 +1001,19 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
                     }
 
                     for &(cand_sec, prev_id, cum_walk_m, has_dev) in &board_cands[..bc_len] {
+                        // Never board the same line/route already ridden earlier in this chain
+                        // (eliminates nonsensical M1 -> M1, X -> X, and A -> B -> A route loops).
+                        if k > 1
+                            && chain_uses_route(
+                                scratch,
+                                ctx.tt,
+                                prev_id,
+                                pattern.route_key_id,
+                                &pattern.route_id,
+                            )
+                        {
+                            continue;
+                        }
                         if let Some((found_t_idx, eff_dep_sec, delay_sec)) = find_earliest_trip(
                             ctx.tt,
                             p_idx,
@@ -950,7 +1034,15 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
                                 board_cum_walk_m: cum_walk_m,
                                 board_has_dev: has_dev,
                             };
-                            insert_active_ride(&mut active_rides, &mut active_len, ride);
+                            insert_active_ride(
+                                &mut active_rides,
+                                &mut active_len,
+                                ride,
+                                pos,
+                                raw_s_idx,
+                                ctx,
+                                pattern,
+                            );
                         }
                     }
                 }
@@ -971,9 +1063,9 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
         // Expand footpaths between stops for transfers in the next round.
         if k < ctx.max_rounds {
             let max_transfer_walk_m = if ctx.req.prefer_less_walking {
-                PREFER_LESS_TRANSFER_RADIUS_METERS
+                PREFER_LESS_TRANSFER_RADIUS_METERS.min(ctx.weights.transfer_walk_radius_m)
             } else {
-                TRANSFER_WALK_RADIUS_METERS
+                ctx.weights.transfer_walk_radius_m
             };
             let mut transit_marked = scratch.marked_list.clone();
             transit_marked.sort_unstable();
@@ -1176,6 +1268,36 @@ fn reconstruct_option(
     chain.reverse();
     if chain.is_empty() {
         return None;
+    }
+
+    // Defensive check against degenerate itineraries (same-route transfers, zero-hop legs, stop loops).
+    let mut used_route_keys: HashSet<u32> = HashSet::with_capacity(4);
+    let mut used_route_ids: HashSet<&str> = HashSet::with_capacity(4);
+    let mut visited_stops: HashSet<u32> = HashSet::with_capacity(8);
+    for (idx, lbl) in chain.iter().enumerate() {
+        if lbl.is_walk {
+            if idx == 0 {
+                visited_stops.insert(lbl.stop_idx);
+            } else if !visited_stops.insert(lbl.stop_idx) {
+                return None;
+            }
+        } else if let Some(p_idx) = lbl.pattern_idx {
+            let pattern = &ctx.tt.patterns[p_idx as usize];
+            if !used_route_keys.insert(pattern.route_key_id)
+                || !used_route_ids.insert(pattern.route_id.as_str())
+            {
+                return None;
+            }
+            let p_stops = ctx.tt.pattern_stop_slice(p_idx as usize);
+            let board_stop_idx = p_stops[lbl.board_stop_pos as usize];
+            if board_stop_idx == lbl.stop_idx || lbl.board_stop_pos >= lbl.alight_stop_pos {
+                return None;
+            }
+            visited_stops.insert(board_stop_idx);
+            if !visited_stops.insert(lbl.stop_idx) {
+                return None;
+            }
+        }
     }
 
     let initial_walk_sec = if chain[0].is_walk {
@@ -1394,12 +1516,16 @@ fn reconstruct_option(
     }
     let transfers = (transit_count as i32 - 1).max(0);
     let total_sec = (final_arr_sec - effective_start_sec).max(60);
-    let walk_weight = if ctx.req.prefer_less_walking { 35.0 } else { 140.0 };
+    let walk_weight = if ctx.req.prefer_less_walking {
+        ctx.weights.walk_weight_prefer_less
+    } else {
+        ctx.weights.walk_weight_normal
+    };
     let dev_penalty = if has_deviation {
         if ctx.req.avoid_deviations {
-            AVOID_DEVIATIONS_PENALTY_MIN
+            ctx.weights.avoid_deviations_penalty_min
         } else {
-            DEVIATION_BASE_PENALTY_MIN
+            ctx.weights.deviation_base_penalty_min
         }
     } else {
         0.0
@@ -1408,15 +1534,15 @@ fn reconstruct_option(
     let score = if ctx.req.time_mode == QueryTimeMode::ArriveBy {
         let early_buffer_min = f64::from((ctx.query_base_sec - final_arr_sec).max(0)) / 60.0;
         f64::from(total_sec) / 60.0
-            + f64::from(transfers) * 4.0
+            + f64::from(transfers) * ctx.weights.transfer_penalty_min
             + total_walk / walk_weight
             + dev_penalty
-            + early_buffer_min * 0.35
+            + early_buffer_min * ctx.weights.arrive_by_early_weight
     } else {
         let wait_from_query_min = f64::from((effective_start_sec - ctx.query_base_sec).max(0)) / 60.0;
         f64::from(total_sec) / 60.0
-            + wait_from_query_min * 0.45
-            + f64::from(transfers) * 4.0
+            + wait_from_query_min * ctx.weights.wait_from_query_weight
+            + f64::from(transfers) * ctx.weights.transfer_penalty_min
             + total_walk / walk_weight
             + dev_penalty
     };
@@ -1574,6 +1700,13 @@ pub fn prune_dominated_options(options: Vec<OutputOption>) -> Vec<OutputOption> 
         let is_dominated = transit.iter().enumerate().any(|(oi, other)| {
             if oi == ci || other.id == cand.id || other.has_skipped_stop {
                 return false;
+            }
+            if other.transfers < cand.transfers
+                && other.total_duration_seconds <= cand.total_duration_seconds
+                && other.total_walk_meters <= cand.total_walk_meters + 50.0
+                && (!other.has_any_deviation || cand.has_any_deviation)
+            {
+                return true;
             }
             if other.transfers <= cand.transfers
                 && other.total_duration_seconds <= cand.total_duration_seconds - 180

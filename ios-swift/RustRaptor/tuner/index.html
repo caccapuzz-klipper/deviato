@@ -1,0 +1,825 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DeviaTo RAPTOR Tuner</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <style>
+    :root {
+      --bg: #0f1116;
+      --panel: #171a22;
+      --card: #1f2430;
+      --border: #2c3344;
+      --text: #e8ecf4;
+      --muted: #98a2b3;
+      --accent: #facc15;
+      --blue: #3b82f6;
+      --red: #ef4444;
+      --green: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      height: 100vh;
+      overflow: hidden;
+    }
+    #sidebar {
+      width: 430px;
+      min-width: 370px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      padding: 14px;
+      gap: 10px;
+    }
+    #map {
+      flex: 1;
+      height: 100vh;
+      background: #0b0d12;
+    }
+    .leaflet-tile-pane {
+      filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(90%) saturate(75%);
+    }
+    h1 {
+      font-size: 16px;
+      margin: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .badge {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #232938;
+      color: var(--muted);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .badge.ok { color: #86efac; background: #163024; }
+    .badge.warn { color: #fca5a5; background: #3b191d; }
+    .section {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .row > * { flex: 1; }
+    label {
+      font-size: 11px;
+      color: var(--muted);
+      display: block;
+      margin-bottom: 3px;
+    }
+    select, input[type="time"], input[type="date"], input[type="text"] {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 8px;
+      font-size: 13px;
+    }
+    button {
+      background: #262d3d;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    button:hover { border-color: #4b556b; }
+    button.active-origin { border-color: var(--blue); color: #93c5fd; }
+    button.active-dest { border-color: var(--red); color: #fca5a5; }
+    button.primary { background: var(--accent); color: #111; border-color: var(--accent); }
+    button.gmaps { background: #1b362b; border-color: #2f6d52; color: #86efac; }
+    button.gmaps:hover { background: #224637; }
+    .search-wrap { position: relative; }
+    .search-row { display: flex; gap: 6px; }
+    .search-row input { flex: 1; }
+    .search-row button { flex: 0 0 auto; }
+    .suggestions {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 100%;
+      margin-top: 3px;
+      background: #141821;
+      border: 1px solid #3c465e;
+      border-radius: 8px;
+      z-index: 999;
+      max-height: 190px;
+      overflow-y: auto;
+      box-shadow: 0 10px 25px rgba(0,0,0,.55);
+      display: none;
+    }
+    .suggestions.open { display: block; }
+    .sug-item {
+      padding: 7px 9px;
+      font-size: 12px;
+      cursor: pointer;
+      border-bottom: 1px solid #222938;
+    }
+    .sug-item:last-child { border-bottom: none; }
+    .sug-item:hover { background: #222b3d; }
+    .coords {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: ui-monospace, monospace;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .checks {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px 14px;
+      font-size: 12px;
+    }
+    .checks label {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin: 0;
+      color: var(--text);
+      cursor: pointer;
+      font-size: 12px;
+    }
+    details summary {
+      cursor: pointer;
+      font-size: 13px;
+      font-weight: 600;
+      user-select: none;
+    }
+    .slider-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .slider-row {
+      display: grid;
+      grid-template-columns: 155px 1fr 48px;
+      gap: 8px;
+      align-items: center;
+      font-size: 11px;
+    }
+    .slider-row span.val {
+      text-align: right;
+      font-family: ui-monospace, monospace;
+      color: var(--accent);
+    }
+    .slider-row input[type="range"] {
+      width: 100%;
+      accent-color: var(--accent);
+    }
+    .results-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: var(--muted);
+      gap: 8px;
+    }
+    .cal-info {
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .option-card {
+      background: var(--card);
+      border: 1.5px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      cursor: pointer;
+      transition: border-color 0.12s;
+    }
+    .option-card:hover { border-color: #4f5d7a; }
+    .option-card.selected { border-color: var(--blue); background: #20283a; }
+    .opt-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+    }
+    .opt-dur { font-size: 17px; font-weight: 700; }
+    .opt-score { font-size: 11px; font-family: ui-monospace, monospace; color: var(--accent); }
+    .opt-meta { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .lines { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-top: 7px; }
+    .line-pill {
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #fff;
+      background: #334155;
+    }
+    .leg-list {
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      color: #cbd5e1;
+    }
+    .leg-item { display: flex; justify-content: space-between; gap: 6px; }
+    .warn { color: #f87171; font-size: 11px; font-weight: 600; margin-top: 4px; }
+    .dev-tag { color: #fbbf24; font-size: 11px; margin-top: 4px; }
+  </style>
+</head>
+<body>
+  <div id="sidebar">
+    <h1>
+      <span>DeviaTo RAPTOR Tuner</span>
+      <span class="badge" id="statusBadge">Caricamento...</span>
+    </h1>
+
+    <div class="section">
+      <div class="search-wrap">
+        <label for="originSearch">Da (indirizzo o punto a Torino)</label>
+        <div class="search-row">
+          <input id="originSearch" type="text" placeholder="Es. Piazza Castello, Corso..." />
+          <button id="originSearchBtn">Cerca</button>
+        </div>
+        <div class="suggestions" id="originSuggestions"></div>
+      </div>
+
+      <div class="search-wrap">
+        <label for="destSearch">A (indirizzo o punto a Torino)</label>
+        <div class="search-row">
+          <input id="destSearch" type="text" placeholder="Es. Politecnico di Torino..." />
+          <button id="destSearchBtn">Cerca</button>
+        </div>
+        <div class="suggestions" id="destSuggestions"></div>
+      </div>
+
+      <div>
+        <label for="scenarioSelect">Oppure scenario rapido</label>
+        <select id="scenarioSelect"></select>
+      </div>
+
+      <div class="row">
+        <button id="modeOriginBtn" class="active-origin">Click mappa: Origine (A)</button>
+        <button id="modeDestBtn">Destinazione (B)</button>
+        <button id="swapBtn" style="flex:0 0 auto;">Inverti</button>
+      </div>
+
+      <div class="coords">
+        <span id="originCoords">A: 45.0719, 7.6656</span>
+        <span id="destCoords">B: 45.0623, 7.6624</span>
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="queryDate">Data reale</label>
+          <input id="queryDate" type="date" />
+        </div>
+        <div>
+          <label for="queryTime">Ora</label>
+          <input id="queryTime" type="time" />
+        </div>
+        <div style="flex:0 0 auto; align-self:flex-end;">
+          <button id="nowBtn" class="primary">Adesso</button>
+        </div>
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="timeMode">Modalita'</label>
+          <select id="timeMode">
+            <option value="departNow">Parti ora</option>
+            <option value="departAt">Parti alle</option>
+            <option value="arriveBy">Arriva entro</option>
+          </select>
+        </div>
+        <div>
+          <label for="dayMask">Calendario</label>
+          <select id="dayMask">
+            <option value="1">Feriale</option>
+            <option value="2">Sabato</option>
+            <option value="4">Festivo</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="checks">
+        <label><input type="checkbox" id="alwaysNow" checked /> Usa sempre ora attuale</label>
+        <label><input type="checkbox" id="preferLessWalking" /> Meno a piedi</label>
+        <label><input type="checkbox" id="avoidDeviations" /> Evita deviazioni</label>
+        <label><input type="checkbox" id="useDeviations" checked /> Applica deviazioni live</label>
+      </div>
+
+      <div class="row">
+        <button id="openGoogleMapsBtn" class="gmaps">Apri su Google Maps (Confronta)</button>
+        <button id="refreshBtn" style="flex:0 0 auto;">Ricalcola</button>
+      </div>
+
+      <div class="cal-info" id="calInfo">Orari reali: verifica in corso...</div>
+    </div>
+
+    <div class="section">
+      <details>
+        <summary>Pesi Algoritmo (RoutingWeights)</summary>
+        <div class="slider-grid" id="sliders"></div>
+        <div class="row" style="margin-top:8px;">
+          <button id="resetWeightsBtn">Reset default</button>
+          <button id="copyWeightsBtn" class="primary">Copia JSON pesi</button>
+        </div>
+      </details>
+    </div>
+
+    <div class="results-header">
+      <span id="querySummary">Pronto</span>
+    </div>
+
+    <div id="optionsList" style="display:flex;flex-direction:column;gap:8px;"></div>
+  </div>
+
+  <div id="map"></div>
+
+  <script>
+    const DEFAULT_WEIGHTS = {
+      transferPenaltyMin: 4.0,
+      walkWeightNormal: 140.0,
+      walkWeightPreferLess: 35.0,
+      waitFromQueryWeight: 0.45,
+      arriveByEarlyWeight: 0.35,
+      metroAccessPenaltySec: 90,
+      minTransferMinutes: 2,
+      destSlackSec: 600,
+      deviationBasePenaltyMin: 3.5,
+      avoidDeviationsPenaltyMin: 12.0,
+      defaultWalkRadiusM: 650.0,
+      metroWalkRadiusM: 1200.0,
+      transferWalkRadiusM: 450.0
+    };
+
+    const SLIDER_SPECS = [
+      ["transferPenaltyMin", "Penalita' cambio (min)", 0, 15, 0.5],
+      ["walkWeightNormal", "Peso cammino (m/min)", 30, 300, 5],
+      ["walkWeightPreferLess", "Peso meno a piedi", 15, 150, 5],
+      ["waitFromQueryWeight", "Peso attesa partenza", 0, 1.5, 0.05],
+      ["arriveByEarlyWeight", "Peso anticipo arriveBy", 0, 1.5, 0.05],
+      ["metroAccessPenaltySec", "Penalita' metro (sec)", 0, 300, 15],
+      ["minTransferMinutes", "Min. cambio (min)", 0, 10, 1],
+      ["destSlackSec", "Dest slack (sec)", 0, 1800, 60],
+      ["deviationBasePenaltyMin", "Penalita' deviazione", 0, 20, 0.5],
+      ["avoidDeviationsPenaltyMin", "Evita deviazioni (min)", 0, 40, 1],
+      ["defaultWalkRadiusM", "Raggio fermata (m)", 200, 1500, 50],
+      ["metroWalkRadiusM", "Raggio metro (m)", 300, 2500, 50],
+      ["transferWalkRadiusM", "Raggio cambio (m)", 100, 1000, 25]
+    ];
+
+    let weights = { ...DEFAULT_WEIGHTS };
+    let origin = { lat: 45.0719, lon: 7.6656 };
+    let dest = { lat: 45.0623, lon: 7.6624 };
+    let clickTarget = "origin";
+    let lastOptions = [];
+    let selectedIndex = 0;
+    let healthMeta = null;
+
+    const map = L.map("map").setView([45.068, 7.672], 13);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      attribution: "&copy; OpenStreetMap contributors",
+      maxZoom: 19
+    }).addTo(map);
+
+    const routeLayer = L.layerGroup().addTo(map);
+
+    function makePinIcon(color, text) {
+      return L.divIcon({
+        className: "",
+        html: `<div style="width:26px;height:26px;border-radius:50%;background:${color};color:#fff;font-weight:700;font-size:12px;display:flex;align-items:center;justify-content:center;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.5)">${text}</div>`,
+        iconSize: [26, 26],
+        iconAnchor: [13, 13]
+      });
+    }
+
+    const originMarker = L.marker([origin.lat, origin.lon], { draggable: true, icon: makePinIcon("#3b82f6", "A") }).addTo(map);
+    const destMarker = L.marker([dest.lat, dest.lon], { draggable: true, icon: makePinIcon("#ef4444", "B") }).addTo(map);
+
+    originMarker.on("dragend", () => {
+      const p = originMarker.getLatLng();
+      origin = { lat: p.lat, lon: p.lng };
+      updateCoordsLabel();
+      runPlan();
+    });
+    destMarker.on("dragend", () => {
+      const p = destMarker.getLatLng();
+      dest = { lat: p.lat, lon: p.lng };
+      updateCoordsLabel();
+      runPlan();
+    });
+
+    map.on("click", (e) => {
+      if (clickTarget === "origin") {
+        origin = { lat: e.latlng.lat, lon: e.latlng.lng };
+        originMarker.setLatLng(e.latlng);
+        setClickTarget("dest");
+      } else {
+        dest = { lat: e.latlng.lat, lon: e.latlng.lng };
+        destMarker.setLatLng(e.latlng);
+        setClickTarget("origin");
+      }
+      updateCoordsLabel();
+      runPlan();
+    });
+
+    function setClickTarget(target) {
+      clickTarget = target;
+      document.getElementById("modeOriginBtn").className = target === "origin" ? "active-origin" : "";
+      document.getElementById("modeDestBtn").className = target === "dest" ? "active-dest" : "";
+    }
+
+    function updateCoordsLabel() {
+      document.getElementById("originCoords").textContent = `A: ${origin.lat.toFixed(4)}, ${origin.lon.toFixed(4)}`;
+      document.getElementById("destCoords").textContent = `B: ${dest.lat.toFixed(4)}, ${dest.lon.toFixed(4)}`;
+    }
+
+    function computeRomeNowFields() {
+      const now = new Date();
+      const parts = new Intl.DateTimeFormat("sv-SE", {
+        timeZone: "Europe/Rome",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false
+      }).formatToParts(now);
+      const get = (t) => parts.find((p) => p.type === t)?.value || "00";
+      const ymd = `${get("year")}-${get("month")}-${get("day")}`;
+      const hhmm = `${get("hour")}:${get("minute")}`;
+      return { ymd, hhmm };
+    }
+
+    function dayMaskForYmd(ymd) {
+      const [y, m, d] = ymd.split("-").map(Number);
+      if (!y || !m || !d) return 1;
+      const wd = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+      if (wd === 6) return 2;
+      if (wd === 0) return 4;
+      return 1;
+    }
+
+    function syncClockToNow() {
+      const { ymd, hhmm } = computeRomeNowFields();
+      document.getElementById("queryDate").value = ymd;
+      document.getElementById("queryTime").value = hhmm;
+      document.getElementById("dayMask").value = String(dayMaskForYmd(ymd));
+    }
+
+    function renderSliders() {
+      const container = document.getElementById("sliders");
+      container.innerHTML = "";
+      for (const [key, labelText, min, max, step] of SLIDER_SPECS) {
+        const row = document.createElement("div");
+        row.className = "slider-row";
+        const lbl = document.createElement("span");
+        lbl.textContent = labelText;
+        const input = document.createElement("input");
+        input.type = "range";
+        input.min = min;
+        input.max = max;
+        input.step = step;
+        input.value = weights[key];
+        const valSpan = document.createElement("span");
+        valSpan.className = "val";
+        valSpan.textContent = weights[key];
+        input.addEventListener("input", () => {
+          const num = step < 1 ? parseFloat(input.value) : parseInt(input.value, 10);
+          weights[key] = num;
+          valSpan.textContent = num;
+        });
+        input.addEventListener("change", () => runPlan());
+        row.appendChild(lbl);
+        row.appendChild(input);
+        row.appendChild(valSpan);
+        container.appendChild(row);
+      }
+    }
+
+    function parseTimeSec(hhmm) {
+      const [h, m] = (hhmm || "08:00").split(":").map(Number);
+      return ((h || 0) * 60 + (m || 0)) * 60;
+    }
+
+    function fmtUnix(unix) {
+      if (!unix) return "--:--";
+      const d = new Date(unix * 1000);
+      return d.toLocaleTimeString("it-IT", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Rome" });
+    }
+
+    function drawSelectedRoute() {
+      routeLayer.clearLayers();
+      const opt = lastOptions[selectedIndex];
+      if (!opt) return;
+
+      for (const leg of opt.legs) {
+        const latlngs = (leg.pointsLat || []).map((lat, idx) => [lat, leg.pointsLon[idx]]);
+        if (latlngs.length < 2) continue;
+        if (leg.type === "walk") {
+          L.polyline(latlngs, { color: "#94a3b8", weight: 4, dashArray: "6 7", opacity: 0.9 }).addTo(routeLayer);
+        } else {
+          const hex = leg.line?.colorHex ? `#${leg.line.colorHex.replace("#", "")}` : (leg.line?.shortName === "M1" ? "#ef4444" : "#38bdf8");
+          L.polyline(latlngs, { color: hex, weight: 5, opacity: 0.95 })
+            .bindPopup(`${leg.line?.shortName || "?"}: ${leg.fromName} -> ${leg.toName} (${leg.departureTimeLabel || ""})`)
+            .addTo(routeLayer);
+          for (const st of [leg.fromStop, leg.toStop]) {
+            if (!st) continue;
+            L.circleMarker([st.lat, st.lon], {
+              radius: 5,
+              color: "#fff",
+              weight: 2,
+              fillColor: hex,
+              fillOpacity: 1
+            }).bindTooltip(`${st.name} (${st.code || st.id})`).addTo(routeLayer);
+          }
+        }
+      }
+    }
+
+    function renderOptions() {
+      const list = document.getElementById("optionsList");
+      list.innerHTML = "";
+      if (!lastOptions.length) {
+        list.innerHTML = `<div class="option-card">Nessun percorso trovato per questa data/ora.</div>`;
+        routeLayer.clearLayers();
+        return;
+      }
+      if (selectedIndex >= lastOptions.length) selectedIndex = 0;
+
+      lastOptions.forEach((opt, idx) => {
+        const card = document.createElement("div");
+        card.className = "option-card" + (idx === selectedIndex ? " selected" : "");
+        card.onclick = () => {
+          selectedIndex = idx;
+          renderOptions();
+          drawSelectedRoute();
+        };
+
+        const durMin = Math.round(opt.totalDurationSeconds / 60);
+        const walkM = Math.round(opt.totalWalkMeters);
+        const tLegs = opt.legs.filter((l) => l.type === "transit");
+        const pills = tLegs.map((l) => {
+          const hex = l.line?.colorHex ? `#${l.line.colorHex.replace("#", "")}` : (l.line?.shortName === "M1" ? "#dc2626" : "#2563eb");
+          const alts = (l.alternativeLines || []).map((a) => a.shortName).filter((s, i, a) => a.indexOf(s) === i).join("/");
+          return `<span class="line-pill" style="background:${hex}">${alts || l.line?.shortName || "?"}</span>`;
+        }).join(`<span style="color:var(--muted)">&gt;</span>`);
+
+        const seenKeys = new Set();
+        let repeatedLine = false;
+        for (const l of tLegs) {
+          const k = l.line?.normalizedKey;
+          if (k && seenKeys.has(k)) repeatedLine = true;
+          if (k) seenKeys.add(k);
+        }
+
+        const legRows = opt.legs.map((l) => {
+          if (l.type === "walk") {
+            return `<div class="leg-item"><span>A piedi: ${l.fromName} -&gt; ${l.toName}</span><span>${Math.round(l.distanceMeters)} m</span></div>`;
+          }
+          const upcoming = (l.upcomingDepartures || []).slice(0, 3).map((u) => u.timeLabel).join(", ");
+          return `<div class="leg-item"><span><b>${l.line?.shortName}</b> ${l.fromName} -&gt; ${l.toName}${upcoming ? ` [${upcoming}]` : ""}</span><span>${l.departureTimeLabel || ""} (${l.stopCount}f)</span></div>`;
+        }).join("");
+
+        const devNotes = tLegs.filter((l) => l.hasDeviation).map((l) => `${l.line?.shortName}: ${l.deviationSummary || "deviazione attiva"}`);
+
+        card.innerHTML = `
+          <div class="opt-top">
+            <span class="opt-dur">${durMin} min</span>
+            <span class="opt-score">score ${opt.scoreMinutes.toFixed(1)}</span>
+          </div>
+          <div class="opt-meta">${fmtUnix(opt.departureUnix)} -&gt; ${fmtUnix(opt.arrivalUnix)} &middot; ${opt.transfers} cambi &middot; ${walkM} m a piedi</div>
+          <div class="lines">${pills || `<span class="badge">Solo a piedi</span>`}</div>
+          ${repeatedLine ? `<div class="warn">ANOMALIA: linea ripetuta!</div>` : ""}
+          ${devNotes.length ? `<div class="dev-tag">Avviso: ${devNotes.join(" | ")}</div>` : ""}
+          ${idx === selectedIndex ? `<div class="leg-list">${legRows}</div>` : ""}
+        `;
+        list.appendChild(card);
+      });
+      drawSelectedRoute();
+    }
+
+    async function searchTurinAddress(query, boxEl, targetType) {
+      const q = query.trim();
+      if (q.length < 3) {
+        boxEl.className = "suggestions";
+        return;
+      }
+      boxEl.innerHTML = `<div class="sug-item">Ricerca...</div>`;
+      boxEl.className = "suggestions open";
+      try {
+        const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=6&viewbox=7.52,45.16,7.80,44.96&bounded=1&accept-language=it&q=${encodeURIComponent(q + ", Torino")}`;
+        const res = await fetch(url);
+        const items = await res.json();
+        if (!items.length) {
+          boxEl.innerHTML = `<div class="sug-item">Nessun risultato a Torino</div>`;
+          return;
+        }
+        boxEl.innerHTML = "";
+        for (const item of items) {
+          const div = document.createElement("div");
+          div.className = "sug-item";
+          div.textContent = item.display_name.split(",").slice(0, 3).join(", ");
+          div.onclick = () => {
+            const pt = { lat: parseFloat(item.lat), lon: parseFloat(item.lon) };
+            if (targetType === "origin") {
+              origin = pt;
+              originMarker.setLatLng([pt.lat, pt.lon]);
+              document.getElementById("originSearch").value = div.textContent;
+            } else {
+              dest = pt;
+              destMarker.setLatLng([pt.lat, pt.lon]);
+              document.getElementById("destSearch").value = div.textContent;
+            }
+            boxEl.className = "suggestions";
+            updateCoordsLabel();
+            map.fitBounds([[origin.lat, origin.lon], [dest.lat, dest.lon]], { padding: [55, 55] });
+            runPlan();
+          };
+          boxEl.appendChild(div);
+        }
+      } catch (err) {
+        boxEl.innerHTML = `<div class="sug-item">Errore ricerca indirizzo</div>`;
+      }
+    }
+
+    async function runPlan() {
+      if (document.getElementById("alwaysNow").checked) {
+        syncClockToNow();
+      }
+      const dateYmd = document.getElementById("queryDate").value;
+      const payload = {
+        originLat: origin.lat,
+        originLon: origin.lon,
+        destLat: dest.lat,
+        destLon: dest.lon,
+        querySec: parseTimeSec(document.getElementById("queryTime").value),
+        dateYmd: dateYmd || null,
+        dayMask: parseInt(document.getElementById("dayMask").value, 10),
+        timeMode: document.getElementById("timeMode").value,
+        preferLessWalking: document.getElementById("preferLessWalking").checked,
+        avoidDeviations: document.getElementById("avoidDeviations").checked,
+        useDeviations: document.getElementById("useDeviations").checked,
+        weights
+      };
+
+      const res = await fetch("/api/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json();
+      lastOptions = data.options || [];
+      selectedIndex = 0;
+
+      const dayLabel = data.effectiveDayMask === 2 ? "Sabato" : (data.effectiveDayMask === 4 ? "Festivo" : "Feriale");
+      const offLabel = data.effectiveDayOffset === null || data.effectiveDayOffset === undefined
+        ? "fuori finestra 14gg (fallback mask)"
+        : `dayOffset=${data.effectiveDayOffset} (14gg GTFS esatto)`;
+      document.getElementById("calInfo").textContent =
+        `Data: ${data.effectiveDate} (${dayLabel}) · ${offLabel} · ${data.deviationsActive} deviazioni`;
+      document.getElementById("querySummary").textContent = `${data.queryMs.toFixed(1)} ms · ${lastOptions.length} opzioni`;
+      renderOptions();
+    }
+
+    async function init() {
+      renderSliders();
+      syncClockToNow();
+      updateCoordsLabel();
+
+      document.getElementById("originSearchBtn").onclick = () =>
+        searchTurinAddress(document.getElementById("originSearch").value, document.getElementById("originSuggestions"), "origin");
+      document.getElementById("destSearchBtn").onclick = () =>
+        searchTurinAddress(document.getElementById("destSearch").value, document.getElementById("destSuggestions"), "dest");
+      document.getElementById("originSearch").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") document.getElementById("originSearchBtn").click();
+      });
+      document.getElementById("destSearch").addEventListener("keydown", (e) => {
+        if (e.key === "Enter") document.getElementById("destSearchBtn").click();
+      });
+
+      document.getElementById("modeOriginBtn").onclick = () => setClickTarget("origin");
+      document.getElementById("modeDestBtn").onclick = () => setClickTarget("dest");
+      document.getElementById("swapBtn").onclick = () => {
+        const tmp = origin;
+        origin = dest;
+        dest = tmp;
+        originMarker.setLatLng([origin.lat, origin.lon]);
+        destMarker.setLatLng([dest.lat, dest.lon]);
+        updateCoordsLabel();
+        runPlan();
+      };
+
+      document.getElementById("nowBtn").onclick = () => {
+        document.getElementById("alwaysNow").checked = true;
+        syncClockToNow();
+        runPlan();
+      };
+      document.getElementById("queryDate").addEventListener("change", () => {
+        document.getElementById("alwaysNow").checked = false;
+        const ymd = document.getElementById("queryDate").value;
+        if (ymd) document.getElementById("dayMask").value = String(dayMaskForYmd(ymd));
+        runPlan();
+      });
+      document.getElementById("queryTime").addEventListener("change", () => {
+        document.getElementById("alwaysNow").checked = false;
+        runPlan();
+      });
+      document.getElementById("alwaysNow").addEventListener("change", () => {
+        if (document.getElementById("alwaysNow").checked) syncClockToNow();
+        runPlan();
+      });
+      for (const id of ["timeMode", "dayMask", "preferLessWalking", "avoidDeviations", "useDeviations"]) {
+        document.getElementById(id).addEventListener("change", runPlan);
+      }
+
+      document.getElementById("openGoogleMapsBtn").onclick = () => {
+        const url = `https://www.google.com/maps/dir/?api=1&origin=${origin.lat},${origin.lon}&destination=${dest.lat},${dest.lon}&travelmode=transit`;
+        window.open(url, "_blank", "noopener");
+      };
+      document.getElementById("refreshBtn").onclick = runPlan;
+      document.getElementById("resetWeightsBtn").onclick = () => {
+        weights = { ...DEFAULT_WEIGHTS };
+        renderSliders();
+        runPlan();
+      };
+      document.getElementById("copyWeightsBtn").onclick = async () => {
+        await navigator.clipboard.writeText(JSON.stringify(weights, null, 2));
+        document.getElementById("copyWeightsBtn").textContent = "Copiato!";
+        setTimeout(() => { document.getElementById("copyWeightsBtn").textContent = "Copia JSON pesi"; }, 1200);
+      };
+
+      const [healthRes, scenRes] = await Promise.all([fetch("/api/health"), fetch("/api/scenarios")]);
+      healthMeta = await healthRes.json();
+      const badge = document.getElementById("statusBadge");
+      if (healthMeta.todayDayOffset !== null && healthMeta.todayDayOffset !== undefined) {
+        badge.className = "badge ok";
+        badge.textContent = `GTFS OK · calStart ${healthMeta.calStart || "?"}`;
+      } else {
+        badge.className = "badge warn";
+        badge.textContent = `Fuori 14gg (calStart ${healthMeta.calStart || "?"})`;
+      }
+
+      const scenarios = await scenRes.json();
+      const sel = document.getElementById("scenarioSelect");
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = "-- Seleziona scenario --";
+      sel.appendChild(emptyOpt);
+      for (const sc of scenarios) {
+        const opt = document.createElement("option");
+        opt.value = sc.id;
+        opt.textContent = sc.name;
+        sel.appendChild(opt);
+      }
+      sel.onchange = () => {
+        const sc = scenarios.find((s) => s.id === sel.value);
+        if (!sc) return;
+        origin = { lat: sc.originLat, lon: sc.originLon };
+        dest = { lat: sc.destLat, lon: sc.destLon };
+        originMarker.setLatLng([origin.lat, origin.lon]);
+        destMarker.setLatLng([dest.lat, dest.lon]);
+        document.getElementById("timeMode").value = sc.timeMode;
+        document.getElementById("preferLessWalking").checked = !!sc.preferLessWalking;
+        document.getElementById("avoidDeviations").checked = !!sc.avoidDeviations;
+        if (!document.getElementById("alwaysNow").checked) {
+          document.getElementById("queryTime").value = sc.queryTime;
+        }
+        updateCoordsLabel();
+        map.fitBounds([[origin.lat, origin.lon], [dest.lat, dest.lon]], { padding: [55, 55] });
+        runPlan();
+      };
+
+      runPlan();
+    }
+
+    init();
+  </script>
+</body>
+</html>

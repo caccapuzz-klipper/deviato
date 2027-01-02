@@ -146,11 +146,8 @@ public actor TripPlannerService {
             verified = enriched
         }
 
-        let sorted = verified.sorted { lhs, rhs in
-            if lhs.scoreMinutes != rhs.scoreMinutes { return lhs.scoreMinutes < rhs.scoreMinutes }
-            return lhs.totalDurationSeconds < rhs.totalDurationSeconds
-        }
-        return raptor.pruneDominatedOptions(sorted)
+        let deduplicated = raptor.deduplicateAndSort(verified)
+        return raptor.pruneDominatedOptions(deduplicated)
     }
 
     private func fetchStopArrivalsWithTimeout(code: String, stopId: String, timeoutMs: Int = 4500) async -> StopArrivalsResponse? {
@@ -262,8 +259,19 @@ public actor TripPlannerService {
         }
         cache = await prefetchStopArrivals(for: hydratedTails, existing: cache)
 
+        let prefixLegs = Array(option.legs[..<missedIdx])
+        let usedKeys = Set(prefixLegs.compactMap { $0.line?.normalizedKey })
+        let usedRouteIds = Set(prefixLegs.compactMap { $0.line?.routeId })
+
         var bestReplacement: TripOption?
         for tail in hydratedTails where !tail.transitLegs.isEmpty {
+            let reusesPrefixLine = tail.transitLegs.contains { leg in
+                guard let line = leg.line else { return false }
+                return usedKeys.contains(line.normalizedKey) || usedRouteIds.contains(line.routeId)
+            }
+            if reusesPrefixLine {
+                continue
+            }
             let verifiedTail = await verifier.verify(
                 option: tail,
                 liveClient: liveClient,
@@ -279,8 +287,27 @@ public actor TripPlannerService {
                   !candTail.hasNoUpcomingFirstDeparture else {
                 continue
             }
-            let prefixLegs = Array(option.legs[..<missedIdx])
-            let combinedLegs = prefixLegs + candTail.legs
+            var combinedLegs = prefixLegs
+            if let lastPrefix = combinedLegs.last,
+               lastPrefix.type == .walk,
+               let firstTail = candTail.legs.first,
+               firstTail.type == .walk {
+                let mergedWalk = TripLeg(
+                    id: "\(lastPrefix.id)-m-\(firstTail.id)",
+                    type: .walk,
+                    fromName: lastPrefix.fromName,
+                    toName: firstTail.toName,
+                    fromStop: lastPrefix.fromStop,
+                    toStop: firstTail.toStop,
+                    points: lastPrefix.points + firstTail.points,
+                    distanceMeters: lastPrefix.distanceMeters + firstTail.distanceMeters,
+                    durationSeconds: lastPrefix.durationSeconds + firstTail.durationSeconds
+                )
+                combinedLegs[combinedLegs.count - 1] = mergedWalk
+                combinedLegs.append(contentsOf: candTail.legs.dropFirst())
+            } else {
+                combinedLegs.append(contentsOf: candTail.legs)
+            }
             let transitCount = combinedLegs.filter { $0.type == .transit }.count
             guard transitCount > 0, let depTime = option.departureTime else { continue }
             let totalSec = max(60, Int(tailArr.timeIntervalSince(depTime)))

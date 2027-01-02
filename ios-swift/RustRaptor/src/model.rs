@@ -87,6 +87,44 @@ pub struct DeviationsInput {
     pub blocked_stops_by_route: HashMap<String, Vec<String>>,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoutingWeights {
+    pub transfer_penalty_min: f64,
+    pub walk_weight_normal: f64,
+    pub walk_weight_prefer_less: f64,
+    pub wait_from_query_weight: f64,
+    pub arrive_by_early_weight: f64,
+    pub metro_access_penalty_sec: i32,
+    pub min_transfer_minutes: i32,
+    pub dest_slack_sec: i32,
+    pub deviation_base_penalty_min: f64,
+    pub avoid_deviations_penalty_min: f64,
+    pub default_walk_radius_m: f64,
+    pub metro_walk_radius_m: f64,
+    pub transfer_walk_radius_m: f64,
+}
+
+impl Default for RoutingWeights {
+    fn default() -> Self {
+        Self {
+            transfer_penalty_min: 4.0,
+            walk_weight_normal: 140.0,
+            walk_weight_prefer_less: 35.0,
+            wait_from_query_weight: 0.45,
+            arrive_by_early_weight: 0.35,
+            metro_access_penalty_sec: METRO_ACCESS_PENALTY_SEC,
+            min_transfer_minutes: MIN_TRANSFER_MINUTES,
+            dest_slack_sec: 600,
+            deviation_base_penalty_min: DEVIATION_BASE_PENALTY_MIN,
+            avoid_deviations_penalty_min: AVOID_DEVIATIONS_PENALTY_MIN,
+            default_walk_radius_m: DEFAULT_WALK_RADIUS_METERS,
+            metro_walk_radius_m: METRO_WALK_RADIUS_METERS,
+            transfer_walk_radius_m: TRANSFER_WALK_RADIUS_METERS,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanRequest {
@@ -113,6 +151,8 @@ pub struct PlanRequest {
     pub max_transfers: usize,
     pub realtime: Option<RealtimeInput>,
     pub deviations: Option<DeviationsInput>,
+    #[serde(default)]
+    pub weights: Option<RoutingWeights>,
 }
 
 fn default_max_transfers() -> usize {
