@@ -240,6 +240,9 @@ final class DepartureScheduleServiceTests: XCTestCase {
             XCTAssertTrue(s2.isRealtime)
         }
         XCTAssertTrue(board?.runs.contains(where: { $0.timeLabel == schedLabel && !$0.isRealtime }) ?? false)
+        // Separate tabs: liveRuns contains live run, scheduledRuns preserves original GTFS schedule!
+        XCTAssertEqual(board?.liveRuns.map(\.timeLabel), [liveLabel])
+        XCTAssertTrue(board?.scheduledRuns.contains(where: { $0.timeLabel == gtfsDepLabel && !$0.isRealtime }) ?? false)
     }
 
     func testFallbackEstimatesPreviousAndSubsequentStopTimesWithoutTimetable() async throws {

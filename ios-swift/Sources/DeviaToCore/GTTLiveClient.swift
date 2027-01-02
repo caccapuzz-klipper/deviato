@@ -20,37 +20,65 @@ public extension GTTLiveArrivalsFetching {
 public struct RealtimeDelayOverlay: Sendable, Equatable {
     public let tripDelaysSec: [String: Int]
     public let stopDelaysByTrip: [String: [String: Int]]
+    public let stopDelaysBySequence: [String: [Int: Int]]
+    public let stopTimesBySequence: [String: [Int: Int64]]
     public let skippedStopsByTrip: [String: Set<String>]
     public let cancelledTripIds: Set<String>
+    public let stopLiveDepartures: [String: [String: [Int]]]
     public let fetchedAt: Date
 
     public static let empty = RealtimeDelayOverlay(
         tripDelaysSec: [:],
         stopDelaysByTrip: [:],
+        stopDelaysBySequence: [:],
+        stopTimesBySequence: [:],
         skippedStopsByTrip: [:],
         cancelledTripIds: [],
+        stopLiveDepartures: [:],
         fetchedAt: .distantPast
     )
 
     public init(
         tripDelaysSec: [String: Int],
         stopDelaysByTrip: [String: [String: Int]],
+        stopDelaysBySequence: [String: [Int: Int]] = [:],
+        stopTimesBySequence: [String: [Int: Int64]] = [:],
         skippedStopsByTrip: [String: Set<String>] = [:],
         cancelledTripIds: Set<String>,
+        stopLiveDepartures: [String: [String: [Int]]] = [:],
         fetchedAt: Date = Date()
     ) {
         self.tripDelaysSec = tripDelaysSec
         self.stopDelaysByTrip = stopDelaysByTrip
+        self.stopDelaysBySequence = stopDelaysBySequence
+        self.stopTimesBySequence = stopTimesBySequence
         self.skippedStopsByTrip = skippedStopsByTrip
         self.cancelledTripIds = cancelledTripIds
+        self.stopLiveDepartures = stopLiveDepartures
         self.fetchedAt = fetchedAt
     }
 
     public var isEmpty: Bool {
         tripDelaysSec.isEmpty &&
         stopDelaysByTrip.isEmpty &&
+        stopDelaysBySequence.isEmpty &&
+        stopTimesBySequence.isEmpty &&
         skippedStopsByTrip.isEmpty &&
-        cancelledTripIds.isEmpty
+        cancelledTripIds.isEmpty &&
+        stopLiveDepartures.isEmpty
+    }
+
+    public func withStopLiveDepartures(_ map: [String: [String: [Int]]]) -> RealtimeDelayOverlay {
+        RealtimeDelayOverlay(
+            tripDelaysSec: tripDelaysSec,
+            stopDelaysByTrip: stopDelaysByTrip,
+            stopDelaysBySequence: stopDelaysBySequence,
+            stopTimesBySequence: stopTimesBySequence,
+            skippedStopsByTrip: skippedStopsByTrip,
+            cancelledTripIds: cancelledTripIds,
+            stopLiveDepartures: map,
+            fetchedAt: fetchedAt
+        )
     }
 
     public func delaySeconds(for pattern: TimetablePattern, trip: TimetableTrip, stopId: String) -> Int? {
@@ -272,6 +300,8 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         var reader = ProtoReader(bytes: [UInt8](data))
         var tripDelays: [String: Int] = [:]
         var stopDelays: [String: [String: Int]] = [:]
+        var stopDelaysBySeq: [String: [Int: Int]] = [:]
+        var stopTimesBySeq: [String: [Int: Int64]] = [:]
         var skippedStops: [String: Set<String>] = [:]
         var cancelled: Set<String> = []
 
@@ -281,6 +311,8 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
                     entityBytes,
                     tripDelays: &tripDelays,
                     stopDelays: &stopDelays,
+                    stopDelaysBySeq: &stopDelaysBySeq,
+                    stopTimesBySeq: &stopTimesBySeq,
                     skippedStops: &skippedStops,
                     cancelled: &cancelled
                 )
@@ -292,6 +324,8 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         return RealtimeDelayOverlay(
             tripDelaysSec: tripDelays,
             stopDelaysByTrip: stopDelays,
+            stopDelaysBySequence: stopDelaysBySeq,
+            stopTimesBySequence: stopTimesBySeq,
             skippedStopsByTrip: skippedStops,
             cancelledTripIds: cancelled,
             fetchedAt: now
@@ -302,6 +336,8 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         _ bytes: [UInt8],
         tripDelays: inout [String: Int],
         stopDelays: inout [String: [String: Int]],
+        stopDelaysBySeq: inout [String: [Int: Int]],
+        stopTimesBySeq: inout [String: [Int: Int64]],
         skippedStops: inout [String: Set<String>],
         cancelled: inout Set<String>
     ) {
@@ -312,6 +348,8 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
                     tuBytes,
                     tripDelays: &tripDelays,
                     stopDelays: &stopDelays,
+                    stopDelaysBySeq: &stopDelaysBySeq,
+                    stopTimesBySeq: &stopTimesBySeq,
                     skippedStops: &skippedStops,
                     cancelled: &cancelled
                 )
@@ -325,6 +363,8 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         _ bytes: [UInt8],
         tripDelays: inout [String: Int],
         stopDelays: inout [String: [String: Int]],
+        stopDelaysBySeq: inout [String: [Int: Int]],
+        stopTimesBySeq: inout [String: [Int: Int64]],
         skippedStops: inout [String: Set<String>],
         cancelled: inout Set<String>
     ) {
@@ -368,6 +408,8 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         }
 
         var perStop: [String: Int] = [:]
+        var perSeqDelay: [Int: Int] = [:]
+        var perSeqTime: [Int: Int64] = [:]
         var skipped: Set<String> = []
         var lastKnownDelay = headerDelay
 
@@ -380,11 +422,17 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
                 }
                 continue
             }
+            if let seq = stu.stopSequence, let absTime = stu.departureTime ?? stu.arrivalTime {
+                perSeqTime[seq] = absTime
+            }
             let effectiveDelay = stu.departureDelay ?? stu.arrivalDelay ?? lastKnownDelay
             if let d = effectiveDelay {
                 lastKnownDelay = d
                 if !stu.stopId.isEmpty {
                     perStop[stu.stopId] = d
+                }
+                if let seq = stu.stopSequence {
+                    perSeqDelay[seq] = d
                 }
                 if tripDelays[tripId] == nil {
                     tripDelays[tripId] = d
@@ -394,6 +442,12 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
 
         if !perStop.isEmpty {
             stopDelays[tripId] = perStop
+        }
+        if !perSeqDelay.isEmpty {
+            stopDelaysBySeq[tripId] = perSeqDelay
+        }
+        if !perSeqTime.isEmpty {
+            stopTimesBySeq[tripId] = perSeqTime
         }
         if !skipped.isEmpty {
             skippedStops[tripId] = skipped
@@ -421,21 +475,38 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
         return (tripId, routeId, schedRel)
     }
 
-    private static func parseStopTimeUpdate(_ bytes: [UInt8]) -> (stopId: String, arrivalDelay: Int?, departureDelay: Int?, scheduleRelationship: Int?) {
+    private static func parseStopTimeUpdate(_ bytes: [UInt8]) -> (
+        stopSequence: Int?,
+        stopId: String,
+        arrivalDelay: Int?,
+        arrivalTime: Int64?,
+        departureDelay: Int?,
+        departureTime: Int64?,
+        scheduleRelationship: Int?
+    ) {
         var reader = ProtoReader(bytes: bytes)
+        var stopSequence: Int?
         var stopId = ""
         var arrDelay: Int?
+        var arrTime: Int64?
         var depDelay: Int?
+        var depTime: Int64?
         var schedRel: Int?
         while let (field, wire) = reader.readTag() {
             switch (field, wire) {
+            case (1, 0): // stop_sequence
+                if let v = reader.readVarint() { stopSequence = Int(v) }
             case (2, 2): // arrival (StopTimeEvent)
                 if let evBytes = reader.readLengthDelimited() {
-                    arrDelay = parseStopTimeEventDelay(evBytes)
+                    let ev = parseStopTimeEvent(evBytes)
+                    arrDelay = ev.delay
+                    arrTime = ev.time
                 }
             case (3, 2): // departure (StopTimeEvent)
                 if let evBytes = reader.readLengthDelimited() {
-                    depDelay = parseStopTimeEventDelay(evBytes)
+                    let ev = parseStopTimeEvent(evBytes)
+                    depDelay = ev.delay
+                    depTime = ev.time
                 }
             case (4, 2): // stop_id
                 stopId = reader.readString() ?? ""
@@ -445,18 +516,26 @@ public struct GTTLiveClient: GTTLiveArrivalsFetching, Sendable {
                 reader.skip(wireType: wire)
             }
         }
-        return (stopId, arrDelay, depDelay, schedRel)
+        return (stopSequence, stopId, arrDelay, arrTime, depDelay, depTime, schedRel)
     }
 
-    private static func parseStopTimeEventDelay(_ bytes: [UInt8]) -> Int? {
+    private static func parseStopTimeEvent(_ bytes: [UInt8]) -> (delay: Int?, time: Int64?) {
         var reader = ProtoReader(bytes: bytes)
+        var delay: Int?
+        var time: Int64?
         while let (field, wire) = reader.readTag() {
-            if field == 1 && wire == 0 {
-                return reader.readInt32()
+            switch (field, wire) {
+            case (1, 0):
+                delay = reader.readInt32()
+            case (2, 0):
+                if let v = reader.readVarint() {
+                    time = Int64(bitPattern: v)
+                }
+            default:
+                reader.skip(wireType: wire)
             }
-            reader.skip(wireType: wire)
         }
-        return nil
+        return (delay, time)
     }
 
     // MARK: - Live Vehicles (GTFS-RT Protobuf)

@@ -66,6 +66,7 @@ public struct DepartureScheduleService: Sendable {
         }
 
         var mergedByTimeLabel: [String: ScheduledDepartureRun] = [:]
+        var pureLiveByTimeLabel: [String: ScheduledDepartureRun] = [:]
         for run in gtfsRuns {
             insertOrUpgrade(run, into: &mergedByTimeLabel)
         }
@@ -161,6 +162,9 @@ public struct DepartureScheduleService: Sendable {
                         stops: stops
                     )
                     insertOrUpgrade(run, into: &mergedByTimeLabel)
+                    if arrival.isRealtime {
+                        insertOrUpgrade(run, into: &pureLiveByTimeLabel)
+                    }
                 }
             }
         }
@@ -224,6 +228,21 @@ public struct DepartureScheduleService: Sendable {
                 .sorted { $0.departureDate < $1.departureDate }
                 .prefix(12)
         )
+        let pureLiveRuns = leg.isMetroStatic
+            ? []
+            : Array(
+                pureLiveByTimeLabel.values
+                    .sorted { $0.departureDate < $1.departureDate }
+                    .prefix(12)
+            )
+        let sortedGTFS = Array(
+            gtfsRuns
+                .sorted { $0.departureDate < $1.departureDate }
+                .prefix(16)
+        )
+        let pureScheduledRuns = sortedGTFS.isEmpty
+            ? runs.filter { !$0.isRealtime }
+            : sortedGTFS
 
         return LegDeparturesBoard(
             line: line,
@@ -233,7 +252,9 @@ public struct DepartureScheduleService: Sendable {
             shape: selectedShape,
             reports: reports,
             skippedStopIds: skippedStopIds,
-            runs: runs
+            runs: runs,
+            liveRuns: pureLiveRuns,
+            scheduledRuns: pureScheduledRuns
         )
     }
 

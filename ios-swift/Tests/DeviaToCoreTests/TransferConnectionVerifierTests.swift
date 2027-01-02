@@ -161,10 +161,10 @@ final class TransferConnectionVerifierTests: XCTestCase {
         )
         let mock = MockLiveClient(responses: ["3001": StopArrivalsResponse(stopCode: "3001", lines: [])])
 
-        // With includeScheduledTrips = true (default): kept visible with light +8 min tie-breaker.
+        // With includeScheduledTrips = true (default): strongly penalized (+25 min) so live routes win.
         let (verifiedScheduled, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now, includeScheduledTrips: true)
         XCTAssertTrue(verifiedScheduled.hasNoUpcomingFirstDeparture)
-        XCTAssertEqual(verifiedScheduled.scoreMinutes, 18, accuracy: 0.1)
+        XCTAssertEqual(verifiedScheduled.scoreMinutes, 35, accuracy: 0.1)
 
         // With includeScheduledTrips = false: full +40 min penalty applied.
         let (verifiedStrict, _) = await TransferConnectionVerifier().verify(option: opt, liveClient: mock, now: now, includeScheduledTrips: false)
@@ -795,5 +795,107 @@ final class TransferConnectionVerifierTests: XCTestCase {
         XCTAssertFalse(labels.contains("11:52"))
         XCTAssertFalse(labels.contains("11:55"))
         XCTAssertTrue(labels.contains("12:04"))
+    }
+
+    func testVerifierPrefersLiveWithin15MinOverEarlierScheduledGhostAndRanksLiveAboveScheduled() async {
+        let now = at(16, 00)
+        let stopA = TransitStop(id: "SA", code: "4030", name: "Corso Regina", coordinate: .turinCenter)
+        let stopB = TransitStop(id: "SB", code: "4031", name: "Porta Susa", coordinate: .turinCenter)
+        let stopM = TransitStop(id: "SM", code: "M1", name: "Metro Porta Susa", coordinate: .turinCenter)
+
+        // Ghost scheduled bus at 16:02 vs genuine live bus at 16:06 (delta 4m <= 15m): must pick 16:06 Live!
+        let liveLeg = TripLeg(
+            type: .transit,
+            fromName: stopA.name,
+            toName: stopB.name,
+            fromStop: stopA,
+            toStop: stopB,
+            line: TransitLine(routeId: "72U", shortName: "72"),
+            points: [],
+            distanceMeters: 1500,
+            durationSeconds: 360,
+            scheduledDeparture: at(16, 02),
+            scheduledArrival: at(16, 08)
+        )
+        let liveOpt = TripOption(
+            id: "opt-live",
+            legs: [liveLeg],
+            totalDurationSeconds: 480,
+            totalWalkMeters: 0,
+            transfers: 0,
+            scoreMinutes: 14,
+            departureTime: now,
+            arrivalTime: at(16, 08)
+        )
+        let schedOpt = TripOption(
+            id: "opt-sched",
+            legs: [
+                TripLeg(
+                    type: .transit,
+                    fromName: stopA.name,
+                    toName: stopB.name,
+                    fromStop: stopA,
+                    toStop: stopB,
+                    line: TransitLine(routeId: "67U", shortName: "67"),
+                    points: [],
+                    distanceMeters: 1500,
+                    durationSeconds: 360,
+                    scheduledDeparture: at(16, 01),
+                    scheduledArrival: at(16, 07)
+                ),
+            ],
+            totalDurationSeconds: 420,
+            totalWalkMeters: 0,
+            transfers: 0,
+            scoreMinutes: 8,
+            departureTime: now,
+            arrivalTime: at(16, 07)
+        )
+        let metroOpt = TripOption(
+            id: "opt-metro",
+            legs: [
+                TripLeg(
+                    type: .transit,
+                    fromName: stopM.name,
+                    toName: stopB.name,
+                    fromStop: stopM,
+                    toStop: stopB,
+                    line: TransitLine(routeId: "METROU", shortName: "M1", routeType: 1),
+                    points: [],
+                    distanceMeters: 2000,
+                    durationSeconds: 360,
+                    scheduledDeparture: at(16, 04),
+                    scheduledArrival: at(16, 10),
+                    isMetroStatic: true
+                ),
+            ],
+            totalDurationSeconds: 600,
+            totalWalkMeters: 0,
+            transfers: 0,
+            scoreMinutes: 12,
+            departureTime: now,
+            arrivalTime: at(16, 10)
+        )
+
+        let mock = MockLiveClient(responses: [
+            "4030": StopArrivalsResponse(stopCode: "4030", lines: [
+                LineArrivals(linea: "72", direzione: "CENTRO", passaggi: [
+                    StopArrival(orario: "16:02", isRealtime: false),
+                    StopArrival(orario: "16:06", isRealtime: true),
+                ]),
+                LineArrivals(linea: "67", direzione: "CENTRO", passaggi: [
+                    StopArrival(orario: "16:01", isRealtime: false),
+                ]),
+            ]),
+        ])
+
+        let (vLive, _) = await TransferConnectionVerifier().verify(option: liveOpt, liveClient: mock, now: now)
+        let (vSched, _) = await TransferConnectionVerifier().verify(option: schedOpt, liveClient: mock, now: now)
+        let (vMetro, _) = await TransferConnectionVerifier().verify(option: metroOpt, liveClient: mock, now: now)
+
+        XCTAssertEqual(vLive.transitLegs.first?.departureTimeLabel, "16:06")
+        XCTAssertTrue(vLive.transitLegs.first?.isRealtime ?? false)
+        XCTAssertLessThan(vLive.scoreMinutes, vSched.scoreMinutes, "Live 72 must outrank scheduled-only 67")
+        XCTAssertLessThan(vMetro.scoreMinutes, vSched.scoreMinutes, "Static Metro M1 must stay competitive ahead of un-tracked scheduled bus")
     }
 }

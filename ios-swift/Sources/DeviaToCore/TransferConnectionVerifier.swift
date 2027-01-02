@@ -138,16 +138,18 @@ public struct TransferConnectionVerifier: Sendable {
 
             if isFirstTransit {
                 // PHASE 1: Validate boarding departure at origin stop.
-                // Allow catching an earlier live bus arriving right after `now + initialWalkSeconds`
-                // even when RAPTOR tightened `option.departureTime` forward for a later scheduled run.
+                // Prefer Live GPS departures arriving within 15 min of the earliest scheduled run.
                 let earliestStopArrival = min(cursorTime, now.addingTimeInterval(TimeInterval(initialWalkSeconds)))
                 let earliest = earliestStopArrival.addingTimeInterval(-60)
                 let matches = findDepartures(in: arrivi, lines: targetLines, expectedHeadsign: leg.headsign, earliestBoardTime: earliest, refNow: now, calendar: calendar)
-                if let match = matches.first {
+                if let match = selectPreferredMatch(from: matches) {
                     let dep = match.departure
                     if dep < cursorTime {
                         startTime = max(now, dep.addingTimeInterval(TimeInterval(-initialWalkSeconds)))
                         cursorTime = startTime.addingTimeInterval(TimeInterval(initialWalkSeconds))
+                    }
+                    if !match.isRealtime {
+                        penaltyMinutes += includeScheduledTrips ? 22.0 : GTTConfig.noUpcomingDeparturePenaltyMinutes
                     }
                     let arr = dep.addingTimeInterval(TimeInterval(rideSec))
                     let newWait = max(0, Int(dep.timeIntervalSince(cursorTime)))
@@ -174,9 +176,9 @@ public struct TransferConnectionVerifier: Sendable {
                     )
                     cursorTime = arr
                 } else {
-                    // When includeScheduledTrips is true, keep scheduled routes visible right after live ones
-                    // (light +8 min tie-breaker). Otherwise apply the full +40 min penalty.
-                    penaltyMinutes += includeScheduledTrips ? 8.0 : GTTConfig.noUpcomingDeparturePenaltyMinutes
+                    // Strongly prioritize live-tracked surface routes over scheduled-only ones
+                    // while keeping Metro M1 competitive on its static schedule.
+                    penaltyMinutes += includeScheduledTrips ? 25.0 : GTTConfig.noUpcomingDeparturePenaltyMinutes
                     let dep = leg.scheduledDeparture ?? cursorTime.addingTimeInterval(TimeInterval(leg.waitSeconds))
                     let arr = dep.addingTimeInterval(TimeInterval(rideSec))
                     let merged = mergeUpcomingDepartures(
@@ -204,8 +206,11 @@ public struct TransferConnectionVerifier: Sendable {
                 let earliestBoard = estimatedArrival.addingTimeInterval(TimeInterval(requiredBuffer * 60))
                 let matches = findDepartures(in: arrivi, lines: targetLines, expectedHeadsign: leg.headsign, earliestBoardTime: earliestBoard, refNow: now, calendar: calendar)
 
-                if let match = matches.first {
+                if let match = selectPreferredMatch(from: matches) {
                     let matchedDep = match.departure
+                    if !match.isRealtime {
+                        penaltyMinutes += includeScheduledTrips ? 12.0 : 15.0
+                    }
                     let margin = Int(floor(matchedDep.timeIntervalSince(estimatedArrival) / 60.0))
                     let missedPlanned: Bool
                     if let planned = leg.scheduledDeparture {
@@ -273,7 +278,7 @@ public struct TransferConnectionVerifier: Sendable {
                         status: includeScheduledTrips ? .scheduledOnly : .missed,
                         checkedAt: now
                     )
-                    penaltyMinutes += includeScheduledTrips ? 4.0 : 15.0
+                    penaltyMinutes += includeScheduledTrips ? 14.0 : 15.0
                     let merged = mergeUpcomingDepartures(
                         liveMatches: matches,
                         existingScheduled: leg.upcomingDepartures,
@@ -321,6 +326,15 @@ public struct TransferConnectionVerifier: Sendable {
         let departure: Date
         let isRealtime: Bool
         let matchedLineName: String
+    }
+
+    private func selectPreferredMatch(from matches: [DepartureMatch]) -> DepartureMatch? {
+        guard let firstAny = matches.first else { return nil }
+        if let firstLive = matches.first(where: \.isRealtime),
+           firstLive.departure.timeIntervalSince(firstAny.departure) <= 15 * 60 {
+            return firstLive
+        }
+        return firstAny
     }
 
     private func findDepartures(

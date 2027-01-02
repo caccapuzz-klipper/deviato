@@ -73,9 +73,15 @@ pub struct RealtimeInput {
     #[serde(default)]
     pub stop_delays_by_trip: HashMap<String, HashMap<String, i32>>,
     #[serde(default)]
+    pub stop_delays_by_sequence: HashMap<String, HashMap<String, i32>>,
+    #[serde(default)]
+    pub stop_times_by_sequence: HashMap<String, HashMap<String, i64>>,
+    #[serde(default)]
     pub skipped_stops_by_trip: HashMap<String, Vec<String>>,
     #[serde(default)]
     pub cancelled_trip_ids: Vec<String>,
+    #[serde(default)]
+    pub stop_live_departures: HashMap<String, HashMap<String, Vec<i32>>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]

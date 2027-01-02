@@ -127,9 +127,8 @@ mod tests {
         req.dest_lon = 7.680;
         req.realtime = Some(RealtimeInput {
             trip_delays_sec: delays,
-            stop_delays_by_trip: HashMap::new(),
-            skipped_stops_by_trip: HashMap::new(),
             cancelled_trip_ids: vec!["t_cancel".to_string(), "m_static".to_string()],
+            ..Default::default()
         });
 
         let res = plan_trips(&tt, &req);
@@ -499,5 +498,115 @@ mod tests {
             req.start_of_day_unix + 492 * 60,
             "expected arrival at 08:12 (492m) via Trip 2 boarded at B"
         );
+    }
+
+    #[test]
+    fn test_gtfsrt_stop_sequence_delay_and_absolute_time() {
+        let json = r#"{
+          "stops": [
+            ["S0", "1", "Cap", 45.080, 7.660, 0],
+            ["S1", "2", "Mid", 45.070, 7.660, 0],
+            ["S2", "3", "End", 45.050, 7.660, 0]
+          ],
+          "patterns": [
+            {
+              "r": "10U", "sn": "10", "rt": 0, "d": 0, "h": "End",
+              "s": [0, 1, 2],
+              "t": [["t_seq", 7, 485, [0, 5, 5], [0, 5, 5]]]
+            },
+            {
+              "r": "4U", "sn": "4", "rt": 0, "d": 0, "h": "End",
+              "s": [1, 2],
+              "t": [["t_abs", 7, 495, [0, 10], [0, 10]]]
+            }
+          ],
+          "footpaths": [[], [], []]
+        }"#;
+        let tt = Timetable::from_bytes(json.as_bytes()).unwrap();
+
+        // 1) stop_sequence = 1 (pos 0) has +180s delay -> t_seq departs S0 at 08:08 (488m) & propagates to S2 (08:18)
+        let mut seq_delays = HashMap::new();
+        seq_delays.insert("t_seq".to_string(), HashMap::from([("1".to_string(), 180)]));
+
+        // 2) stop_sequence = 1 (pos 0 on pattern 4U) has absolute unix time = start + 492m (08:12, -3m early vs 08:15!)
+        let mut req = base_request(8 * 3600, 1, None);
+        let mut seq_times = HashMap::new();
+        seq_times.insert(
+            "t_abs".to_string(),
+            HashMap::from([("1".to_string(), req.start_of_day_unix + 492 * 60)]),
+        );
+        req.realtime = Some(RealtimeInput {
+            stop_delays_by_sequence: seq_delays,
+            stop_times_by_sequence: seq_times,
+            ..Default::default()
+        });
+
+        let opts = plan_trips(&tt, &req);
+        let leg10 = opts
+            .iter()
+            .filter_map(|o| o.legs.iter().find(|l| l.line.as_ref().is_some_and(|ln| ln.short_name == "10")))
+            .next()
+            .expect("expected line 10");
+        assert!(leg10.is_realtime);
+        assert_eq!(leg10.departure_time_label.as_deref(), Some("08:08"));
+        assert_eq!(leg10.realtime_delay_seconds, Some(180));
+
+        // Walk from (45.080, 7.660) to S1 at (45.070, 7.660) is ~1110m > 650m, so query from S1 for t_abs.
+        let mut req_s1 = base_request(8 * 3600 + 8 * 60, 1, None);
+        req_s1.origin_lat = 45.070;
+        req_s1.realtime = req.realtime.clone();
+        let opts_s1 = plan_trips(&tt, &req_s1);
+        let leg4 = opts_s1
+            .iter()
+            .filter_map(|o| o.legs.iter().find(|l| l.line.as_ref().is_some_and(|ln| ln.short_name == "4")))
+            .next()
+            .expect("expected line 4");
+        assert!(leg4.is_realtime);
+        assert_eq!(leg4.departure_time_label.as_deref(), Some("08:12"));
+        assert_eq!(leg4.realtime_delay_seconds, Some(-180));
+    }
+
+    #[test]
+    fn test_palina_live_departures_injection_into_raptor() {
+        // Line 15 has scheduled 08:04 (no live).
+        // Line 72 has scheduled 08:15, but palina `stop_live_departures` reports live GPS at 08:06!
+        // RAPTOR must catch 72 at 08:06 with is_realtime = true and rank it ahead of scheduled-only 15.
+        let json = r#"{
+          "stops": [
+            ["S0", "1", "Start", 45.080, 7.660, 0],
+            ["S1", "2", "End", 45.050, 7.660, 0]
+          ],
+          "patterns": [
+            {
+              "r": "15U", "sn": "15", "rt": 0, "d": 0, "h": "End",
+              "s": [0, 1],
+              "t": [["t15", 7, 484, [0, 10], [0, 10]]]
+            },
+            {
+              "r": "72U", "sn": "72", "rt": 3, "d": 0, "h": "End",
+              "s": [0, 1],
+              "t": [["t72", 7, 495, [0, 10], [0, 10]]]
+            }
+          ],
+          "footpaths": [[], []]
+        }"#;
+        let tt = Timetable::from_bytes(json.as_bytes()).unwrap();
+        let mut req = base_request(8 * 3600, 1, None);
+        let mut palina = HashMap::new();
+        palina.insert(
+            "S0".to_string(),
+            HashMap::from([("72".to_string(), vec![8 * 3600 + 6 * 60])]),
+        );
+        req.realtime = Some(RealtimeInput {
+            stop_live_departures: palina,
+            ..Default::default()
+        });
+
+        let opts = plan_trips(&tt, &req);
+        let top = opts.first().expect("expected top option");
+        let top_leg = top.legs.iter().find(|l| l.leg_type == "transit").unwrap();
+        assert_eq!(top_leg.line.as_ref().unwrap().short_name, "72");
+        assert!(top_leg.is_realtime);
+        assert_eq!(top_leg.departure_time_label.as_deref(), Some("08:06"));
     }
 }

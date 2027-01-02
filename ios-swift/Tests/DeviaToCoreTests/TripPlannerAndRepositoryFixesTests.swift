@@ -749,4 +749,46 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         XCTAssertFalse(pruned.contains(where: { $0.id == "xfer_dominated" }), "strictly dominated 1-transfer option must be pruned even when <180s slower")
         XCTAssertTrue(pruned.contains(where: { $0.id == "xfer_less_walk" }), "1-transfer option with meaningfully less walking should stay")
     }
+
+    func testGTTLiveClientParsesStopSequenceDelayAndAbsoluteTimeProtobuf() {
+        func varint(_ value: UInt64) -> [UInt8] {
+            var v = value
+            var out: [UInt8] = []
+            while true {
+                if v < 0x80 {
+                    out.append(UInt8(v))
+                    break
+                } else {
+                    out.append(UInt8(v & 0x7F) | 0x80)
+                    v >>= 7
+                }
+            }
+            return out
+        }
+        func fieldBytes(_ fn: Int, _ bytes: [UInt8]) -> [UInt8] {
+            varint(UInt64((fn << 3) | 2)) + varint(UInt64(bytes.count)) + bytes
+        }
+        func fieldVarint(_ fn: Int, _ v: UInt64) -> [UInt8] {
+            varint(UInt64(fn << 3)) + varint(v)
+        }
+
+        // TripDescriptor: trip_id = "28706311U"
+        let td = fieldBytes(1, Array("28706311U".utf8))
+        // StopTimeUpdate #1: stop_sequence=37, arrival={delay: 240}
+        let ev1 = fieldVarint(1, UInt64(bitPattern: Int64(240)))
+        let stu1 = fieldVarint(1, 37) + fieldBytes(2, ev1)
+        // StopTimeUpdate #2: stop_sequence=38, departure={time: 1767260000}
+        let ev2 = fieldVarint(2, 1_767_260_000)
+        let stu2 = fieldVarint(1, 38) + fieldBytes(3, ev2)
+
+        let tu = fieldBytes(1, td) + fieldBytes(2, stu1) + fieldBytes(2, stu2)
+        let entity = fieldBytes(1, Array("e1".utf8)) + fieldBytes(3, tu)
+        let feed = fieldBytes(2, entity)
+
+        let overlay = GTTLiveClient.parseTripUpdatesProtobuf(Data(feed))
+        XCTAssertFalse(overlay.isEmpty)
+        XCTAssertEqual(overlay.stopDelaysBySequence["28706311U"]?[37], 240)
+        XCTAssertEqual(overlay.stopTimesBySequence["28706311U"]?[38], 1_767_260_000)
+        XCTAssertEqual(overlay.tripDelaysSec["28706311U"], 240)
+    }
 }

@@ -157,13 +157,17 @@ struct EgressStop {
 }
 
 /// Pre-indexed GTFS-RT state keyed by `trip_idx` (`u32`) and `stop_idx` (`u32`)
-/// so the inner RAPTOR loop performs O(1) indexed/hash lookups with zero string cloning.
+/// plus optional palina `PassaggiRT` live departures keyed by `(stop_idx, route_key_id)`,
+/// so the inner RAPTOR loop performs O(1) / O(log N) lookups with zero string cloning.
 struct RealtimeIndex {
     is_empty: bool,
     cancelled: HashSet<u32>,
     trip_delay: HashMap<u32, i32>,
     stop_delays: HashMap<u32, HashMap<u32, i32>>,
+    stop_delays_by_seq: HashMap<u32, Vec<(u16, i32)>>,
+    stop_times_by_seq: HashMap<u32, Vec<(u16, i64)>>,
     skipped_stops: HashMap<u32, HashSet<u32>>,
+    stop_live_deps: HashMap<(u32, u32), Vec<i32>>,
 }
 
 impl RealtimeIndex {
@@ -174,7 +178,10 @@ impl RealtimeIndex {
                 cancelled: HashSet::new(),
                 trip_delay: HashMap::new(),
                 stop_delays: HashMap::new(),
+                stop_delays_by_seq: HashMap::new(),
+                stop_times_by_seq: HashMap::new(),
                 skipped_stops: HashMap::new(),
+                stop_live_deps: HashMap::new(),
             };
         };
 
@@ -207,6 +214,42 @@ impl RealtimeIndex {
             }
         }
 
+        let mut stop_delays_by_seq = HashMap::with_capacity(rt.stop_delays_by_sequence.len());
+        for (tid, per_seq) in &rt.stop_delays_by_sequence {
+            if let Some(&t_idx) = tt.trip_id_to_idx.get(tid) {
+                let mut vec: Vec<(u16, i32)> = per_seq
+                    .iter()
+                    .filter_map(|(seq_str, &d)| {
+                        let seq: usize = seq_str.parse().ok()?;
+                        let pos = u16::try_from(seq.saturating_sub(1)).ok()?;
+                        Some((pos, d))
+                    })
+                    .collect();
+                if !vec.is_empty() {
+                    vec.sort_unstable_by_key(|&(p, _)| p);
+                    stop_delays_by_seq.insert(t_idx, vec);
+                }
+            }
+        }
+
+        let mut stop_times_by_seq = HashMap::with_capacity(rt.stop_times_by_sequence.len());
+        for (tid, per_seq) in &rt.stop_times_by_sequence {
+            if let Some(&t_idx) = tt.trip_id_to_idx.get(tid) {
+                let mut vec: Vec<(u16, i64)> = per_seq
+                    .iter()
+                    .filter_map(|(seq_str, &t)| {
+                        let seq: usize = seq_str.parse().ok()?;
+                        let pos = u16::try_from(seq.saturating_sub(1)).ok()?;
+                        Some((pos, t))
+                    })
+                    .collect();
+                if !vec.is_empty() {
+                    vec.sort_unstable_by_key(|&(p, _)| p);
+                    stop_times_by_seq.insert(t_idx, vec);
+                }
+            }
+        }
+
         let mut skipped_stops = HashMap::with_capacity(rt.skipped_stops_by_trip.len());
         for (tid, sids) in &rt.skipped_stops_by_trip {
             if let Some(&t_idx) = tt.trip_id_to_idx.get(tid) {
@@ -222,17 +265,52 @@ impl RealtimeIndex {
             }
         }
 
+        let mut route_key_to_id: HashMap<String, u32> = HashMap::new();
+        for p in &tt.patterns {
+            let norm = normalize_route_key(&p.short_name);
+            route_key_to_id.entry(norm).or_insert(p.route_key_id);
+        }
+
+        let mut stop_live_deps: HashMap<(u32, u32), Vec<i32>> =
+            HashMap::with_capacity(rt.stop_live_departures.len() * 2);
+        for (sid, by_line) in &rt.stop_live_departures {
+            let Some(&s_idx) = tt.stop_id_to_idx.get(sid) else {
+                continue;
+            };
+            for (raw_line, secs) in by_line {
+                let norm = normalize_route_key(raw_line);
+                let Some(&rk_id) = route_key_to_id.get(&norm) else {
+                    continue;
+                };
+                if secs.is_empty() {
+                    continue;
+                }
+                let entry = stop_live_deps.entry((s_idx, rk_id)).or_default();
+                entry.extend_from_slice(secs);
+            }
+        }
+        for vec in stop_live_deps.values_mut() {
+            vec.sort_unstable();
+            vec.dedup();
+        }
+
         let is_empty = cancelled.is_empty()
             && trip_delay.is_empty()
             && stop_delays.is_empty()
-            && skipped_stops.is_empty();
+            && stop_delays_by_seq.is_empty()
+            && stop_times_by_seq.is_empty()
+            && skipped_stops.is_empty()
+            && stop_live_deps.is_empty();
 
         Self {
             is_empty,
             cancelled,
             trip_delay,
             stop_delays,
+            stop_delays_by_seq,
+            stop_times_by_seq,
             skipped_stops,
+            stop_live_deps,
         }
     }
 
@@ -252,12 +330,46 @@ impl RealtimeIndex {
     }
 
     #[inline]
-    fn delay_seconds(&self, pattern: &PatternData, trip_idx: u32, stop_idx: u32) -> Option<i32> {
+    fn live_departures_for(&self, stop_idx: u32, route_key_id: u32) -> Option<&[i32]> {
+        if self.is_empty {
+            return None;
+        }
+        self.stop_live_deps
+            .get(&(stop_idx, route_key_id))
+            .map(Vec::as_slice)
+    }
+
+    #[inline]
+    fn delay_seconds_at(
+        &self,
+        pattern: &PatternData,
+        trip_idx: u32,
+        pos: usize,
+        stop_idx: u32,
+        sched_sec: i32,
+        start_of_day_unix: i64,
+    ) -> Option<i32> {
         if pattern.is_metro || self.is_empty {
             return None;
         }
         if let Some(d) = self.stop_delays.get(&trip_idx).and_then(|m| m.get(&stop_idx)) {
             return Some(*d);
+        }
+        let pos_u16 = u16::try_from(pos).unwrap_or(u16::MAX);
+        if let Some(entries) = self.stop_times_by_seq.get(&trip_idx) {
+            if let Ok(idx) = entries.binary_search_by_key(&pos_u16, |&(p, _)| p) {
+                let abs_unix = entries[idx].1;
+                let diff = abs_unix - (start_of_day_unix + i64::from(sched_sec));
+                if (-1800..=7200).contains(&diff) {
+                    return Some(diff as i32);
+                }
+            }
+        }
+        if let Some(entries) = self.stop_delays_by_seq.get(&trip_idx) {
+            let part = entries.partition_point(|&(p, _)| p <= pos_u16);
+            if part > 0 {
+                return Some(entries[part - 1].1);
+            }
         }
         self.trip_delay.get(&trip_idx).copied()
     }
@@ -727,15 +839,27 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
 fn active_ride_dep_at_pos(
     ctx: &WindowContext<'_>,
     pattern: &PatternData,
-    trip_idx: u32,
+    ride: &ActiveRide,
     cur_pos: usize,
     raw_s_idx: u32,
 ) -> i32 {
-    let trip = &ctx.tt.trips[trip_idx as usize];
+    let trip = &ctx.tt.trips[ride.trip_idx as usize];
     let Some(dep_min) = ctx.tt.trip_dep_min(trip, cur_pos) else {
         return INF_SEC;
     };
-    i32::from(dep_min) * 60 + ctx.rt.delay_seconds(pattern, trip_idx, raw_s_idx).unwrap_or(0)
+    let sched_sec = i32::from(dep_min) * 60;
+    let delay = ctx
+        .rt
+        .delay_seconds_at(
+            pattern,
+            ride.trip_idx,
+            cur_pos,
+            raw_s_idx,
+            sched_sec,
+            ctx.start_of_day_unix,
+        )
+        .or(ride.delay_sec);
+    sched_sec + delay.unwrap_or(0)
 }
 
 #[inline]
@@ -780,7 +904,7 @@ fn insert_active_ride(
             let ex_dep_at_pos = if ex.trip_idx == cand.trip_idx {
                 cand.board_sec
             } else {
-                active_ride_dep_at_pos(ctx, pattern, ex.trip_idx, cur_pos, raw_s_idx)
+                active_ride_dep_at_pos(ctx, pattern, ex, cur_pos, raw_s_idx)
             };
             deps_at_pos[idx] = ex_dep_at_pos;
             let ex_earlier_or_equal = ex_dep_at_pos <= cand.board_sec;
@@ -902,8 +1026,19 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
                         let Some(arr_min) = ctx.tt.trip_arr_min(trip, pos) else {
                             continue;
                         };
-                        let delay = ctx.rt.delay_seconds(pattern, ride.trip_idx, raw_s_idx);
-                        let arr_sec = i32::from(arr_min) * 60 + delay.unwrap_or(0);
+                        let sched_arr_sec = i32::from(arr_min) * 60;
+                        let delay = ctx
+                            .rt
+                            .delay_seconds_at(
+                                pattern,
+                                ride.trip_idx,
+                                pos,
+                                raw_s_idx,
+                                sched_arr_sec,
+                                ctx.start_of_day_unix,
+                            )
+                            .or(ride.delay_sec);
+                        let arr_sec = sched_arr_sec + delay.unwrap_or(0);
                         if arr_sec < ride.board_sec {
                             continue;
                         }
@@ -1014,22 +1149,26 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
                         {
                             continue;
                         }
-                        if let Some((found_t_idx, eff_dep_sec, delay_sec)) = find_earliest_trip(
-                            ctx.tt,
-                            p_idx,
-                            pos,
-                            raw_s_idx,
-                            cand_sec,
-                            ctx.day_offset,
-                            ctx.day_mask,
-                            ctx.rt,
-                        ) {
+                        if let Some((found_t_idx, eff_dep_sec, delay_sec, is_live)) =
+                            find_earliest_trip(
+                                ctx.tt,
+                                p_idx,
+                                pos,
+                                raw_s_idx,
+                                cand_sec,
+                                ctx.start_of_day_unix,
+                                ctx.req.start_of_day_unix,
+                                ctx.day_offset,
+                                ctx.day_mask,
+                                ctx.rt,
+                            )
+                        {
                             let ride = ActiveRide {
                                 trip_idx: found_t_idx,
                                 board_pos: pos as u16,
                                 board_sec: eff_dep_sec,
                                 delay_sec,
-                                is_rt: !pattern.is_metro && delay_sec.is_some(),
+                                is_rt: !pattern.is_metro && is_live,
                                 prev_label_id: prev_id,
                                 board_cum_walk_m: cum_walk_m,
                                 board_has_dev: has_dev,
@@ -1126,10 +1265,12 @@ fn find_earliest_trip(
     stop_pos: usize,
     stop_idx: u32,
     earliest_sec: i32,
+    start_of_day_unix: i64,
+    req_start_of_day_unix: i64,
     day_offset: Option<i32>,
     day_mask: u8,
     rt: &RealtimeIndex,
-) -> Option<(u32, i32, Option<i32>)> {
+) -> Option<(u32, i32, Option<i32>, bool)> {
     let pattern = &tt.patterns[p_idx];
     let (trip_start, trip_end) = tt.pattern_trip_range(p_idx);
     let trip_count = trip_end - trip_start;
@@ -1169,9 +1310,8 @@ fn find_earliest_trip(
         }
     }
 
-    let mut best_trip_idx: Option<u32> = None;
-    let mut best_dep_sec = i32::MAX;
-    let mut best_delay_sec: Option<i32> = None;
+    let mut best_any: Option<(u32, i32, Option<i32>)> = None;
+    let mut best_live: Option<(u32, i32, i32)> = None;
 
     for t_idx in (trip_start + start_offset)..trip_end {
         let trip = &tt.trips[t_idx];
@@ -1189,16 +1329,80 @@ fn find_earliest_trip(
         if start_offset > 0 && sched_sec > max_dep_sec + 600 {
             break;
         }
-        let delay = rt.delay_seconds(pattern, t_u32, stop_idx);
+        let delay = rt.delay_seconds_at(
+            pattern,
+            t_u32,
+            stop_pos,
+            stop_idx,
+            sched_sec,
+            start_of_day_unix,
+        );
         let eff_dep = sched_sec + delay.unwrap_or(0);
-        if eff_dep >= earliest_sec && eff_dep <= max_dep_sec && eff_dep < best_dep_sec {
-            best_dep_sec = eff_dep;
-            best_trip_idx = Some(t_u32);
-            best_delay_sec = delay;
+        if eff_dep >= earliest_sec && eff_dep <= max_dep_sec {
+            if best_any.is_none_or(|(_, b, _)| eff_dep < b) {
+                best_any = Some((t_u32, eff_dep, delay));
+            }
+            if let Some(d) = delay {
+                if !pattern.is_metro && best_live.is_none_or(|(_, b, _)| eff_dep < b) {
+                    best_live = Some((t_u32, eff_dep, d));
+                }
+            }
         }
     }
 
-    best_trip_idx.map(|t| (t, best_dep_sec, best_delay_sec))
+    // Also match pre-fetched palina `PassaggiRT` live departures directly into RAPTOR.
+    if !pattern.is_metro {
+        if let Some(live_secs) = rt.live_departures_for(stop_idx, pattern.route_key_id) {
+            let shift_sec = (req_start_of_day_unix - start_of_day_unix) as i32;
+            let palina_max = earliest_sec + 75 * 60;
+            for &raw_live_sec in live_secs {
+                let live_sec = raw_live_sec + shift_sec;
+                if live_sec < earliest_sec || live_sec > palina_max {
+                    continue;
+                }
+                let mut best_match: Option<(u32, i32, i32)> = None; // (trip_idx, abs_diff, sched_sec)
+                for t_idx in trip_start..trip_end {
+                    let trip = &tt.trips[t_idx];
+                    if !trip.runs_on(day_offset, day_mask) {
+                        continue;
+                    }
+                    let Some(dep_min) = tt.trip_dep_min(trip, stop_pos) else {
+                        continue;
+                    };
+                    let t_u32 = t_idx as u32;
+                    if rt.is_cancelled(pattern, t_u32)
+                        || rt.is_stop_skipped(pattern, t_u32, stop_idx)
+                    {
+                        continue;
+                    }
+                    let sched_sec = i32::from(dep_min) * 60;
+                    let diff = (sched_sec - live_sec).abs();
+                    if diff <= 25 * 60 && best_match.is_none_or(|(_, bd, _)| diff < bd) {
+                        best_match = Some((t_u32, diff, sched_sec));
+                    }
+                }
+                if let Some((m_trip, _, m_sched)) = best_match {
+                    let eff_delay = live_sec - m_sched;
+                    if best_live.is_none_or(|(_, b, _)| live_sec < b) {
+                        best_live = Some((m_trip, live_sec, eff_delay));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some((lt, ldep, ldelay)) = best_live {
+        if let Some((at, adep, adelay)) = best_any {
+            if ldep <= adep + 15 * 60 {
+                return Some((lt, ldep, Some(ldelay), true));
+            }
+            return Some((at, adep, adelay, adelay.is_some()));
+        }
+        return Some((lt, ldep, Some(ldelay), true));
+    }
+
+    best_any.map(|(t, dep, d)| (t, dep, d, d.is_some()))
 }
 
 fn scheduled_upcoming_departures(
@@ -1531,12 +1735,30 @@ fn reconstruct_option(
         0.0
     };
 
+    let live_penalty_min = if !ctx.rt.is_empty {
+        let mut pen = 0.0;
+        let mut seen_t = 0usize;
+        for leg in &legs {
+            if leg.leg_type != "transit" {
+                continue;
+            }
+            seen_t += 1;
+            if !leg.is_metro_static && !leg.is_realtime {
+                pen += if seen_t == 1 { 6.0 } else { 3.0 };
+            }
+        }
+        pen
+    } else {
+        0.0
+    };
+
     let score = if ctx.req.time_mode == QueryTimeMode::ArriveBy {
         let early_buffer_min = f64::from((ctx.query_base_sec - final_arr_sec).max(0)) / 60.0;
         f64::from(total_sec) / 60.0
             + f64::from(transfers) * ctx.weights.transfer_penalty_min
             + total_walk / walk_weight
             + dev_penalty
+            + live_penalty_min
             + early_buffer_min * ctx.weights.arrive_by_early_weight
     } else {
         let wait_from_query_min = f64::from((effective_start_sec - ctx.query_base_sec).max(0)) / 60.0;
@@ -1545,6 +1767,7 @@ fn reconstruct_option(
             + f64::from(transfers) * ctx.weights.transfer_penalty_min
             + total_walk / walk_weight
             + dev_penalty
+            + live_penalty_min
     };
 
     let sig: String = legs

@@ -4,6 +4,11 @@ import SwiftUI
 
 // MARK: - Level 2: Google Maps-Style "Partenze" Sheet
 
+private enum DeparturesTab: String, CaseIterable {
+    case live
+    case scheduled
+}
+
 struct LegDeparturesListView: View {
     @Environment(AppStore.self) private var store
     let leg: TripLeg
@@ -14,6 +19,7 @@ struct LegDeparturesListView: View {
     @State private var board: LegDeparturesBoard?
     @State private var isLoading = true
     @State private var alertsExpanded = false
+    @State private var selectedTab: DeparturesTab = .live
 
     private var legColor: Color {
         DeviaToTheme.tripLegColor(
@@ -42,14 +48,37 @@ struct LegDeparturesListView: View {
                         alertBanner(reports: board.reports, lineName: board.line.shortName)
                     }
 
-                    if board.runs.isEmpty {
-                        Text("Nessuna partenza imminente trovata per questa fermata.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 20)
+                    Picker("Tipo di orario", selection: $selectedTab) {
+                        Text("Live (\(board.liveRuns.count))").tag(DeparturesTab.live)
+                        Text("Programmati (\(board.scheduledRuns.count))").tag(DeparturesTab.scheduled)
+                    }
+                    .pickerStyle(.segmented)
+
+                    let displayedRuns = (selectedTab == .live) ? board.liveRuns : board.scheduledRuns
+                    if displayedRuns.isEmpty {
+                        VStack(spacing: 10) {
+                            Text(selectedTab == .live
+                                 ? (leg.isMetroStatic
+                                    ? "La Metro M1 usa solo orari programmati da tabella."
+                                    : "Nessun passaggio GPS live rilevato al momento per questa fermata.")
+                                 : "Nessuna partenza programmata imminente trovata per questa fermata.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                            if selectedTab == .live && !board.scheduledRuns.isEmpty {
+                                Button("Mostra orari programmati") {
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        selectedTab = .scheduled
+                                    }
+                                }
+                                .font(.subheadline.weight(.semibold))
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 20)
                     } else {
                         LazyVStack(spacing: 0) {
-                            ForEach(Array(board.runs.enumerated()), id: \.element.id) { idx, run in
+                            ForEach(Array(displayedRuns.enumerated()), id: \.element.id) { idx, run in
                                 DepartureRunRowButton(
                                     run: run,
                                     line: board.line,
@@ -58,7 +87,7 @@ struct LegDeparturesListView: View {
                                 ) {
                                     onSelectRun(board, run)
                                 }
-                                if idx < board.runs.count - 1 {
+                                if idx < displayedRuns.count - 1 {
                                     Divider().padding(.leading, 56)
                                 }
                             }
@@ -156,6 +185,9 @@ struct LegDeparturesListView: View {
             calendar: TimeFormatterUtil.turinCalendar
         )
         board = loaded
+        if let loaded {
+            selectedTab = (!leg.isMetroStatic && !loaded.liveRuns.isEmpty) ? .live : .scheduled
+        }
         isLoading = false
 
         if let loaded, let shape = loaded.shape {
@@ -279,8 +311,23 @@ struct DepartureTripScheduleView: View {
         self._selectedRunId = State(initialValue: initialRunId)
     }
 
+    private var allRuns: [ScheduledDepartureRun] {
+        var seen = Set<String>()
+        return (board.liveRuns + board.scheduledRuns + board.runs).filter { seen.insert($0.id).inserted }
+    }
+
     private var activeRun: ScheduledDepartureRun? {
-        board.runs.first(where: { $0.id == selectedRunId }) ?? board.runs.first
+        allRuns.first(where: { $0.id == selectedRunId }) ?? board.runs.first ?? allRuns.first
+    }
+
+    private var stripRuns: [ScheduledDepartureRun] {
+        if let active = activeRun, active.isRealtime && !isMetroStatic && !board.liveRuns.isEmpty {
+            return board.liveRuns
+        }
+        if !board.scheduledRuns.isEmpty, activeRun?.isRealtime == false || isMetroStatic {
+            return board.scheduledRuns
+        }
+        return board.runs.isEmpty ? allRuns : board.runs
     }
 
     var body: some View {
@@ -352,7 +399,7 @@ struct DepartureTripScheduleView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
-                    ForEach(board.runs) { run in
+                    ForEach(stripRuns) { run in
                         let isSelected = run.id == (activeRun?.id ?? selectedRunId)
                         let isLive = run.isRealtime && !isMetroStatic
                         Button {

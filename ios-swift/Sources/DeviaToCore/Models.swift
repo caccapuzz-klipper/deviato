@@ -936,6 +936,8 @@ public struct LegDeparturesBoard: Sendable, Equatable {
     public let reports: [LineDeviationReport]
     public let skippedStopIds: Set<String>
     public let runs: [ScheduledDepartureRun]
+    public let liveRuns: [ScheduledDepartureRun]
+    public let scheduledRuns: [ScheduledDepartureRun]
 
     public init(
         line: TransitLine,
@@ -945,7 +947,9 @@ public struct LegDeparturesBoard: Sendable, Equatable {
         shape: RouteShape?,
         reports: [LineDeviationReport],
         skippedStopIds: Set<String>,
-        runs: [ScheduledDepartureRun]
+        runs: [ScheduledDepartureRun],
+        liveRuns: [ScheduledDepartureRun]? = nil,
+        scheduledRuns: [ScheduledDepartureRun]? = nil
     ) {
         self.line = line
         self.boardingStop = boardingStop
@@ -955,6 +959,8 @@ public struct LegDeparturesBoard: Sendable, Equatable {
         self.reports = reports
         self.skippedStopIds = skippedStopIds
         self.runs = runs
+        self.liveRuns = liveRuns ?? runs.filter(\.isRealtime)
+        self.scheduledRuns = scheduledRuns ?? runs.filter { !$0.isRealtime }
     }
 }
 

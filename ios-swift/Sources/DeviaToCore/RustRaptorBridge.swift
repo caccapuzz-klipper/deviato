@@ -147,11 +147,20 @@ public enum RustRaptorEngine {
         }
 
         let rtInput: RustRealtimeInput? = realtime.map { rt in
-            RustRealtimeInput(
+            let seqDelays = rt.stopDelaysBySequence.mapValues { perSeq in
+                Dictionary(uniqueKeysWithValues: perSeq.map { (String($0.key), $0.value) })
+            }
+            let seqTimes = rt.stopTimesBySequence.mapValues { perSeq in
+                Dictionary(uniqueKeysWithValues: perSeq.map { (String($0.key), $0.value) })
+            }
+            return RustRealtimeInput(
                 tripDelaysSec: rt.tripDelaysSec,
                 stopDelaysByTrip: rt.stopDelaysByTrip,
+                stopDelaysBySequence: seqDelays,
+                stopTimesBySequence: seqTimes,
                 skippedStopsByTrip: rt.skippedStopsByTrip.mapValues { Array($0) },
-                cancelledTripIds: Array(rt.cancelledTripIds)
+                cancelledTripIds: Array(rt.cancelledTripIds),
+                stopLiveDepartures: rt.stopLiveDepartures
             )
         }
 
@@ -289,8 +298,11 @@ public enum RustRaptorEngine {
 private struct RustRealtimeInput: Encodable {
     let tripDelaysSec: [String: Int]
     let stopDelaysByTrip: [String: [String: Int]]
+    let stopDelaysBySequence: [String: [String: Int]]
+    let stopTimesBySequence: [String: [String: Int64]]
     let skippedStopsByTrip: [String: [String]]
     let cancelledTripIds: [String]
+    let stopLiveDepartures: [String: [String: [Int]]]
 }
 
 private struct RustDeviationsInput: Encodable {

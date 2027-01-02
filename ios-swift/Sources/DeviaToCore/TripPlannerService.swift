@@ -45,13 +45,27 @@ public actor TripPlannerService {
         calendar: Calendar = TimeFormatterUtil.turinCalendar
     ) async -> [TripOption] {
         let isNearNow = timeMode == .departNow || abs(date.timeIntervalSinceNow) <= 45 * 60
+        let isImmediateNow = timeMode != .arriveBy && abs(date.timeIntervalSinceNow) <= 20 * 60
         async let deviationsTask = repository.loadDeviationsSummary()
         async let timetableTask = repository.loadTimetable()
         async let overlayTask = loadRealtimeOverlay(nearNow: isNearNow)
+        async let prewarmTask = prewarmNearbyOriginLiveStops(
+            around: origin,
+            preferLessWalking: preferLessWalking,
+            enabled: isImmediateNow,
+            date: date,
+            calendar: calendar
+        )
 
         let deviations = await deviationsTask
         let timetable = await timetableTask
         let realtimeOverlay = await overlayTask
+        let prewarm = await prewarmTask
+        let effectiveOverlay: RealtimeDelayOverlay? = if isImmediateNow && !prewarm.stopLiveDepartures.isEmpty {
+            (realtimeOverlay ?? .empty).withStopLiveDepartures(prewarm.stopLiveDepartures)
+        } else {
+            realtimeOverlay
+        }
         var options: [TripOption] = []
 
         if let timetable {
@@ -63,7 +77,7 @@ public actor TripPlannerService {
                 at: date,
                 timeMode: timeMode,
                 timetable: timetable,
-                realtime: realtimeOverlay,
+                realtime: effectiveOverlay,
                 deviations: deviations,
                 preferLessWalking: preferLessWalking,
                 avoidDeviations: avoidDeviations,
@@ -88,7 +102,7 @@ public actor TripPlannerService {
 
         guard !options.isEmpty else { return [] }
 
-        let topCandidates = selectTopCandidates(from: options, limit: 12)
+        let topCandidates = selectTopCandidates(from: options, limit: 18)
 
         // Hydrate real road polylines & deviation status for all candidates IN PARALLEL.
         let enriched: [TripOption] = await withTaskGroup(of: (Int, TripOption).self) { group in
@@ -106,8 +120,8 @@ public actor TripPlannerService {
         // Run parallel stop-arrivals prefetch + two-phase live verification + missed-transfer re-routing
         // for departures close to "now" (<= 20 min) and not in arriveBy mode.
         let verified: [TripOption]
-        if timeMode != .arriveBy && abs(date.timeIntervalSinceNow) <= 20 * 60 {
-            var cache = await prefetchStopArrivals(for: enriched)
+        if isImmediateNow {
+            var cache = await prefetchStopArrivals(for: enriched, existing: prewarm.cache)
             var liveVerified: [TripOption] = []
             for opt in enriched {
                 let res = await verifier.verify(
@@ -127,7 +141,7 @@ public actor TripPlannerService {
                        destination: destination,
                        destinationName: destinationName,
                        timetable: timetable,
-                       realtimeOverlay: realtimeOverlay,
+                       realtimeOverlay: effectiveOverlay,
                        deviations: deviations,
                        preferLessWalking: preferLessWalking,
                        avoidDeviations: avoidDeviations,
@@ -148,6 +162,83 @@ public actor TripPlannerService {
 
         let deduplicated = raptor.deduplicateAndSort(verified)
         return raptor.pruneDominatedOptions(deduplicated)
+    }
+
+    private func prewarmNearbyOriginLiveStops(
+        around origin: GeoCoordinate,
+        preferLessWalking: Bool,
+        enabled: Bool,
+        date: Date,
+        calendar: Calendar
+    ) async -> (cache: [String: StopArrivalsResponse], stopLiveDepartures: [String: [String: [Int]]]) {
+        guard enabled, let stopIdx = try? await repository.loadStopIndex() else {
+            return ([:], [:])
+        }
+        let walkRadius = preferLessWalking ? 450.0 : GTTConfig.defaultWalkRadiusMeters
+        var nearby: [(stop: TransitStop, code: String, dist: Double)] = []
+        for item in stopIdx.stops {
+            guard let code = item.stop.code, !code.isEmpty else { continue }
+            let isMetroOnly = !item.passages.isEmpty && item.passages.allSatisfy {
+                $0.routeId == "METROU" || $0.routeId == "M1"
+            }
+            if isMetroOnly { continue }
+            let d = origin.distance(to: item.stop.coordinate)
+            if d <= walkRadius {
+                nearby.append((item.stop, code, d))
+            }
+        }
+        nearby.sort { $0.dist < $1.dist }
+        let selected = Array(nearby.prefix(8))
+        guard !selected.isEmpty else { return ([:], [:]) }
+
+        var cache: [String: StopArrivalsResponse] = [:]
+        var idByCode: [String: String] = [:]
+        await withTaskGroup(of: (String, String, StopArrivalsResponse)?.self) { group in
+            for target in selected where idByCode[target.code] == nil {
+                idByCode[target.code] = target.stop.id
+                group.addTask {
+                    guard let res = await self.fetchStopArrivalsWithTimeout(
+                        code: target.code,
+                        stopId: target.stop.id,
+                        timeoutMs: 2500
+                    ) else {
+                        return nil
+                    }
+                    return (target.code, target.stop.id, res)
+                }
+            }
+            for await item in group {
+                if let (code, _, res) = item {
+                    cache[code] = res
+                }
+            }
+        }
+
+        let dayStart = calendar.startOfDay(for: date)
+        var stopLiveDepartures: [String: [String: [Int]]] = [:]
+        for (code, resp) in cache {
+            guard let stopId = resp.stopId ?? idByCode[code] else { continue }
+            var byLine: [String: [Int]] = [:]
+            for lineArr in resp.lines {
+                let norm = RouteKeyNormalizer.normalize(lineArr.linea)
+                var secs: [Int] = []
+                for arrival in lineArr.passaggi where arrival.isRealtime {
+                    if let depDate = arrival.date(relativeTo: date, calendar: calendar) {
+                        let sec = Int(depDate.timeIntervalSince(dayStart).rounded())
+                        if sec >= 0 && sec <= 28 * 3600 {
+                            secs.append(sec)
+                        }
+                    }
+                }
+                if !secs.isEmpty {
+                    byLine[norm, default: []].append(contentsOf: secs)
+                }
+            }
+            if !byLine.isEmpty {
+                stopLiveDepartures[stopId] = byLine
+            }
+        }
+        return (cache, stopLiveDepartures)
     }
 
     private func fetchStopArrivalsWithTimeout(code: String, stopId: String, timeoutMs: Int = 4500) async -> StopArrivalsResponse? {
