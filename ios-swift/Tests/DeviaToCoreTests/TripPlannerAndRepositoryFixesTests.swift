@@ -626,7 +626,6 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         let nowMin = (comps.hour ?? 12) * 60 + (comps.minute ?? 0)
         let baseMin = nowMin
         let dep1Min = baseMin + 2
-        let arr1Min = baseMin + 8
         let dep2PlannedMin = baseMin + 10 // planned arrives baseMin+20 (fast), but live is +25 min later (baseMin+35)
         let depAltMin = baseMin + 13      // 99 arrives at baseMin+23 (> 20 min earlier than delayed 10!)
 

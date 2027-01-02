@@ -1,11 +1,10 @@
-name: Compila iOS (.ipa non firmato)
+name: Compila iOS Legacy Flutter (.ipa)
 
 on:
   workflow_dispatch:
   push:
     branches:
       - main
-      - ui-apple
     tags:
       - 'v*'
 
