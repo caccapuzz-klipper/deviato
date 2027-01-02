@@ -199,3 +199,53 @@ pub struct OutputUpcomingDeparture {
     pub is_realtime: bool,
     pub is_selected: bool,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopDepartureDayQuery {
+    pub start_of_day_unix: i64,
+    pub day_mask: u8,
+    pub day_offset: Option<i32>,
+    pub base_min: i32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopDeparturesRequest {
+    pub stop_id: String,
+    pub route_ids: Vec<String>,
+    pub short_names: Vec<String>,
+    pub direction_id: Option<i32>,
+    pub default_headsign: String,
+    #[serde(default)]
+    pub skipped_stop_ids: Vec<String>,
+    pub queries: Vec<StopDepartureDayQuery>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopDeparturesResponse {
+    pub runs: Vec<OutputDepartureRun>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputDepartureRun {
+    pub id: String,
+    pub departure_unix: i64,
+    pub time_label: String,
+    pub headsign: String,
+    pub stops: Vec<OutputDepartureStopTime>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutputDepartureStopTime {
+    pub stop: OutputStop,
+    pub stop_index: i32,
+    pub scheduled_unix: i64,
+    pub time_label: String,
+    pub is_boarding_stop: bool,
+    pub is_before_boarding: bool,
+    pub is_skipped: bool,
+}

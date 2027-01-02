@@ -124,6 +124,10 @@ public actor GTTDataRepository {
         guard let gzData = try? await fetchWithFallback(path: "orari.bin.gz", forceRefresh: forceRefresh, timeout: 40) else {
             return cachedTimetable
         }
+        if let bundle = TimetableBundle.fromRawTimetableData(gzData, calendar: TimeFormatterUtil.turinCalendar) {
+            cachedTimetable = bundle
+            return bundle
+        }
         let isGzip = gzData.count >= 2 &&
             gzData[gzData.startIndex] == 0x1f &&
             gzData[gzData.index(after: gzData.startIndex)] == 0x8b

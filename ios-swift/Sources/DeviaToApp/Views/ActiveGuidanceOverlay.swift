@@ -151,11 +151,15 @@ struct ActiveGuidanceOverlay: View {
 
                     VStack(alignment: .leading, spacing: 3) {
                         if leg.type == .walk {
+                            let remMeters = guidance.snapshot?.stepIndex == guidance.currentStepIndex
+                                ? (guidance.snapshot?.remainingWalkMeters ?? leg.distanceMeters)
+                                : leg.distanceMeters
+                            let remMins = max(1, Int(ceil(remMeters / (GTTConfig.walkingSpeedMetersPerSecond * 60.0))))
                             Text("Cammina verso \(toClean)")
                                 .font(.subheadline.weight(.bold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(2)
-                            Text("\(Int(leg.distanceMeters.rounded())) m · circa \(leg.durationMinutes) min")
+                            Text("\(Int(remMeters.rounded())) m · circa \(remMins) min")
                                 .font(.caption)
                                 .foregroundStyle(.primary.opacity(0.82))
                                 .contentTransition(.numericText())
@@ -174,11 +178,39 @@ struct ActiveGuidanceOverlay: View {
                                 .foregroundStyle(.primary.opacity(0.84))
                                 .lineLimit(1)
 
-                            if let dep = leg.departureTimeLabel {
+                            if guidance.snapshot?.stepIndex == guidance.currentStepIndex,
+                               let remStops = guidance.snapshot?.remainingStops {
+                                let urgent = remStops <= 1
+                                let stopsText: String = {
+                                    if remStops <= 1 {
+                                        return "Scendi alla prossima fermata!"
+                                    }
+                                    if let next = guidance.snapshot?.nextStopName {
+                                        return "Mancano \(remStops) fermate · Prossima: \(next)"
+                                    }
+                                    return "Mancano \(remStops) fermate"
+                                }()
+                                HStack(spacing: 5) {
+                                    Image(systemName: urgent ? "bell.badge.fill" : "bus.doubledecker.fill")
+                                        .font(.caption2.weight(.bold))
+                                    Text(stopsText)
+                                        .font(.caption.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(urgent ? DeviaToTheme.statusTightAmber : DeviaToTheme.statusLiveGreen)
+                                .contentTransition(.numericText())
+                            } else if let dep = leg.departureTimeLabel {
                                 Text(leg.isMetroStatic ? "Orario programmato: \(dep) (Metro)" : "Passaggio: \(dep)\(leg.isRealtime ? " · Live" : " · Programmato")")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(leg.isRealtime ? DeviaToTheme.statusLiveGreen : .primary)
                             }
+                        }
+
+                        if guidance.snapshot?.isGPSDegraded == true {
+                            Text("Segnale GPS ridotto (es. Metro/galleria): usa Avanti/Indietro se serve")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
                     Spacer(minLength: 0)
@@ -228,6 +260,41 @@ struct ActiveGuidanceOverlay: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(color)
                     .lineLimit(2)
+                }
+
+                if let rerouteReason = guidance.rerouteReason {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.branch")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(DeviaToTheme.statusTightAmber)
+                        Text(guidance.pendingRerouteOption != nil ? "\(rerouteReason) · Alternativa pronta" : rerouteReason)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Spacer(minLength: 4)
+                        Button("Ricalcola") {
+                            store.applyPendingRerouteOrRecompute()
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(DeviaToTheme.brandInk)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(DeviaToTheme.brandAccent, in: Capsule())
+                        .buttonStyle(.plain)
+
+                        Button {
+                            store.dismissRerouteBanner()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.bold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Ignora avviso ricalcolo")
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(DeviaToTheme.statusTightAmber.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
 

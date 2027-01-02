@@ -261,6 +261,19 @@ public struct DepartureScheduleService: Sendable {
         skippedStopIds: Set<String>,
         calendar: Calendar
     ) -> [ScheduledDepartureRun] {
+        if let handle = timetable.rustHandle {
+            return RustRaptorEngine.stopDepartures(
+                handle: handle,
+                stopId: boardingStop.id,
+                lines: lines,
+                directionId: directionId,
+                defaultHeadsign: defaultHeadsign,
+                referenceDate: referenceDate,
+                calendarStartDate: timetable.calendarStartDate,
+                skippedStopIds: skippedStopIds,
+                calendar: calendar
+            )
+        }
         guard let boardStopIdx = timetable.stopIndexById[boardingStop.id] else {
             return []
         }

@@ -103,11 +103,11 @@ public actor TripPlannerService {
             return pairs.sorted { $0.0 < $1.0 }.map(\.1)
         }
 
-        // Run two-phase live verification (sharing stop arrival cache across options)
-        // only for departures close to "now" (<= 20 min) and not in arriveBy mode.
+        // Run parallel stop-arrivals prefetch + two-phase live verification + missed-transfer re-routing
+        // for departures close to "now" (<= 20 min) and not in arriveBy mode.
         let verified: [TripOption]
         if timeMode != .arriveBy && abs(date.timeIntervalSinceNow) <= 20 * 60 {
-            var cache: [String: StopArrivalsResponse] = [:]
+            var cache = await prefetchStopArrivals(for: enriched)
             var liveVerified: [TripOption] = []
             for opt in enriched {
                 let res = await verifier.verify(
@@ -119,8 +119,26 @@ public actor TripPlannerService {
                     calendar: calendar
                 )
                 cache = res.cache
-                if includeScheduledTrips || !res.option.hasNoUpcomingFirstDeparture {
-                    liveVerified.append(res.option)
+                var candidate = res.option
+                if let timetable,
+                   let rerouted = await rerouteIfTransferMissed(
+                       option: candidate,
+                       originDate: date,
+                       destination: destination,
+                       destinationName: destinationName,
+                       timetable: timetable,
+                       realtimeOverlay: realtimeOverlay,
+                       deviations: deviations,
+                       preferLessWalking: preferLessWalking,
+                       avoidDeviations: avoidDeviations,
+                       includeScheduledTrips: includeScheduledTrips,
+                       cache: &cache,
+                       calendar: calendar
+                   ) {
+                    candidate = rerouted
+                }
+                if includeScheduledTrips || !candidate.hasNoUpcomingFirstDeparture {
+                    liveVerified.append(candidate)
                 }
             }
             verified = liveVerified
@@ -133,6 +151,169 @@ public actor TripPlannerService {
             return lhs.totalDurationSeconds < rhs.totalDurationSeconds
         }
         return raptor.pruneDominatedOptions(sorted)
+    }
+
+    private func fetchStopArrivalsWithTimeout(code: String, stopId: String, timeoutMs: Int = 4500) async -> StopArrivalsResponse? {
+        let client = liveClient
+        return await withTaskGroup(of: StopArrivalsResponse?.self) { group in
+            group.addTask {
+                try? await client.fetchStopArrivals(stopCode: code, stopId: stopId)
+            }
+            group.addTask {
+                try? await Task.sleep(for: .milliseconds(timeoutMs))
+                return nil
+            }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+    }
+
+    private func prefetchStopArrivals(for options: [TripOption], existing: [String: StopArrivalsResponse] = [:]) async -> [String: StopArrivalsResponse] {
+        var targets: [String: String] = [:]
+        for opt in options {
+            for leg in opt.transitLegs where !leg.isMetroStatic {
+                if let stop = leg.fromStop, let code = stop.code, !code.isEmpty, existing[code] == nil, targets[code] == nil {
+                    targets[code] = stop.id
+                }
+            }
+        }
+        guard !targets.isEmpty else { return existing }
+
+        var cache = existing
+        await withTaskGroup(of: (String, StopArrivalsResponse)?.self) { group in
+            for (code, stopId) in targets {
+                group.addTask {
+                    guard let res = await self.fetchStopArrivalsWithTimeout(code: code, stopId: stopId) else {
+                        return nil
+                    }
+                    return (code, res)
+                }
+            }
+            for await pair in group {
+                if let (code, res) = pair {
+                    cache[code] = res
+                }
+            }
+        }
+        return cache
+    }
+
+    private func rerouteIfTransferMissed(
+        option: TripOption,
+        originDate: Date,
+        destination: GeoCoordinate,
+        destinationName: String,
+        timetable: TimetableBundle,
+        realtimeOverlay: RealtimeDelayOverlay?,
+        deviations: NetworkDeviationsSummary?,
+        preferLessWalking: Bool,
+        avoidDeviations: Bool,
+        includeScheduledTrips: Bool,
+        cache: inout [String: StopArrivalsResponse],
+        calendar: Calendar
+    ) async -> TripOption? {
+        guard option.transfers >= 1 else { return nil }
+
+        // Find the first missed transfer leg with long wait (> 12 min) or no live departure.
+        var missedLegIndex: Int?
+        var missedCheck: TransferConnectionCheck?
+        var seenTransit = 0
+        for (idx, leg) in option.legs.enumerated() where leg.type == .transit {
+            seenTransit += 1
+            if seenTransit >= 2, let check = leg.transferCheck, check.status == .missed {
+                let isLongOrMissing = (check.matchedDeparture == nil) || ((check.marginMinutes ?? 0) > 12)
+                if isLongOrMissing {
+                    missedLegIndex = idx
+                    missedCheck = check
+                    break
+                }
+            }
+        }
+        guard let missedIdx = missedLegIndex,
+              let check = missedCheck,
+              let origArr = option.arrivalTime else {
+            return nil
+        }
+
+        let transferCoord = check.transferStop.coordinate
+        let transferArrival = check.estimatedArrivalAtTransfer
+        let tailOptions = raptor.plan(
+            from: transferCoord,
+            originName: check.transferStop.name,
+            to: destination,
+            destinationName: destinationName,
+            at: transferArrival,
+            timeMode: .departAt,
+            timetable: timetable,
+            realtime: realtimeOverlay,
+            deviations: deviations,
+            preferLessWalking: preferLessWalking,
+            avoidDeviations: avoidDeviations,
+            maxTransfers: 1,
+            calendar: calendar
+        )
+        guard !tailOptions.isEmpty else { return nil }
+
+        let topTails = Array(tailOptions.prefix(4))
+        var hydratedTails: [TripOption] = []
+        for t in topTails {
+            hydratedTails.append(await hydrateGeometryAndStatus(option: t, at: transferArrival, avoidDeviations: avoidDeviations))
+        }
+        cache = await prefetchStopArrivals(for: hydratedTails, existing: cache)
+
+        var bestReplacement: TripOption?
+        for tail in hydratedTails where !tail.transitLegs.isEmpty {
+            let verifiedTail = await verifier.verify(
+                option: tail,
+                liveClient: liveClient,
+                now: transferArrival,
+                includeScheduledTrips: includeScheduledTrips,
+                cache: cache,
+                calendar: calendar
+            )
+            cache = verifiedTail.cache
+            let candTail = verifiedTail.option
+            guard let tailArr = candTail.arrivalTime,
+                  tailArr <= origArr.addingTimeInterval(-4 * 60),
+                  !candTail.hasNoUpcomingFirstDeparture else {
+                continue
+            }
+            let prefixLegs = Array(option.legs[..<missedIdx])
+            let combinedLegs = prefixLegs + candTail.legs
+            let transitCount = combinedLegs.filter { $0.type == .transit }.count
+            guard transitCount > 0, let depTime = option.departureTime else { continue }
+            let totalSec = max(60, Int(tailArr.timeIntervalSince(depTime)))
+            let totalWalk = combinedLegs.filter { $0.type == .walk }.reduce(0.0) { $0 + $1.distanceMeters }
+            let anyDev = combinedLegs.contains { $0.hasDeviation }
+            let anySkip = combinedLegs.contains { $0.hasSkippedStop }
+            let devWeight = avoidDeviations ? GTTConfig.avoidDeviationsPenaltyMinutes : GTTConfig.deviationBasePenaltyMinutes
+            let walkWeight = preferLessWalking ? 35.0 : 140.0
+            let waitQueryMin = max(0.0, depTime.timeIntervalSince(originDate) / 60.0)
+            let newTransfers = max(0, transitCount - 1)
+            let score = Double(totalSec) / 60.0
+                + waitQueryMin * 0.45
+                + Double(newTransfers) * 4.0
+                + totalWalk / walkWeight
+                + (anyDev ? devWeight : 0.0)
+                + (anySkip ? 35.0 : 0.0)
+            let candidate = TripOption(
+                id: "\(option.id)-rr-\(Int(tailArr.timeIntervalSince1970))",
+                legs: combinedLegs,
+                totalDurationSeconds: totalSec,
+                totalWalkMeters: totalWalk,
+                transfers: newTransfers,
+                hasAnyDeviation: anyDev,
+                hasSkippedStop: anySkip,
+                scoreMinutes: score,
+                departureTime: depTime,
+                arrivalTime: tailArr
+            )
+            if bestReplacement == nil || candidate.scoreMinutes < bestReplacement!.scoreMinutes {
+                bestReplacement = candidate
+            }
+        }
+        return bestReplacement
     }
 
     private func selectTopCandidates(from options: [TripOption], limit: Int = 12) -> [TripOption] {

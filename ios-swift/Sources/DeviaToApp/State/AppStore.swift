@@ -14,12 +14,12 @@ import WidgetKit
 // MARK: - Silent Google Maps-Style Live Activity Manager + Transfer-Only Proximity Alert
 
 enum GuidanceLiveActivityManager {
-    static func start(option: TripOption, stepIndex: Int) {
+    static func start(option: TripOption, stepIndex: Int, snapshot: GuidanceProgressSnapshot? = nil) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let dest = option.legs.last?.toStop?.cleanName ?? option.legs.last?.toName ?? "Destinazione"
         let summary = option.transitLegs.compactMap { $0.line?.shortName }.joined(separator: " → ")
         let attributes = DeviatoGuidanceAttributes(destinationName: dest, routeSummary: summary)
-        let state = buildState(option: option, stepIndex: stepIndex)
+        let state = buildState(option: option, stepIndex: stepIndex, snapshot: snapshot)
         Task {
             // End any previous guidance Live Activity cleanly before starting the new one.
             for existing in Activity<DeviatoGuidanceAttributes>.activities {
@@ -33,8 +33,8 @@ enum GuidanceLiveActivityManager {
         }
     }
 
-    static func update(option: TripOption, stepIndex: Int) {
-        let state = buildState(option: option, stepIndex: stepIndex)
+    static func update(option: TripOption, stepIndex: Int, snapshot: GuidanceProgressSnapshot? = nil) {
+        let state = buildState(option: option, stepIndex: stepIndex, snapshot: snapshot)
         Task {
             for activity in Activity<DeviatoGuidanceAttributes>.activities {
                 await activity.update(ActivityContent(state: state, staleDate: nil))
@@ -50,8 +50,8 @@ enum GuidanceLiveActivityManager {
         }
     }
 
-    /// Fires ONE local notification ONLY when the user physically approaches a transfer stop (< 120 m).
-    static func notifyApproachingTransfer(stopName: String, nextLineName: String, palinaCode: String?) {
+    /// Fires ONE local notification when physically approaching an alighting/transfer stop.
+    static func notifyApproachingAlight(alert: AlightAlert) {
         let center = UNUserNotificationCenter.current()
         Task {
             let settings = await center.notificationSettings()
@@ -59,22 +59,32 @@ enum GuidanceLiveActivityManager {
                 _ = try? await center.requestAuthorization(options: [.alert, .sound])
             }
             let content = UNMutableNotificationContent()
-            content.title = "Cambio imminente a \(stopName)"
-            let palina = palinaCode.map { " (Palina \($0))" } ?? ""
-            content.body = "Scendi qui e prendi la linea \(nextLineName)\(palina)."
+            if alert.isFinalDestination {
+                content.title = "Discesa imminente a \(alert.stopName)"
+                content.body = "Preparati a scendere: sei vicino alla tua fermata di arrivo."
+            } else {
+                content.title = "Cambio imminente a \(alert.stopName)"
+                let line = alert.nextLineName ?? ""
+                let palina = alert.nextPalinaCode.map { " (Palina \($0))" } ?? ""
+                content.body = "Scendi qui e prendi la linea \(line)\(palina)."
+            }
             content.sound = .default
             content.interruptionLevel = .timeSensitive
 
-            let req = UNNotificationRequest(identifier: "deviato_transfer_\(stopName)", content: content, trigger: nil)
+            let req = UNNotificationRequest(identifier: "deviato_alight_\(alert.legId)", content: content, trigger: nil)
             try? await center.add(req)
         }
     }
 
-    private static func buildState(option: TripOption, stepIndex: Int) -> DeviatoGuidanceAttributes.ContentState {
+    private static func buildState(
+        option: TripOption,
+        stepIndex: Int,
+        snapshot: GuidanceProgressSnapshot? = nil
+    ) -> DeviatoGuidanceAttributes.ContentState {
         let safeIdx = max(0, min(stepIndex, max(0, option.legs.count - 1)))
         let leg = option.legs[safeIdx]
         let total = max(1, option.legs.count)
-        let progress = Double(safeIdx + 1) / Double(total)
+        let progress = snapshot?.overallProgress ?? (Double(safeIdx + 1) / Double(total))
         let arrLabel = option.arrivalTime.map { TimeFormatterUtil.hhmm($0) } ?? "--:--"
 
         // Find transit index for consistent color.
@@ -88,13 +98,15 @@ enum GuidanceLiveActivityManager {
         let fromClean = leg.fromStop?.cleanName ?? leg.fromName
 
         if leg.type == .walk {
+            let liveMeters = snapshot?.remainingWalkMeters ?? leg.distanceMeters
+            let liveMins = max(1, Int(ceil(liveMeters / (GTTConfig.walkingSpeedMetersPerSecond * 60.0))))
             return DeviatoGuidanceAttributes.ContentState(
                 stepIndex: safeIdx,
                 totalSteps: total,
                 progress: progress,
                 lineShortName: "Piedi",
-                headline: "Cammina \(leg.durationMinutes) min · \(toClean)",
-                subtitle: "\(Int(leg.distanceMeters.rounded())) m · Tappa \(safeIdx + 1) di \(total)",
+                headline: "Cammina \(liveMins) min · \(toClean)",
+                subtitle: "\(Int(liveMeters.rounded())) m rimasti · Tappa \(safeIdx + 1) di \(total)",
                 arrivalTimeLabel: arrLabel,
                 isWalk: true,
                 legColorHex: "64748B"
@@ -104,13 +116,31 @@ enum GuidanceLiveActivityManager {
             let palina = leg.fromStop?.code.map { " (\($0))" } ?? ""
             let dep = leg.departureTimeLabel.map { " · \($0)" } ?? ""
             let colorHex = DeviaToTheme.tripLegColor(transitIndex: transitIdx, line: leg.line, hasDeviation: leg.hasDeviation).hex
+
+            let headline: String
+            let subtitle: String
+            if let remStops = snapshot?.remainingStops {
+                if remStops <= 1 {
+                    headline = "Scendi alla prossima: \(toClean)"
+                } else {
+                    headline = "\(lineName) · Mancano \(remStops) fermate"
+                }
+                if let nextName = snapshot?.nextStopName, nextName != toClean {
+                    subtitle = "Prossima: \(nextName) → Scendi a \(toClean)"
+                } else {
+                    subtitle = "Scendi a \(toClean)\(dep)"
+                }
+            } else {
+                headline = "\(lineName) → \(toClean)"
+                subtitle = "Sali a \(fromClean)\(palina)\(dep)"
+            }
             return DeviatoGuidanceAttributes.ContentState(
                 stepIndex: safeIdx,
                 totalSteps: total,
                 progress: progress,
                 lineShortName: lineName,
-                headline: "\(lineName) → \(toClean)",
-                subtitle: "Sali a \(fromClean)\(palina)\(dep)",
+                headline: headline,
+                subtitle: subtitle,
                 arrivalTimeLabel: arrLabel,
                 isWalk: false,
                 legColorHex: colorHex
@@ -144,6 +174,9 @@ struct ActiveGuidanceState: Equatable {
     var option: TripOption
     var currentStepIndex: Int = 0
     var isCollapsed: Bool = false
+    var snapshot: GuidanceProgressSnapshot? = nil
+    var rerouteReason: String? = nil
+    var pendingRerouteOption: TripOption? = nil
 
     var currentLeg: TripLeg? {
         guard currentStepIndex >= 0, currentStepIndex < option.legs.count else { return nil }
@@ -157,7 +190,7 @@ struct ActiveGuidanceState: Equatable {
 // MARK: - Location Helper
 
 final class LocationDelegate: NSObject, CLLocationManagerDelegate, @unchecked Sendable {
-    var onUpdate: ((GeoCoordinate) -> Void)?
+    var onUpdate: ((GuidanceLocationFix) -> Void)?
     var onAuthorizationChange: ((CLAuthorizationStatus) -> Void)?
     var onError: ((Error) -> Void)?
 
@@ -165,7 +198,13 @@ final class LocationDelegate: NSObject, CLLocationManagerDelegate, @unchecked Se
         guard let loc = locations.last else { return }
         let coord = GeoCoordinate(latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude)
         if coord.isPlausibleInTurin {
-            onUpdate?(coord)
+            let fix = GuidanceLocationFix(
+                coordinate: coord,
+                horizontalAccuracy: loc.horizontalAccuracy,
+                speedMetersPerSecond: loc.speed >= 0 ? loc.speed : nil,
+                timestamp: loc.timestamp
+            )
+            onUpdate?(fix)
         }
     }
 
@@ -329,7 +368,9 @@ final class AppStore {
 
     // Active persistent guidance
     var guidance: ActiveGuidanceState?
-    private var notifiedTransferStopIds: Set<String> = []
+    private var guidanceTracker: GuidanceTracker?
+    private var lastLiveActivityUpdateAt: Date = .distantPast
+    private var isFetchingGuidanceReroute = false
 
     // Single clean root modal sheet & persistent Home sheet state
     var activeModal: SelectedSheetRoute?
@@ -370,9 +411,10 @@ final class AppStore {
     // MARK: - Bootstrap & Location
 
     private func configureLocation() {
-        locationDelegate.onUpdate = { [weak self] coord in
+        locationDelegate.onUpdate = { [weak self] fix in
             Task { @MainActor in
                 guard let self else { return }
+                let coord = fix.coordinate
                 self.userCoordinate = coord
                 self.locationStatusMessage = nil
                 let wasLive = self.hasLiveLocation
@@ -380,7 +422,7 @@ final class AppStore {
                 if !wasLive || (self.lastNearbyAnchor?.distance(to: coord) ?? .greatestFiniteMagnitude) > 40.0 {
                     self.recomputeNearbyStops()
                 }
-                self.checkTransferProximity(userCoord: coord)
+                self.processGuidanceLocationFix(fix)
             }
         }
         locationDelegate.onAuthorizationChange = { [weak self] status in
@@ -451,25 +493,91 @@ final class AppStore {
         }
     }
 
-    private func checkTransferProximity(userCoord: GeoCoordinate) {
-        guard let g = guidance,
-              let curLeg = g.currentLeg,
-              curLeg.type == .transit,
-              let alightStop = curLeg.toStop else { return }
+    private func processGuidanceLocationFix(_ fix: GuidanceLocationFix) {
+        guard var state = guidance, var tracker = guidanceTracker else { return }
+        let prevStep = state.currentStepIndex
+        let prevRemainingStops = state.snapshot?.remainingStops
 
-        // Check if there is a subsequent transit leg (a transfer!).
-        let remaining = g.option.legs.dropFirst(g.currentStepIndex + 1)
-        guard let nextTransit = remaining.first(where: { $0.type == .transit }),
-              let nextLineName = nextTransit.line?.shortName else { return }
+        let snap = tracker.process(fix)
+        guidanceTracker = tracker
 
-        if userCoord.distance(to: alightStop.coordinate) <= 120.0 && !notifiedTransferStopIds.contains(alightStop.id) {
-            notifiedTransferStopIds.insert(alightStop.id)
-            GuidanceLiveActivityManager.notifyApproachingTransfer(
-                stopName: alightStop.cleanName,
-                nextLineName: nextLineName,
-                palinaCode: nextTransit.fromStop?.code
-            )
+        let stepChanged = snap.stepIndex != prevStep
+        state.currentStepIndex = snap.stepIndex
+        state.snapshot = snap
+        if snap.needsReroute, let reason = snap.rerouteReason {
+            state.rerouteReason = reason
+            triggerGuidanceBackgroundReroute()
         }
+        guidance = state
+
+        if let alert = snap.approachingAlightAlert {
+            GuidanceLiveActivityManager.notifyApproachingAlight(alert: alert)
+        }
+
+        let stopChanged = snap.remainingStops != prevRemainingStops
+        let elapsedSinceActivity = fix.timestamp.timeIntervalSince(lastLiveActivityUpdateAt)
+        if stepChanged || stopChanged || elapsedSinceActivity >= 5.0 {
+            lastLiveActivityUpdateAt = fix.timestamp
+            GuidanceLiveActivityManager.update(option: state.option, stepIndex: state.currentStepIndex, snapshot: snap)
+        }
+        if stepChanged {
+            focusCurrentGuidanceLeg()
+        }
+    }
+
+    private func triggerGuidanceBackgroundReroute() {
+        guard !isFetchingGuidanceReroute, let dest = destinationPlace, guidance != nil else { return }
+        isFetchingGuidanceReroute = true
+        let coord = userCoordinate
+        let destCoord = dest.coordinate
+        let destName = dest.name
+        let preferWalk = preferLessWalking
+        let avoidDev = avoidDeviations
+        let includeSched = includeScheduledTrips
+
+        Task {
+            let results = await planner.planTrips(
+                from: coord,
+                originName: "La tua posizione",
+                to: destCoord,
+                destinationName: destName,
+                at: Date(),
+                timeMode: .departNow,
+                preferLessWalking: preferWalk,
+                avoidDeviations: avoidDev,
+                includeScheduledTrips: includeSched,
+                calendar: TimeFormatterUtil.turinCalendar
+            )
+            self.isFetchingGuidanceReroute = false
+            guard let best = results.first, var active = self.guidance else { return }
+            if best.id != active.option.id {
+                active.pendingRerouteOption = best
+                if active.rerouteReason == nil {
+                    active.rerouteReason = "Nuova alternativa disponibile"
+                }
+                self.guidance = active
+            }
+        }
+    }
+
+    func applyPendingRerouteOrRecompute() {
+        if let pending = guidance?.pendingRerouteOption {
+            startGuidance(with: pending)
+            return
+        }
+        guard let dest = destinationPlace else { return }
+        originPlace = nil
+        Task {
+            await computeTrips()
+            if let best = plannedOptions.first {
+                startGuidance(with: best)
+            }
+        }
+    }
+
+    func dismissRerouteBanner() {
+        guidance?.rerouteReason = nil
+        guidance?.pendingRerouteOption = nil
     }
 
     func requestLocationRecenter() {
@@ -1149,29 +1257,86 @@ final class AppStore {
         }
     }
 
-    // MARK: - Active Persistent Guidance (Silent Live Activity + Multi-Line Live Vehicles)
+    // MARK: - Active Persistent Guidance (GPS-Driven + Background Live Activity + Multi-Line Vehicles)
 
     func startGuidance(with option: TripOption) {
-        notifiedTransferStopIds.removeAll()
         selectedTripOption = option
         selectedLineStatus = nil
+        let tracker = GuidanceTracker(option: option)
+        guidanceTracker = tracker
+        lastLiveActivityUpdateAt = Date()
+        isFetchingGuidanceReroute = false
         guidance = ActiveGuidanceState(option: option, currentStepIndex: 0, isCollapsed: false)
         dismissModal()
         rebuildPrecomputedTripLines(for: option)
-        GuidanceLiveActivityManager.start(option: option, stepIndex: 0)
+        GuidanceLiveActivityManager.start(option: option, stepIndex: 0, snapshot: nil)
         focusCurrentGuidanceLeg()
+
+        if locationAuthStatus == .authorizedWhenInUse || locationAuthStatus == .authorizedAlways {
+            locationManager.allowsBackgroundLocationUpdates = true
+            locationManager.showsBackgroundLocationIndicator = true
+            locationManager.pausesLocationUpdatesAutomatically = false
+            locationManager.startUpdatingLocation()
+        } else {
+            requestLocationPermissionIfNeeded()
+        }
 
         startVehiclePolling(routeIds: liveRouteIds(for: option))
 
         Task {
+            await loadStopsForGuidanceTracker(option: option)
             await loadFullRouteBackgroundShapes(for: option)
             await resolveWalkingRoutes(for: option)
+        }
+    }
+
+    private func loadStopsForGuidanceTracker(option: TripOption) async {
+        let transitLegs = option.transitLegs
+        let repo = repository
+        let resolved: [(String, [TransitStop])] = await withTaskGroup(of: (String, [TransitStop])?.self) { group in
+            for leg in transitLegs {
+                guard let line = leg.line,
+                      let fromStop = leg.fromStop,
+                      let toStop = leg.toStop else { continue }
+                let legId = leg.id
+                let dir = leg.directionId
+                group.addTask {
+                    let shapes = (try? await repo.loadShapes(routeId: line.routeId)) ?? []
+                    let matched = shapes.first { shape in
+                        (dir == nil || shape.directionId == dir) &&
+                        shape.stops.contains(where: { $0.id == fromStop.id }) &&
+                        shape.stops.contains(where: { $0.id == toStop.id })
+                    } ?? shapes.first { shape in
+                        shape.stops.contains(where: { $0.id == fromStop.id }) &&
+                        shape.stops.contains(where: { $0.id == toStop.id })
+                    }
+                    guard let matched,
+                          let oIdx = matched.stops.firstIndex(where: { $0.id == fromStop.id }),
+                          let dIdx = matched.stops.firstIndex(where: { $0.id == toStop.id }),
+                          oIdx < dIdx else {
+                        return nil
+                    }
+                    return (legId, Array(matched.stops[oIdx...dIdx]))
+                }
+            }
+            var out: [(String, [TransitStop])] = []
+            for await item in group {
+                if let item { out.append(item) }
+            }
+            return out
+        }
+
+        guard (guidance?.option.id) == option.id else { return }
+        for (legId, stops) in resolved {
+            guidanceTracker?.updateStops(stops, forLegId: legId)
         }
     }
 
     func nextGuidanceStep() {
         guard var state = guidance, state.canGoNext else { return }
         state.currentStepIndex += 1
+        state.snapshot = nil
+        guidanceTracker?.setManualStep(state.currentStepIndex)
         guidance = state
         GuidanceLiveActivityManager.update(option: state.option, stepIndex: state.currentStepIndex)
         focusCurrentGuidanceLeg()
@@ -1180,6 +1345,8 @@ final class AppStore {
     func previousGuidanceStep() {
         guard var state = guidance, state.canGoBack else { return }
         state.currentStepIndex -= 1
+        state.snapshot = nil
+        guidanceTracker?.setManualStep(state.currentStepIndex)
         guidance = state
         GuidanceLiveActivityManager.update(option: state.option, stepIndex: state.currentStepIndex)
         focusCurrentGuidanceLeg()
@@ -1188,6 +1355,8 @@ final class AppStore {
     func selectGuidanceStep(_ index: Int) {
         guard var state = guidance, index >= 0, index < state.option.legs.count else { return }
         state.currentStepIndex = index
+        state.snapshot = nil
+        guidanceTracker?.setManualStep(index)
         guidance = state
         GuidanceLiveActivityManager.update(option: state.option, stepIndex: index)
         focusCurrentGuidanceLeg()
@@ -1205,11 +1374,15 @@ final class AppStore {
 
     func stopGuidance() {
         guidance = nil
+        guidanceTracker = nil
+        isFetchingGuidanceReroute = false
         selectedTripOption = nil
         fullRouteBackgroundLines = []
         activeTripSegmentLines = []
         tripRouteColorsByNormalizedKey = [:]
-        notifiedTransferStopIds.removeAll()
+        locationManager.allowsBackgroundLocationUpdates = false
+        locationManager.showsBackgroundLocationIndicator = false
+        locationManager.pausesLocationUpdatesAutomatically = true
         GuidanceLiveActivityManager.end()
         stopVehiclePolling()
         liveVehicles = []

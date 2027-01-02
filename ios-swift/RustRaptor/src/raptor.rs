@@ -1,9 +1,10 @@
 use crate::model::{
-    format_minutes_of_day, haversine_meters, normalize_route_key, DeviationsInput, OutputLeg,
-    OutputLine, OutputOption, OutputStop, OutputUpcomingDeparture, PlanRequest, QueryTimeMode,
-    RealtimeInput, AVOID_DEVIATIONS_PENALTY_MIN, DEFAULT_WALK_RADIUS_METERS,
-    DEVIATION_BASE_PENALTY_MIN, MAX_TRANSFERS, METRO_ACCESS_PENALTY_SEC, METRO_WALK_RADIUS_METERS,
-    MIN_TRANSFER_MINUTES, PREFER_LESS_METRO_RADIUS_METERS, PREFER_LESS_TRANSFER_RADIUS_METERS,
+    format_minutes_of_day, haversine_meters, normalize_route_key, DeviationsInput,
+    OutputDepartureRun, OutputDepartureStopTime, OutputLeg, OutputLine, OutputOption, OutputStop,
+    OutputUpcomingDeparture, PlanRequest, QueryTimeMode, RealtimeInput, StopDeparturesRequest,
+    AVOID_DEVIATIONS_PENALTY_MIN, DEFAULT_WALK_RADIUS_METERS, DEVIATION_BASE_PENALTY_MIN,
+    MAX_TRANSFERS, METRO_ACCESS_PENALTY_SEC, METRO_WALK_RADIUS_METERS, MIN_TRANSFER_MINUTES,
+    PREFER_LESS_METRO_RADIUS_METERS, PREFER_LESS_TRANSFER_RADIUS_METERS,
     PREFER_LESS_WALK_RADIUS_METERS, TRANSFER_WALK_RADIUS_METERS, WALKING_SPEED_MPS,
     WALK_DETOUR_FACTOR,
 };
@@ -11,21 +12,133 @@ use crate::timetable::{PatternData, Timetable};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 const INF_SEC: i32 = i32::MAX / 4;
+const MAX_LABELS: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
 struct Label {
     arrival_sec: i32,
-    prev_stop_idx: Option<u32>,
-    prev_round: usize,
-    prev_was_walk: bool,
+    stop_idx: u32,
+    prev_label_id: i32,
     is_walk: bool,
     pattern_idx: Option<u32>,
     board_stop_pos: u16,
     alight_stop_pos: u16,
     walk_meters: f64,
+    cum_walk_m: f32,
+    has_dev: bool,
     board_sec: i32,
     delay_sec: Option<i32>,
     is_realtime: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct BagEntry {
+    label_id: i32,
+    arrival_sec: i32,
+    cum_walk_m: f32,
+    has_dev: bool,
+}
+
+impl BagEntry {
+    #[inline]
+    fn dominates(&self, other: &Self) -> bool {
+        self.arrival_sec <= other.arrival_sec
+            && self.cum_walk_m <= other.cum_walk_m + 30.0
+            && (!self.has_dev || other.has_dev)
+    }
+}
+
+/// Fixed-capacity Pareto frontier per stop (up to `MAX_LABELS` non-dominated labels on
+/// `(arrival_sec, cum_walk_m, has_dev)`), stored inline with zero heap allocations.
+#[derive(Clone, Copy, Default)]
+struct LabelBag {
+    entries: [BagEntry; MAX_LABELS],
+    len: u8,
+}
+
+impl LabelBag {
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[BagEntry] {
+        &self.entries[..usize::from(self.len)]
+    }
+
+    #[inline]
+    fn min_arrival(&self) -> i32 {
+        if self.len == 0 {
+            INF_SEC
+        } else {
+            self.entries[0].arrival_sec
+        }
+    }
+
+    #[inline]
+    fn is_dominated_by_any(&self, cand: &BagEntry) -> bool {
+        self.as_slice().iter().any(|ex| ex.dominates(cand))
+    }
+
+    /// Inserts `cand` keeping Pareto dominance and sorting by `(arrival_sec, cum_walk_m)`.
+    /// Returns `true` if `cand` was accepted into the bag.
+    fn insert(&mut self, cand: BagEntry) -> bool {
+        if self.is_dominated_by_any(&cand) {
+            return false;
+        }
+        let mut write = 0usize;
+        let cur_len = usize::from(self.len);
+        for read in 0..cur_len {
+            let ex = self.entries[read];
+            if !cand.dominates(&ex) {
+                self.entries[write] = ex;
+                write += 1;
+            }
+        }
+        if write < MAX_LABELS {
+            self.entries[write] = cand;
+            write += 1;
+            self.len = write as u8;
+            self.sort_entries();
+            return true;
+        }
+        // Full bag of 3 non-dominated entries: replace the slowest if candidate arrives earlier
+        // or walks meaningfully less within 15 min of the fastest arrival.
+        let last = self.entries[MAX_LABELS - 1];
+        let should_replace = cand.arrival_sec < last.arrival_sec
+            || (cand.cum_walk_m + 30.0 < last.cum_walk_m
+                && cand.arrival_sec <= self.entries[0].arrival_sec + 900);
+        if should_replace {
+            self.entries[MAX_LABELS - 1] = cand;
+            self.len = MAX_LABELS as u8;
+            self.sort_entries();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn sort_entries(&mut self) {
+        let len = usize::from(self.len);
+        self.entries[..len].sort_by(|a, b| {
+            a.arrival_sec
+                .cmp(&b.arrival_sec)
+                .then_with(|| a.cum_walk_m.total_cmp(&b.cum_walk_m))
+        });
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ActiveRide {
+    trip_idx: u32,
+    board_pos: u16,
+    board_sec: i32,
+    delay_sec: Option<i32>,
+    is_rt: bool,
+    prev_label_id: i32,
+    board_cum_walk_m: f32,
+    board_has_dev: bool,
 }
 
 struct ScoredOption {
@@ -216,22 +329,27 @@ impl<'a> DeviationsIndex<'a> {
             None => (false, None),
         }
     }
+
+    #[inline]
+    fn is_deviated(&self, route_id: &str) -> bool {
+        self.active_routes.contains_key(route_id)
+    }
 }
 
 /// Reusable scratch buffers allocated once per `plan()` call across all range windows.
 struct RaptorScratch {
     stop_count: usize,
-    best_transit_arr: Vec<i32>,
-    earliest_any_arr: Vec<i32>,
-    round_transit_arr: Vec<i32>,
+    arena: Vec<Label>,
+    best_transit_bags: Vec<LabelBag>,
+    earliest_walk_arr: Vec<i32>,
+    round_transit_bags: Vec<LabelBag>,
     round_walk_arr: Vec<i32>,
-    transit_labels: Vec<Option<Label>>,
-    walk_labels: Vec<Option<Label>>,
+    walk_label_ids: Vec<i32>,
     marked_bits: Vec<u64>,
     marked_list: Vec<u32>,
     queue_min_pos: Vec<u16>,
     queued_patterns: Vec<u32>,
-    dest_candidates: Vec<(u32, Label)>,
+    dest_candidates: Vec<(u32, i32)>,
 }
 
 impl RaptorScratch {
@@ -241,12 +359,12 @@ impl RaptorScratch {
         let bit_words = stop_count.div_ceil(64);
         Self {
             stop_count,
-            best_transit_arr: vec![INF_SEC; stop_count],
-            earliest_any_arr: vec![INF_SEC; stop_count],
-            round_transit_arr: vec![INF_SEC; total_cells],
+            arena: Vec::with_capacity(4096),
+            best_transit_bags: vec![LabelBag::default(); stop_count],
+            earliest_walk_arr: vec![INF_SEC; stop_count],
+            round_transit_bags: vec![LabelBag::default(); total_cells],
             round_walk_arr: vec![INF_SEC; total_cells],
-            transit_labels: vec![None; total_cells],
-            walk_labels: vec![None; total_cells],
+            walk_label_ids: vec![-1; total_cells],
             marked_bits: vec![0; bit_words],
             marked_list: Vec::with_capacity(256),
             queue_min_pos: vec![u16::MAX; pattern_count],
@@ -256,12 +374,16 @@ impl RaptorScratch {
     }
 
     fn reset(&mut self) {
-        self.best_transit_arr.fill(INF_SEC);
-        self.earliest_any_arr.fill(INF_SEC);
-        self.round_transit_arr.fill(INF_SEC);
+        self.arena.clear();
+        for bag in &mut self.best_transit_bags {
+            bag.clear();
+        }
+        self.earliest_walk_arr.fill(INF_SEC);
+        for bag in &mut self.round_transit_bags {
+            bag.clear();
+        }
         self.round_walk_arr.fill(INF_SEC);
-        self.transit_labels.fill(None);
-        self.walk_labels.fill(None);
+        self.walk_label_ids.fill(-1);
         self.clear_marked();
         self.clear_queue();
         self.dest_candidates.clear();
@@ -270,6 +392,13 @@ impl RaptorScratch {
     #[inline]
     fn idx(&self, round: usize, stop_idx: usize) -> usize {
         round * self.stop_count + stop_idx
+    }
+
+    #[inline]
+    fn push_label(&mut self, label: Label) -> i32 {
+        let id = self.arena.len() as i32;
+        self.arena.push(label);
+        id
     }
 
     #[inline]
@@ -588,6 +717,41 @@ pub fn plan_trips(tt: &Timetable, req: &PlanRequest) -> Vec<OutputOption> {
     prune_dominated_options(deduplicate_and_sort(opts))
 }
 
+fn insert_active_ride(rides: &mut [Option<ActiveRide>; MAX_LABELS], len: &mut usize, cand: ActiveRide) {
+    // Check if an existing active ride on the same or earlier trip dominates `cand`.
+    for ex in rides.iter().take(*len).flatten() {
+        let ex_earlier_or_equal = ex.trip_idx == cand.trip_idx || ex.board_sec <= cand.board_sec;
+        if ex_earlier_or_equal
+            && ex.board_cum_walk_m <= cand.board_cum_walk_m + 30.0
+            && (!ex.board_has_dev || cand.board_has_dev)
+        {
+            return;
+        }
+    }
+
+    // Remove existing rides dominated by `cand`.
+    let mut write = 0usize;
+    for read in 0..*len {
+        if let Some(ex) = rides[read] {
+            let cand_dominates = (cand.trip_idx == ex.trip_idx || cand.board_sec <= ex.board_sec)
+                && cand.board_cum_walk_m <= ex.board_cum_walk_m + 30.0
+                && (!cand.board_has_dev || ex.board_has_dev);
+            if !cand_dominates {
+                rides[write] = Some(ex);
+                write += 1;
+            }
+        }
+    }
+    if write < MAX_LABELS {
+        rides[write] = Some(cand);
+        *len = write + 1;
+    } else if let Some(last) = rides[MAX_LABELS - 1] {
+        if cand.board_sec < last.board_sec || cand.board_cum_walk_m + 30.0 < last.board_cum_walk_m {
+            rides[MAX_LABELS - 1] = Some(cand);
+        }
+    }
+}
+
 fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Vec<ScoredOption> {
     scratch.reset();
 
@@ -597,23 +761,25 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
         let cell = scratch.idx(0, s_idx);
         if arr < scratch.round_walk_arr[cell] {
             scratch.round_walk_arr[cell] = arr;
-            if arr < scratch.earliest_any_arr[s_idx] {
-                scratch.earliest_any_arr[s_idx] = arr;
+            if arr < scratch.earliest_walk_arr[s_idx] {
+                scratch.earliest_walk_arr[s_idx] = arr;
             }
-            scratch.walk_labels[cell] = Some(Label {
+            let lbl_id = scratch.push_label(Label {
                 arrival_sec: arr,
-                prev_stop_idx: None,
-                prev_round: 0,
-                prev_was_walk: false,
+                stop_idx: access.stop_idx,
+                prev_label_id: -1,
                 is_walk: true,
                 pattern_idx: None,
                 board_stop_pos: 0,
                 alight_stop_pos: 0,
                 walk_meters: access.walk_meters,
+                cum_walk_m: access.walk_meters as f32,
+                has_dev: false,
                 board_sec: ctx.start_sec,
                 delay_sec: None,
                 is_realtime: false,
             });
+            scratch.walk_label_ids[cell] = lbl_id;
             scratch.mark_stop(access.stop_idx);
         }
     }
@@ -639,14 +805,11 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
             let p_idx = scratch.queued_patterns[qi] as usize;
             let start_pos = scratch.queue_min_pos[p_idx] as usize;
             let pattern = &ctx.tt.patterns[p_idx];
+            let pattern_is_dev = ctx.dev.is_deviated(&pattern.route_id);
             let stop_slice = ctx.tt.pattern_stop_slice(p_idx);
 
-            let mut active_trip_idx: Option<u32> = None;
-            let mut active_board_pos: u16 = 0;
-            let mut active_board_sec: i32 = 0;
-            let mut active_board_delay_sec: Option<i32> = None;
-            let mut active_board_is_rt = false;
-            let mut active_board_prev_was_walk = false;
+            let mut active_rides: [Option<ActiveRide>; MAX_LABELS] = [None; MAX_LABELS];
+            let mut active_len: usize = 0;
 
             for (pos, &raw_s_idx) in stop_slice.iter().enumerate().skip(start_pos) {
                 if raw_s_idx == u32::MAX {
@@ -655,98 +818,139 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
                 let s_idx = raw_s_idx as usize;
                 let stop_blocked = ctx.dev.is_stop_blocked(p_idx, &pattern.route_id, raw_s_idx);
 
-                // 1. Alight from active trip
-                if let Some(t_idx) = active_trip_idx {
-                    if !stop_blocked && pos > active_board_pos as usize {
-                        let trip = &ctx.tt.trips[t_idx as usize];
-                        let skipped = ctx.rt.is_stop_skipped(pattern, t_idx, raw_s_idx);
-                        if !skipped {
-                            if let Some(arr_min) = ctx.tt.trip_arr_min(trip, pos) {
-                                let delay = ctx.rt.delay_seconds(pattern, t_idx, raw_s_idx);
-                                let arr_sec = i32::from(arr_min) * 60 + delay.unwrap_or(0);
-                                if arr_sec >= active_board_sec {
-                                    let label = Label {
-                                        arrival_sec: arr_sec,
-                                        prev_stop_idx: Some(stop_slice[active_board_pos as usize]),
-                                        prev_round: k - 1,
-                                        prev_was_walk: active_board_prev_was_walk,
-                                        is_walk: false,
-                                        pattern_idx: Some(p_idx as u32),
-                                        board_stop_pos: active_board_pos,
-                                        alight_stop_pos: pos as u16,
-                                        walk_meters: 0.0,
-                                        board_sec: active_board_sec,
-                                        delay_sec: active_board_delay_sec.or(delay),
-                                        is_realtime: !pattern.is_metro && (active_board_is_rt || delay.is_some()),
-                                    };
-                                    if ctx.dest_egress[s_idx].is_some()
-                                        && arr_sec <= scratch.best_transit_arr[s_idx] + dest_slack_sec
-                                    {
-                                        scratch.dest_candidates.push((raw_s_idx, label));
-                                    }
+                // 1. Alight from every active ride on this pattern (McRAPTOR multi-criteria)
+                if active_len > 0 && !stop_blocked {
+                    for &ride in active_rides.iter().take(active_len).flatten() {
+                        if pos <= usize::from(ride.board_pos) {
+                            continue;
+                        }
+                        let trip = &ctx.tt.trips[ride.trip_idx as usize];
+                        if ctx.rt.is_stop_skipped(pattern, ride.trip_idx, raw_s_idx) {
+                            continue;
+                        }
+                        let Some(arr_min) = ctx.tt.trip_arr_min(trip, pos) else {
+                            continue;
+                        };
+                        let delay = ctx.rt.delay_seconds(pattern, ride.trip_idx, raw_s_idx);
+                        let arr_sec = i32::from(arr_min) * 60 + delay.unwrap_or(0);
+                        if arr_sec < ride.board_sec {
+                            continue;
+                        }
+
+                        let has_dev = ride.board_has_dev || pattern_is_dev;
+                        let cum_walk = ride.board_cum_walk_m;
+                        let min_best_arr = scratch.best_transit_bags[s_idx].min_arrival();
+                        let best_cell = &scratch.best_transit_bags[s_idx];
+
+                        let mut lbl_id: Option<i32> = None;
+                        let wants_dest =
+                            ctx.dest_egress[s_idx].is_some() && arr_sec <= min_best_arr + dest_slack_sec;
+
+                        // Check McRAPTOR Pareto dominance against best bag for stop s_idx.
+                        let probe = BagEntry {
+                            label_id: 0,
+                            arrival_sec: arr_sec,
+                            cum_walk_m: cum_walk,
+                            has_dev,
+                        };
+                        let not_dominated = !best_cell.is_dominated_by_any(&probe);
+
+                        if wants_dest || not_dominated {
+                            let new_id = scratch.push_label(Label {
+                                arrival_sec: arr_sec,
+                                stop_idx: raw_s_idx,
+                                prev_label_id: ride.prev_label_id,
+                                is_walk: false,
+                                pattern_idx: Some(p_idx as u32),
+                                board_stop_pos: ride.board_pos,
+                                alight_stop_pos: pos as u16,
+                                walk_meters: 0.0,
+                                cum_walk_m: cum_walk,
+                                has_dev,
+                                board_sec: ride.board_sec,
+                                delay_sec: ride.delay_sec.or(delay),
+                                is_realtime: !pattern.is_metro && (ride.is_rt || delay.is_some()),
+                            });
+                            lbl_id = Some(new_id);
+                        }
+
+                        if wants_dest {
+                            if let Some(id) = lbl_id {
+                                scratch.dest_candidates.push((raw_s_idx, id));
+                            }
+                        }
+
+                        if not_dominated {
+                            if let Some(id) = lbl_id {
+                                let entry = BagEntry {
+                                    label_id: id,
+                                    arrival_sec: arr_sec,
+                                    cum_walk_m: cum_walk,
+                                    has_dev,
+                                };
+                                if scratch.best_transit_bags[s_idx].insert(entry) {
                                     let cell = scratch.idx(k, s_idx);
-                                    if arr_sec < scratch.round_transit_arr[cell]
-                                        && arr_sec < scratch.best_transit_arr[s_idx]
-                                    {
-                                        scratch.round_transit_arr[cell] = arr_sec;
-                                        scratch.best_transit_arr[s_idx] = arr_sec;
-                                        if arr_sec < scratch.earliest_any_arr[s_idx] {
-                                            scratch.earliest_any_arr[s_idx] = arr_sec;
-                                        }
-                                        scratch.transit_labels[cell] = Some(label);
-                                        scratch.mark_stop(raw_s_idx);
-                                    }
+                                    scratch.round_transit_bags[cell].insert(entry);
+                                    scratch.mark_stop(raw_s_idx);
                                 }
                             }
                         }
                     }
                 }
 
-                // 2. Try boarding an earlier/new trip at this stop from round k-1
+                // 2. Try boarding trips at `pos` from round `k - 1` (all Pareto transit labels + walk label)
                 if !stop_blocked {
                     let prev_cell = scratch.idx(k - 1, s_idx);
-                    let mut candidate_sec = INF_SEC;
-                    let mut candidate_from_walk = false;
-                    if let Some(prev_transit) = scratch.transit_labels[prev_cell] {
-                        let buffer = if k > 1 { min_transfer_sec } else { 0 };
-                        candidate_sec = prev_transit.arrival_sec + buffer;
+                    let buffer = if k > 1 { min_transfer_sec } else { 0 };
+
+                    // Copy up to 4 candidate boardings (max 3 transit + 1 walk) from `prev_cell`
+                    let mut board_cands: [(i32, i32, f32, bool); MAX_LABELS + 1] =
+                        [(0, 0, 0.0, false); MAX_LABELS + 1];
+                    let mut bc_len = 0usize;
+
+                    for entry in scratch.round_transit_bags[prev_cell].as_slice() {
+                        board_cands[bc_len] = (
+                            entry.arrival_sec + buffer,
+                            entry.label_id,
+                            entry.cum_walk_m,
+                            entry.has_dev,
+                        );
+                        bc_len += 1;
                     }
-                    if let Some(prev_walk) = scratch.walk_labels[prev_cell] {
-                        if prev_walk.arrival_sec < candidate_sec {
-                            candidate_sec = prev_walk.arrival_sec;
-                            candidate_from_walk = true;
-                        }
+                    let walk_id = scratch.walk_label_ids[prev_cell];
+                    if walk_id >= 0 {
+                        let w_lbl = scratch.arena[walk_id as usize];
+                        board_cands[bc_len] = (
+                            w_lbl.arrival_sec,
+                            walk_id,
+                            w_lbl.cum_walk_m,
+                            w_lbl.has_dev,
+                        );
+                        bc_len += 1;
                     }
 
-                    if candidate_sec < INF_SEC {
+                    for &(cand_sec, prev_id, cum_walk_m, has_dev) in &board_cands[..bc_len] {
                         if let Some((found_t_idx, eff_dep_sec, delay_sec)) = find_earliest_trip(
                             ctx.tt,
                             p_idx,
                             pos,
                             raw_s_idx,
-                            candidate_sec,
+                            cand_sec,
                             ctx.day_offset,
                             ctx.day_mask,
                             ctx.rt,
                         ) {
-                            let is_earlier = match active_trip_idx {
-                                None => true,
-                                Some(cur_t_idx) => {
-                                    let cur_trip = &ctx.tt.trips[cur_t_idx as usize];
-                                    let cur_delay = ctx.rt.delay_seconds(pattern, cur_t_idx, raw_s_idx);
-                                    let cur_dep_min = ctx.tt.trip_dep_min(cur_trip, pos).unwrap_or(0);
-                                    let cur_dep_at_pos = i32::from(cur_dep_min) * 60 + cur_delay.unwrap_or(0);
-                                    eff_dep_sec < cur_dep_at_pos
-                                }
+                            let ride = ActiveRide {
+                                trip_idx: found_t_idx,
+                                board_pos: pos as u16,
+                                board_sec: eff_dep_sec,
+                                delay_sec,
+                                is_rt: !pattern.is_metro && delay_sec.is_some(),
+                                prev_label_id: prev_id,
+                                board_cum_walk_m: cum_walk_m,
+                                board_has_dev: has_dev,
                             };
-                            if is_earlier {
-                                active_trip_idx = Some(found_t_idx);
-                                active_board_pos = pos as u16;
-                                active_board_sec = eff_dep_sec;
-                                active_board_delay_sec = delay_sec;
-                                active_board_is_rt = !pattern.is_metro && delay_sec.is_some();
-                                active_board_prev_was_walk = candidate_from_walk;
-                            }
+                            insert_active_ride(&mut active_rides, &mut active_len, ride);
                         }
                     }
                 }
@@ -755,11 +959,11 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
 
         // Capture all destination candidates reached in round k before expanding footpaths.
         for i in 0..scratch.dest_candidates.len() {
-            let (dest_s_idx, final_label) = scratch.dest_candidates[i];
+            let (dest_s_idx, final_label_id) = scratch.dest_candidates[i];
             let Some(egress) = ctx.dest_egress[dest_s_idx as usize] else {
                 continue;
             };
-            if let Some(opt) = reconstruct_option(ctx, scratch, final_label, dest_s_idx, egress) {
+            if let Some(opt) = reconstruct_option(ctx, scratch, final_label_id, dest_s_idx, egress) {
                 collected_options.push(opt);
             }
         }
@@ -776,36 +980,43 @@ fn run_single_window(ctx: &WindowContext<'_>, scratch: &mut RaptorScratch) -> Ve
             for raw_s_idx in transit_marked {
                 let s_idx = raw_s_idx as usize;
                 let base_cell = scratch.idx(k, s_idx);
-                let Some(base_label) = scratch.transit_labels[base_cell] else {
+                let bag = scratch.round_transit_bags[base_cell];
+                if bag.len == 0 {
                     continue;
-                };
+                }
                 for fp in ctx.tt.footpaths_for(s_idx) {
                     if f64::from(fp.dist_m) > max_transfer_walk_m {
                         continue;
                     }
-                    let arr = base_label.arrival_sec + i32::from(fp.walk_sec).max(30);
+                    let walk_s = i32::from(fp.walk_sec).max(30);
                     let to_idx = fp.to_stop as usize;
                     let to_cell = scratch.idx(k, to_idx);
+                    // Prefer earliest transit label at s_idx (slot 0) to expand transfer footpaths.
+                    let base = bag.entries[0];
+                    let arr = base.arrival_sec + walk_s;
+                    let min_transit_dest = scratch.best_transit_bags[to_idx].min_arrival();
                     if arr < scratch.round_walk_arr[to_cell]
-                        && arr < scratch.earliest_any_arr[to_idx]
-                        && arr < scratch.best_transit_arr[to_idx]
+                        && arr < scratch.earliest_walk_arr[to_idx]
+                        && arr < min_transit_dest
                     {
                         scratch.round_walk_arr[to_cell] = arr;
-                        scratch.earliest_any_arr[to_idx] = arr;
-                        scratch.walk_labels[to_cell] = Some(Label {
+                        scratch.earliest_walk_arr[to_idx] = arr;
+                        let lbl_id = scratch.push_label(Label {
                             arrival_sec: arr,
-                            prev_stop_idx: Some(raw_s_idx),
-                            prev_round: k,
-                            prev_was_walk: false,
+                            stop_idx: fp.to_stop,
+                            prev_label_id: base.label_id,
                             is_walk: true,
                             pattern_idx: None,
                             board_stop_pos: 0,
                             alight_stop_pos: 0,
                             walk_meters: f64::from(fp.dist_m),
-                            board_sec: base_label.arrival_sec,
+                            cum_walk_m: base.cum_walk_m + fp.dist_m,
+                            has_dev: base.has_dev,
+                            board_sec: base.arrival_sec,
                             delay_sec: None,
                             is_realtime: false,
                         });
+                        scratch.walk_label_ids[to_cell] = lbl_id;
                         scratch.mark_stop(fp.to_stop);
                     }
                 }
@@ -944,37 +1155,22 @@ fn scheduled_upcoming_departures(
 fn reconstruct_option(
     ctx: &WindowContext<'_>,
     scratch: &RaptorScratch,
-    final_label: Label,
+    final_label_id: i32,
     dest_stop_idx: u32,
     egress: EgressStop,
 ) -> Option<ScoredOption> {
-    let mut chain: Vec<(u32, Label)> = Vec::with_capacity(6);
-    chain.push((dest_stop_idx, final_label));
-
-    let mut cur_round = final_label.prev_round;
-    let mut cur_stop = final_label.prev_stop_idx;
-    let mut cur_is_walk = final_label.prev_was_walk;
+    if final_label_id < 0 {
+        return None;
+    }
+    let mut chain: Vec<Label> = Vec::with_capacity(6);
+    let mut cur_id = final_label_id;
     let mut safety = 0;
 
-    while let Some(s_idx) = cur_stop {
-        if safety >= 16 {
-            break;
-        }
+    while cur_id >= 0 && safety < 16 {
         safety += 1;
-        let cell = scratch.idx(cur_round, s_idx as usize);
-        let lbl = if cur_is_walk {
-            scratch.walk_labels[cell]
-        } else {
-            scratch.transit_labels[cell]
-        };
-        let Some(lbl) = lbl else { break };
-        chain.push((s_idx, lbl));
-        if lbl.prev_stop_idx.is_none() {
-            break;
-        }
-        cur_stop = lbl.prev_stop_idx;
-        cur_round = lbl.prev_round;
-        cur_is_walk = lbl.prev_was_walk;
+        let lbl = scratch.arena[cur_id as usize];
+        chain.push(lbl);
+        cur_id = lbl.prev_label_id;
     }
 
     chain.reverse();
@@ -982,15 +1178,15 @@ fn reconstruct_option(
         return None;
     }
 
-    let initial_walk_sec = if chain[0].1.is_walk {
-        (chain[0].1.arrival_sec - chain[0].1.board_sec).max(0)
+    let initial_walk_sec = if chain[0].is_walk {
+        (chain[0].arrival_sec - chain[0].board_sec).max(0)
     } else {
         0
     };
     let first_transit_board_sec = chain
         .iter()
-        .find(|(_, l)| !l.is_walk)
-        .map_or(ctx.start_sec, |(_, l)| l.board_sec);
+        .find(|l| !l.is_walk)
+        .map_or(ctx.start_sec, |l| l.board_sec);
     let effective_start_sec = ctx.start_sec.max(first_transit_board_sec - initial_walk_sec);
 
     let mut legs: Vec<OutputLeg> = Vec::with_capacity(chain.len() + 1);
@@ -998,10 +1194,14 @@ fn reconstruct_option(
     let mut has_deviation = false;
     let mut prev_sec = effective_start_sec;
 
-    for (i, &(s_idx, lbl)) in chain.iter().enumerate() {
-        let stop = &ctx.tt.stops[s_idx as usize];
+    for (i, &lbl) in chain.iter().enumerate() {
+        let stop = &ctx.tt.stops[lbl.stop_idx as usize];
         if lbl.is_walk {
-            let prev_stop = lbl.prev_stop_idx.map(|p| &ctx.tt.stops[p as usize]);
+            let prev_stop = if lbl.prev_label_id >= 0 {
+                Some(&ctx.tt.stops[scratch.arena[lbl.prev_label_id as usize].stop_idx as usize])
+            } else {
+                None
+            };
             let (from_lat, from_lon, from_label, from_out_stop) = if i == 0 {
                 (ctx.req.origin_lat, ctx.req.origin_lon, ctx.req.origin_name.clone(), None)
             } else if let Some(ps) = prev_stop {
@@ -1405,4 +1605,110 @@ pub fn prune_dominated_options(options: Vec<OutputOption>) -> Vec<OutputOption> 
             .then_with(|| a.total_duration_seconds.cmp(&b.total_duration_seconds))
     });
     combined
+}
+
+/// Extracts all scheduled GTFS departure runs at `req.stop_id` directly from the native CSR/SoA
+/// `Timetable` without needing a duplicate Swift copy of `stops`/`patterns`/`trips`.
+pub fn query_stop_departures(tt: &Timetable, req: &StopDeparturesRequest) -> Vec<OutputDepartureRun> {
+    let Some(&board_stop_idx_u32) = tt.stop_id_to_idx.get(&req.stop_id) else {
+        return Vec::new();
+    };
+    let board_stop_idx = board_stop_idx_u32 as usize;
+
+    let norm_targets: HashSet<String> = req
+        .short_names
+        .iter()
+        .map(|s| normalize_route_key(s))
+        .collect();
+    let route_targets: HashSet<&str> = req.route_ids.iter().map(String::as_str).collect();
+    let skipped_set: HashSet<&str> = req.skipped_stop_ids.iter().map(String::as_str).collect();
+
+    let mut collected: Vec<OutputDepartureRun> = Vec::new();
+
+    for q in &req.queries {
+        let min_bound = q.base_min - 2;
+        let max_bound = q.base_min + 240;
+
+        for entry in tt.stop_patterns_for(board_stop_idx) {
+            let p_idx = entry.pattern_idx as usize;
+            let pattern = &tt.patterns[p_idx];
+            let matches_line = route_targets.contains(pattern.route_id.as_str())
+                || norm_targets.contains(&normalize_route_key(&pattern.short_name));
+            if !matches_line {
+                continue;
+            }
+            if let Some(dir) = req.direction_id {
+                if pattern.direction_id != dir {
+                    continue;
+                }
+            }
+
+            let board_pos = entry.stop_pos as usize;
+            let p_stops = tt.pattern_stop_slice(p_idx);
+            let stop_count = p_stops.len();
+            let (t_start, t_end) = tt.pattern_trip_range(p_idx);
+
+            for trip in &tt.trips[t_start..t_end] {
+                if !trip.runs_on(q.day_offset, q.day_mask) {
+                    continue;
+                }
+                let Some(dep_u16) = tt.trip_dep_min(trip, board_pos) else {
+                    continue;
+                };
+                let dep_min = i32::from(dep_u16);
+                if dep_min < min_bound || dep_min > max_bound {
+                    continue;
+                }
+
+                let dep_unix = q.start_of_day_unix + i64::from(dep_min) * 60;
+                let dep_label = format_minutes_of_day(dep_min);
+                let mut stop_times = Vec::with_capacity(stop_count);
+
+                for (pos, &raw_s) in p_stops.iter().enumerate() {
+                    if raw_s == u32::MAX || (raw_s as usize) >= tt.stops.len() {
+                        continue;
+                    }
+                    let s = &tt.stops[raw_s as usize];
+                    let raw_min = if pos + 1 == stop_count {
+                        tt.trip_arr_min(trip, pos)
+                            .or_else(|| tt.trip_dep_min(trip, pos))
+                            .map_or(dep_min, i32::from)
+                    } else {
+                        tt.trip_dep_min(trip, pos)
+                            .or_else(|| tt.trip_arr_min(trip, pos))
+                            .map_or(dep_min, i32::from)
+                    };
+                    stop_times.push(OutputDepartureStopTime {
+                        stop: OutputStop {
+                            id: s.id.clone(),
+                            code: s.code.clone(),
+                            name: s.name.clone(),
+                            lat: s.lat,
+                            lon: s.lon,
+                        },
+                        stop_index: pos as i32,
+                        scheduled_unix: q.start_of_day_unix + i64::from(raw_min) * 60,
+                        time_label: format_minutes_of_day(raw_min),
+                        is_boarding_stop: pos == board_pos,
+                        is_before_boarding: pos < board_pos,
+                        is_skipped: skipped_set.contains(s.id.as_str()),
+                    });
+                }
+
+                collected.push(OutputDepartureRun {
+                    id: format!("{}-{}", trip.trip_id, dep_label),
+                    departure_unix: dep_unix,
+                    time_label: dep_label,
+                    headsign: if pattern.headsign.is_empty() {
+                        req.default_headsign.clone()
+                    } else {
+                        pattern.headsign.clone()
+                    },
+                    stops: stop_times,
+                });
+            }
+        }
+    }
+
+    collected
 }

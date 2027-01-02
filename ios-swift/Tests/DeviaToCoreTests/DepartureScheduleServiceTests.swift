@@ -433,4 +433,68 @@ final class DepartureScheduleServiceTests: XCTestCase {
         XCTAssertEqual(board?.runs.map(\.timeLabel), [liveDepLabel])
         XCTAssertTrue(board?.runs.first?.isRealtime ?? false)
     }
+
+    func testLoadBoardWorksWithZeroSwiftParseRawRustTimetableData() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        let timetableObj: [String: Any] = [
+            "calStart": "2027-01-01",
+            "stops": [
+                ["S0", "40", "PIAZZA CASTELLO", 45.070, 7.675, 0],
+                ["S1", "41", "PORTA NUOVA", 45.063, 7.678, 0],
+            ],
+            "patterns": [[
+                "id": "P4",
+                "r": "4U",
+                "sn": "4",
+                "rt": 0,
+                "d": 0,
+                "h": "Drosso",
+                "s": [0, 1],
+                "t": [["t_rust_1", 1, 555, [0, 10], [0, 10], 1]],
+            ]],
+            "footpaths": [[], []],
+        ]
+        try writeJSON(timetableObj, to: cacheDir.appendingPathComponent("orari.bin.gz"))
+        try writeJSON([
+            "linea": ["id": "4U", "nome": "4", "tipo": 0],
+            "fermate": [
+                "S0": ["c": "40", "n": "PIAZZA CASTELLO", "p": [45.070, 7.675]],
+                "S1": ["c": "41", "n": "PORTA NUOVA", "p": [45.063, 7.678]],
+            ],
+            "percorsi": [
+                ["id": "4_0", "dir": 0, "capolinea": "Drosso", "corse": 50, "punti": "", "fermate": ["S0", "S1"]],
+            ],
+        ], to: cacheDir.appendingPathComponent("percorsi/4U.json"))
+        try writeJSON(["avvisi": []], to: cacheDir.appendingPathComponent("stato/4U.json"))
+
+        let repo = makeRepo(cacheDir: cacheDir)
+        let loadedTimetable = await repo.loadTimetable()
+        XCTAssertNotNil(loadedTimetable?.rustHandle)
+        XCTAssertTrue(loadedTimetable?.stops.isEmpty ?? false, "Raw loader skips duplicate Swift stop array allocation")
+
+        let refDay0 = cetCalendar.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 9, minute: 0))!
+        let leg = TripLeg(
+            type: .transit,
+            fromName: "Piazza Castello",
+            toName: "Porta Nuova",
+            fromStop: TransitStop(id: "S0", code: "40", name: "Piazza Castello", coordinate: GeoCoordinate(latitude: 45.070, longitude: 7.675)),
+            toStop: TransitStop(id: "S1", code: "41", name: "Porta Nuova", coordinate: GeoCoordinate(latitude: 45.063, longitude: 7.678)),
+            line: TransitLine(routeId: "4U", shortName: "4", routeType: 0),
+            directionId: 0,
+            headsign: "Drosso",
+            points: [],
+            distanceMeters: 900,
+            durationSeconds: 600
+        )
+        let board = await DepartureScheduleService().loadBoard(
+            for: leg,
+            at: refDay0,
+            repository: repo,
+            liveClient: MockBoardLiveClient(responses: [:]),
+            calendar: cetCalendar
+        )
+        XCTAssertEqual(board?.runs.map(\.timeLabel), ["09:15"])
+    }
 }

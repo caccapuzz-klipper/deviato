@@ -191,6 +191,22 @@ public struct TimetableBundle: Sendable {
         self.patternsByStop = byStop
     }
 
+    /// Loads `orari.bin.gz` (compressed gzip or raw JSON) directly inside the native Rust CSR/SoA
+    /// engine without allocating duplicate Swift/Objective-C `JSONSerialization` arrays in memory.
+    public static func fromRawTimetableData(_ rawData: Data, calendar: Calendar = .current) -> TimetableBundle? {
+        guard let handle = RustRaptorEngine.loadHandle(from: rawData) else {
+            return nil
+        }
+        let calStart = parseYMD(handle.calendarStartYMD, calendar: calendar)
+        return TimetableBundle(
+            calendarStartDate: calStart,
+            stops: [],
+            patterns: [],
+            footpaths: [],
+            rustHandle: handle
+        )
+    }
+
     public static func fromJSONData(_ data: Data, calendar: Calendar = .current) throws -> TimetableBundle {
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawStops = root["stops"] as? [[Any]],

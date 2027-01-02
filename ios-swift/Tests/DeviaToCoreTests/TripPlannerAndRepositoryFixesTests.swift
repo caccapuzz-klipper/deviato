@@ -615,4 +615,82 @@ final class TripPlannerAndRepositoryFixesTests: XCTestCase {
         XCTAssertFalse(todayOptions.first?.hasAnyDeviation ?? true, "Future deviation must NOT flag a trip planned for today")
         XCTAssertTrue(tomorrowOptions.first?.hasAnyDeviation ?? false, "Future deviation MUST flag a trip planned for tomorrow")
     }
+
+    func testPlannerReroutesMissedTransferViaRustAndPrefetchesInParallel() async throws {
+        let cacheDir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cacheDir) }
+
+        let now = Date()
+        let cal = TimeFormatterUtil.turinCalendar
+        let comps = cal.dateComponents([.hour, .minute], from: now)
+        let nowMin = (comps.hour ?? 12) * 60 + (comps.minute ?? 0)
+        let baseMin = nowMin
+        let dep1Min = baseMin + 2
+        let arr1Min = baseMin + 8
+        let dep2PlannedMin = baseMin + 10 // planned arrives baseMin+20 (fast), but live is +25 min later (baseMin+35)
+        let depAltMin = baseMin + 13      // 99 arrives at baseMin+23 (> 20 min earlier than delayed 10!)
+
+        let pOrigin = GeoCoordinate(latitude: 45.0800, longitude: 7.6600)
+        let pHub = GeoCoordinate(latitude: 45.0700, longitude: 7.6650)
+        let pDest = GeoCoordinate(latitude: 45.0550, longitude: 7.6700)
+
+        let timetable: [String: Any] = [
+            "feed": "test",
+            "stops": [
+                ["S_O", "701", "Origine", pOrigin.latitude, pOrigin.longitude, 0],
+                ["S_H", "702", "Hub", pHub.latitude, pHub.longitude, 0],
+                ["S_D", "703", "Dest", pDest.latitude, pDest.longitude, 0],
+            ],
+            "patterns": [
+                ["id": "P72", "r": "72U", "sn": "72", "rt": 3, "d": 0, "h": "Hub", "s": [0, 1], "t": [["t1", 7, dep1Min, [0, 6], [0, 6]]]],
+                ["id": "P10", "r": "10U", "sn": "10", "rt": 0, "d": 0, "h": "Dest", "s": [1, 2], "t": [["t2", 7, dep2PlannedMin, [0, 10], [0, 10]]]],
+                ["id": "P99", "r": "99U", "sn": "99", "rt": 3, "d": 0, "h": "DestAlt", "s": [1, 2], "t": [["t3", 7, depAltMin, [0, 10], [0, 10]]]],
+            ],
+            "footpaths": [[], [], []],
+        ]
+        try writeFile(try JSONSerialization.data(withJSONObject: timetable), to: cacheDir.appendingPathComponent("orari.bin.gz"))
+        try writeFile(Data("{\"feed\":\"test\",\"linee\":{}}".utf8), to: cacheDir.appendingPathComponent("deviazioni_attive.json"))
+        for (rid, sn, cap) in [("72U", "72", "Hub"), ("10U", "10", "Dest"), ("99U", "99", "DestAlt")] {
+            let routeJSON: [String: Any] = [
+                "linea": ["id": rid, "nome": sn, "tipo": 3],
+                "fermate": [
+                    "S_O": ["c": "701", "n": "Origine", "p": [pOrigin.latitude, pOrigin.longitude]],
+                    "S_H": ["c": "702", "n": "Hub", "p": [pHub.latitude, pHub.longitude]],
+                    "S_D": ["c": "703", "n": "Dest", "p": [pDest.latitude, pDest.longitude]],
+                ],
+                "percorsi": [["id": "\(sn)_0", "dir": 0, "capolinea": cap, "corse": 50, "punti": "", "fermate": ["S_O", "S_H", "S_D"]]],
+            ]
+            try writeFile(try JSONSerialization.data(withJSONObject: routeJSON), to: cacheDir.appendingPathComponent("percorsi/\(rid).json"))
+            try writeFile(Data("{\"avvisi\":[]}".utf8), to: cacheDir.appendingPathComponent("stato/\(rid).json"))
+        }
+
+        let live = RecordingLiveClient(responses: [
+            "701": StopArrivalsResponse(stopCode: "701", lines: [
+                LineArrivals(linea: "72", direzione: "HUB", passaggi: [StopArrival(orario: TimeFormatterUtil.formatMinutesOfDay(dep1Min), isRealtime: true)]),
+            ]),
+            "702": StopArrivalsResponse(stopCode: "702", lines: [
+                LineArrivals(linea: "10", direzione: "DEST", passaggi: [StopArrival(orario: TimeFormatterUtil.formatMinutesOfDay(dep2PlannedMin + 25), isRealtime: true)]),
+                LineArrivals(linea: "99", direzione: "DESTALT", passaggi: [StopArrival(orario: TimeFormatterUtil.formatMinutesOfDay(depAltMin), isRealtime: true)]),
+            ]),
+        ])
+        let deadSession = makeMockSession { _ in
+            (HTTPURLResponse(url: URL(string: "https://example.com")!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let repo = GTTDataRepository(
+            primaryBaseURL: URL(string: "https://example.com/v1/")!,
+            fallbackBaseURL: URL(string: "https://example.com/v1/")!,
+            cacheDirectory: cacheDir,
+            session: deadSession
+        )
+        let queryDate = cal.startOfDay(for: now).addingTimeInterval(TimeInterval(baseMin * 60))
+        let options = await TripPlannerService(repository: repo, liveClient: live).planTrips(
+            from: pOrigin,
+            to: pDest,
+            at: queryDate,
+            calendar: cal
+        )
+        // Delayed 72 -> 10 must be replaced via missed-transfer re-routing onto faster 72 -> 99!
+        XCTAssertEqual(options.first?.transitLegs.map { $0.line?.shortName }, ["72", "99"])
+        XCTAssertFalse(options.contains(where: { $0.transitLegs.map { $0.line?.shortName } == ["72", "10"] }))
+    }
 }

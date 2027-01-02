@@ -13,6 +13,12 @@ public final class RustTimetableHandle: @unchecked Sendable {
         deviato_raptor_free_timetable(rawHandle)
     }
 
+    public var calendarStartYMD: String? {
+        guard let ptr = deviato_raptor_calendar_start(rawHandle) else { return nil }
+        let s = String(cString: ptr)
+        return s.isEmpty ? nil : s
+    }
+
     fileprivate func withPointer<R>(_ body: (OpaquePointer) -> R) -> R {
         body(rawHandle)
     }
@@ -207,6 +213,75 @@ public enum RustRaptorEngine {
 
         return decoded.options.map { $0.toTripOption() }
     }
+
+    public static func stopDepartures(
+        handle: RustTimetableHandle,
+        stopId: String,
+        lines: [TransitLine],
+        directionId: Int?,
+        defaultHeadsign: String,
+        referenceDate: Date,
+        calendarStartDate: Date?,
+        skippedStopIds: Set<String>,
+        calendar: Calendar = TimeFormatterUtil.turinCalendar
+    ) -> [ScheduledDepartureRun] {
+        let comps = calendar.dateComponents([.hour, .minute], from: referenceDate)
+        let refMinute = (comps.hour ?? 0) * 60 + (comps.minute ?? 0)
+        let todayStart = calendar.startOfDay(for: referenceDate)
+        let calStartDay = calendarStartDate.map { calendar.startOfDay(for: $0) }
+        let todayOffset = calStartDay.flatMap { calendar.dateComponents([.day], from: $0, to: todayStart).day }
+
+        var queries: [RustStopDepartureDayQuery] = [
+            RustStopDepartureDayQuery(
+                startOfDayUnix: Int64(todayStart.timeIntervalSince1970.rounded()),
+                dayMask: UInt8(ServiceDayMask.forDate(referenceDate, calendar: calendar)),
+                dayOffset: todayOffset,
+                baseMin: refMinute
+            ),
+        ]
+        if refMinute < 120, let yesterday = calendar.date(byAdding: .day, value: -1, to: referenceDate) {
+            let yStart = calendar.startOfDay(for: yesterday)
+            let yOffset = calStartDay.flatMap { calendar.dateComponents([.day], from: $0, to: yStart).day }
+            queries.append(
+                RustStopDepartureDayQuery(
+                    startOfDayUnix: Int64(yStart.timeIntervalSince1970.rounded()),
+                    dayMask: UInt8(ServiceDayMask.forDate(yesterday, calendar: calendar)),
+                    dayOffset: yOffset,
+                    baseMin: refMinute + 1440
+                )
+            )
+        }
+
+        let request = RustStopDeparturesRequest(
+            stopId: stopId,
+            routeIds: lines.map(\.routeId),
+            shortNames: lines.map(\.shortName),
+            directionId: directionId,
+            defaultHeadsign: defaultHeadsign,
+            skippedStopIds: Array(skippedStopIds),
+            queries: queries
+        )
+        guard let reqData = try? JSONEncoder().encode(request) else { return [] }
+
+        let responseData: Data? = handle.withPointer { ptr in
+            reqData.withUnsafeBytes { rawBuf in
+                guard let reqBase = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+                var outLen = 0
+                guard let outPtr = deviato_raptor_stop_departures(ptr, reqBase, rawBuf.count, &outLen), outLen > 0 else {
+                    return nil
+                }
+                defer { deviato_raptor_free_bytes(outPtr, outLen) }
+                return Data(bytes: outPtr, count: outLen)
+            }
+        }
+
+        guard let responseData,
+              let decoded = try? JSONDecoder().decode(RustStopDeparturesResponse.self, from: responseData) else {
+            return []
+        }
+
+        return decoded.runs.map { $0.toScheduledDepartureRun() }
+    }
 }
 
 // MARK: - FFI Wire Codecs
@@ -364,6 +439,69 @@ private struct RustOutputLine: Decodable {
             longName: longName,
             colorHex: colorHex,
             routeType: routeType
+        )
+    }
+}
+
+private struct RustStopDepartureDayQuery: Encodable {
+    let startOfDayUnix: Int64
+    let dayMask: UInt8
+    let dayOffset: Int?
+    let baseMin: Int
+}
+
+private struct RustStopDeparturesRequest: Encodable {
+    let stopId: String
+    let routeIds: [String]
+    let shortNames: [String]
+    let directionId: Int?
+    let defaultHeadsign: String
+    let skippedStopIds: [String]
+    let queries: [RustStopDepartureDayQuery]
+}
+
+private struct RustStopDeparturesResponse: Decodable {
+    let runs: [RustOutputDepartureRun]
+}
+
+private struct RustOutputDepartureRun: Decodable {
+    let id: String
+    let departureUnix: Int64
+    let timeLabel: String
+    let headsign: String
+    let stops: [RustOutputDepartureStopTime]
+
+    func toScheduledDepartureRun() -> ScheduledDepartureRun {
+        ScheduledDepartureRun(
+            id: id,
+            departureDate: Date(timeIntervalSince1970: TimeInterval(departureUnix)),
+            timeLabel: timeLabel,
+            isRealtime: false,
+            headsign: headsign,
+            stops: stops.map { $0.toDepartureStopTime() }
+        )
+    }
+}
+
+private struct RustOutputDepartureStopTime: Decodable {
+    let stop: RustOutputStop
+    let stopIndex: Int
+    let scheduledUnix: Int64
+    let timeLabel: String
+    let isBoardingStop: Bool
+    let isBeforeBoarding: Bool
+    let isSkipped: Bool
+
+    func toDepartureStopTime() -> DepartureStopTime {
+        DepartureStopTime(
+            stop: stop.toTransitStop(),
+            stopIndex: stopIndex,
+            scheduledTime: Date(timeIntervalSince1970: TimeInterval(scheduledUnix)),
+            timeLabel: timeLabel,
+            isRealtime: false,
+            isBoardingStop: isBoardingStop,
+            isBeforeBoarding: isBeforeBoarding,
+            isSkipped: isSkipped
         )
     }
 }

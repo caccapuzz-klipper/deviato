@@ -55,6 +55,10 @@
     <true/>
     <key>NSSupportsLiveActivitiesFrequentUpdates</key>
     <true/>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>location</string>
+    </array>
     <key>NSLocationWhenInUseUsageDescription</key>
     <string>DeviaTo usa la tua posizione per mostrarti le fermate GTT vicine e calcolare il percorso migliore.</string>
     <key>NSCameraUsageDescription</key>

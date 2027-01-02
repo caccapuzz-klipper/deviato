@@ -6,10 +6,14 @@ pub mod timetable;
 #[cfg(test)]
 mod tests {
     use crate::ffi::{
-        deviato_raptor_free_bytes, deviato_raptor_free_timetable, deviato_raptor_load_timetable,
-        deviato_raptor_plan, deviato_raptor_version,
+        deviato_raptor_calendar_start, deviato_raptor_free_bytes, deviato_raptor_free_timetable,
+        deviato_raptor_load_timetable, deviato_raptor_plan, deviato_raptor_stop_departures,
+        deviato_raptor_version,
     };
-    use crate::model::{DeviationsInput, PlanRequest, QueryTimeMode, RealtimeInput};
+    use crate::model::{
+        DeviationsInput, PlanRequest, QueryTimeMode, RealtimeInput, StopDepartureDayQuery,
+        StopDeparturesRequest, StopDeparturesResponse,
+    };
     use crate::raptor::plan_trips;
     use crate::timetable::Timetable;
     use flate2::write::GzEncoder;
@@ -314,5 +318,96 @@ mod tests {
             opts.len()
         );
         assert!(!opts.is_empty());
+    }
+
+    #[test]
+    fn test_mcraptor_preserves_less_walking_pareto_alternative() {
+        // At hub H (coord 45.060, 7.670):
+        // - Path 1: walk 450m to S_FAR -> bus F1 arrives at H at 08:10 -> bus X leaves H at 08:15 -> Dest at 08:25.
+        // - Path 2: walk 40m to S_NEAR -> bus N1 arrives at H at 08:12 (2 min slower than F1!) -> STILL catches bus X at 08:15 -> Dest at 08:25 with 410m less walk!
+        // Classic 1-label RAPTOR would let F1 overwrite H with 08:10 (450m walk) and drop N1 (08:12, 40m walk)!
+        // McRAPTOR must keep BOTH in H's Pareto bag, and Path 2 wins score thanks to 40m walk vs 450m walk.
+        let json = r#"{
+          "stops": [
+            ["S_FAR", "1", "FarStop", 45.0840, 7.6600, 0],
+            ["S_NEAR", "2", "NearStop", 45.0803, 7.6600, 0],
+            ["H", "3", "Hub", 45.0600, 7.6700, 0],
+            ["D", "4", "Dest", 45.0400, 7.6800, 0]
+          ],
+          "patterns": [
+            {"r": "F1U", "sn": "F1", "d": 0, "h": "Hub", "s": [0, 2], "t": [["tf1", 7, 487, [0, 3], [0, 3]]]},
+            {"r": "N1U", "sn": "N1", "d": 0, "h": "Hub", "s": [1, 2], "t": [["tn1", 7, 485, [0, 7], [0, 7]]]},
+            {"r": "XU",  "sn": "X",  "d": 0, "h": "Dest", "s": [2, 3], "t": [["tx", 7, 495, [0, 10], [0, 10]]]}
+          ],
+          "footpaths": [[], [], [], []]
+        }"#;
+        let tt = Timetable::from_bytes(json.as_bytes()).unwrap();
+        let mut req = base_request(8 * 3600, 1, None);
+        req.origin_lat = 45.0800;
+        req.origin_lon = 7.6600;
+        req.dest_lat = 45.0400;
+        req.dest_lon = 7.6800;
+        let opts = plan_trips(&tt, &req);
+        let first_lines: Vec<String> = opts
+            .iter()
+            .filter_map(|o| o.legs.iter().find(|l| l.leg_type == "transit").and_then(|l| l.line.as_ref().map(|ln| ln.short_name.clone())))
+            .collect();
+        assert!(first_lines.contains(&"N1".to_string()), "McRAPTOR must preserve less-walking N1 branch: {first_lines:?}");
+        assert_eq!(first_lines.first().map(String::as_str), Some("N1"));
+    }
+
+    #[test]
+    fn test_stop_departures_query_and_ffi() {
+        let json = r#"{
+          "calStart": "2027-01-01",
+          "stops": [
+            ["S0", "10", "Cap", 45.080, 7.660, 0],
+            ["S1", "11", "Mid", 45.070, 7.665, 0],
+            ["S2", "12", "End", 45.060, 7.670, 0]
+          ],
+          "patterns": [{
+            "r": "72U", "sn": "72", "d": 0, "h": "Porta Susa", "s": [0, 1, 2],
+            "t": [["t72_1", 1, 700, [0, 5, 5], [0, 5, 5], 1]]
+          }],
+          "footpaths": [[], [], []]
+        }"#;
+
+        unsafe {
+            let handle = deviato_raptor_load_timetable(json.as_ptr(), json.len());
+            assert!(!handle.is_null());
+
+            let cal_ptr = deviato_raptor_calendar_start(handle);
+            assert!(!cal_ptr.is_null());
+            assert_eq!(CStr::from_ptr(cal_ptr).to_str().unwrap(), "2027-01-01");
+
+            let req = StopDeparturesRequest {
+                stop_id: "S1".to_string(),
+                route_ids: vec!["72U".to_string()],
+                short_names: vec!["72".to_string()],
+                direction_id: Some(0),
+                default_headsign: "Porta Susa".to_string(),
+                skipped_stop_ids: vec!["S2".to_string()],
+                queries: vec![StopDepartureDayQuery {
+                    start_of_day_unix: 1_767_222_000,
+                    day_mask: 1,
+                    day_offset: Some(0),
+                    base_min: 700,
+                }],
+            };
+            let req_bytes = serde_json::to_vec(&req).unwrap();
+            let mut out_len = 0usize;
+            let out_ptr = deviato_raptor_stop_departures(handle, req_bytes.as_ptr(), req_bytes.len(), &mut out_len);
+            assert!(!out_ptr.is_null());
+            let slice = std::slice::from_raw_parts(out_ptr, out_len);
+            let out_str = std::str::from_utf8(slice).unwrap();
+            assert!(out_str.contains("11:45"));
+            assert!(out_str.contains("\"isBeforeBoarding\":true"));
+            assert!(out_str.contains("\"isSkipped\":true"));
+            let _ = serde_json::from_str::<serde_json::Value>(out_str).unwrap();
+            let _resp_type_check: Option<StopDeparturesResponse> = None;
+
+            deviato_raptor_free_bytes(out_ptr, out_len);
+            deviato_raptor_free_timetable(handle);
+        }
     }
 }

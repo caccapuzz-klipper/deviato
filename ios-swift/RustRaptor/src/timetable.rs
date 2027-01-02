@@ -2,6 +2,7 @@ use flate2::read::GzDecoder;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fmt;
 use std::io::Read;
 
@@ -83,6 +84,7 @@ pub struct Timetable {
     pub stop_id_to_idx: HashMap<String, u32>,
     pub trip_id_to_idx: HashMap<String, u32>,
     pub calendar_start_ymd: Option<String>,
+    pub calendar_start_cstr: Option<CString>,
 }
 
 impl Timetable {
@@ -256,6 +258,11 @@ impl Timetable {
         }
         footpath_offsets.push(footpaths.len() as u32);
 
+        let calendar_start_cstr = raw
+            .cal_start
+            .as_deref()
+            .and_then(|s| CString::new(s).ok());
+
         Ok(Self {
             stops,
             patterns,
@@ -270,6 +277,7 @@ impl Timetable {
             stop_id_to_idx,
             trip_id_to_idx,
             calendar_start_ymd: raw.cal_start,
+            calendar_start_cstr,
         })
     }
 
